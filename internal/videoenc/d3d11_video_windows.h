@@ -14,6 +14,7 @@ typedef struct {
     UINT input_width, input_height;
     ID3D11Texture2D *destination; // borrowed; output_view retains the resource
     UINT output_width, output_height;
+    int rotation;
 } bk_d3d_converter;
 void bk_d3d_converter_close(bk_d3d_converter *);
 // 0 means GPU conversion succeeded; 1 means no input was encoded and CPU

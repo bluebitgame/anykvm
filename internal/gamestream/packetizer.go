@@ -84,6 +84,12 @@ func (v *videoPacketizer) packBatch(au []byte, keyframe bool, timestamp uint32, 
 }
 
 func (v *videoPacketizer) packInto(au []byte, keyframe bool, timestamp uint32, size, minFEC int, pooled bool) (_ *packetBatch, err error) {
+	return v.packIntoBlocks(au, keyframe, timestamp, size, minFEC, pooled, nil)
+}
+
+// emit takes ownership of each completed FEC block, including on error.
+// A later block is not built until the preceding block has been handed off.
+func (v *videoPacketizer) packIntoBlocks(au []byte, keyframe bool, timestamp uint32, size, minFEC int, pooled bool, emit func(*packetBatch) error) (_ *packetBatch, err error) {
 	batch := &packetBatch{}
 	defer func() {
 		if err != nil {
@@ -188,6 +194,13 @@ func (v *videoPacketizer) packInto(au []byte, keyframe bool, timestamp uint32, s
 			batch.packets = append(batch.packets, p)
 		}
 		v.sequence += uint32(ds + ps)
+		if emit != nil {
+			ready := batch
+			batch = &packetBatch{}
+			if err := emit(ready); err != nil {
+				return nil, err
+			}
+		}
 	}
 	return batch, nil
 }

@@ -1,20 +1,22 @@
 package gamestream
 
 import (
-	"anykvm/internal/avmedia"
-	"anykvm/internal/framerate"
-	"anykvm/internal/jpegcodec"
-	"anykvm/internal/netstats"
-	"anykvm/internal/videoenc"
 	"bytes"
 	"crypto/aes"
 	"errors"
 	"io"
 	"time"
 
+	"anykvm/internal/avmedia"
 	"anykvm/internal/bridge"
 	"anykvm/internal/capture"
+	"anykvm/internal/framerate"
+	"anykvm/internal/jpegcodec"
 	"anykvm/internal/logging"
+	"anykvm/internal/netstats"
+	"anykvm/internal/threadqos"
+	"anykvm/internal/videoenc"
+	"anykvm/internal/videopipe"
 )
 
 func (x *streamSession) videoLoop() {
@@ -22,6 +24,9 @@ func (x *streamSession) videoLoop() {
 }
 
 func (x *streamSession) videoLoopUsing(newEncoder func(videoenc.Options) (videoenc.Encoder, error)) {
+	restoreQoS := threadqos.UserInteractive()
+	defer restoreQoS()
+
 	var first bridge.Frame
 	defer func() { first.Release() }()
 	// A direct sender-driven stream cannot necessarily fulfill a decoder's IDR
@@ -49,7 +54,8 @@ func (x *streamSession) videoLoopUsing(newEncoder func(videoenc.Options) (videoe
 	}
 	v := &videoPacketizer{}
 	v.pacer.mbps = x.server.cfg.VideoPacingMbps
-	logging.Infof("gamestream: UDP burst pacing %d Mbps", v.pacer.bytesPerSecond()*8/1000000)
+	v.pacer.bitrateKbps = x.options.Bitrate
+	logging.Infof("gamestream: UDP burst pacing %.3f Mbps", float64(v.pacer.bytesPerSecond()*8)/1000000)
 	if x.options.Encryption&2 != 0 {
 		v.gcm = x.gcm
 	}
@@ -91,8 +97,10 @@ func (x *streamSession) videoLoopUsing(newEncoder func(videoenc.Options) (videoe
 func (x *streamSession) encodeVideo(first bridge.Frame, v *videoPacketizer, epoch time.Time) (bridge.Frame, error) {
 	return x.encodeVideoUsing(first, v, epoch, videoenc.New)
 }
-func (x *streamSession) encodeVideoUsing(first bridge.Frame, v *videoPacketizer, epoch time.Time, newEncoder func(videoenc.Options) (videoenc.Encoder, error)) (bridge.Frame, error) {
+func (x *streamSession) encodeVideoUsing(first bridge.Frame, v *videoPacketizer, epoch time.Time, newEncoder func(videoenc.Options) (videoenc.Encoder, error)) (next bridge.Frame, result error) {
 	o := videoenc.Options{Width: x.options.Width, Height: x.options.Height, FPS: x.options.FPS, Bitrate: x.options.Bitrate, Codec: x.options.Codec}
+	o.H264444 = x.options.Chroma444 && o.Codec == "h264"
+	o.HEVC444 = x.options.Chroma444 && o.Codec == "hevc"
 	if x.server != nil {
 		o.DisableLowLatencyRateControl = x.server.cfg.DisableLowLatencyRateControl
 		o.H264Profile = x.server.cfg.H264Profile
@@ -141,6 +149,39 @@ func (x *streamSession) encodeVideoUsing(first bridge.Frame, v *videoPacketizer,
 	var frames, idrs int
 	var maxEncode, maxPacing, maxSend, maxGap time.Duration
 	var lastSent time.Time
+	var sending videopipe.Flight[time.Time]
+	var pendingTimestamp uint32
+	var pendingIDR bool
+	var pendingStart time.Time
+	reap := func() error {
+		if sending.Ready() == nil {
+			return nil
+		}
+		now, err := sending.Wait()
+		if err != nil {
+			return err
+		}
+		if lastSent.IsZero() {
+			logging.Infof("gamestream: first encoded picture frame=%d output=%dx%d rtp_timestamp=%d", v.frame, o.Width, o.Height, pendingTimestamp)
+		}
+		frames++
+		if pendingIDR {
+			idrs++
+		}
+		maxSend = max(maxSend, now.Sub(pendingStart))
+		if !lastSent.IsZero() {
+			maxGap = max(maxGap, now.Sub(lastSent))
+		}
+		lastSent = now
+		return nil
+	}
+	defer sending.Close()
+	defer func() {
+		if err := reap(); result == nil {
+			result = err
+		}
+	}()
+	var chroma chromaGuard
 	force := true
 	waitingIDR := true
 	for {
@@ -150,6 +191,11 @@ func (x *streamSession) encodeVideoUsing(first bridge.Frame, v *videoPacketizer,
 			select {
 			case <-x.ctx.Done():
 				return current, nil
+			case <-sending.Ready():
+				if err := reap(); err != nil {
+					return current, err
+				}
+				continue
 			case <-x.keyframe:
 				force = true
 				if !first.PreserveSource {
@@ -189,11 +235,19 @@ func (x *streamSession) encodeVideoUsing(first bridge.Frame, v *videoPacketizer,
 		if err != nil {
 			return current, err
 		}
+		if err := reap(); err != nil {
+			encoded.Release()
+			return current, err
+		}
 		force = false
 		if encoded == nil {
 			continue
 		}
 		au := encoded.Bytes()
+		if err := chroma.check(x.options, au); err != nil {
+			encoded.Release()
+			return current, err
+		}
 		x.mu.Lock()
 		peer := x.videoPeer
 		x.mu.Unlock()
@@ -203,7 +257,7 @@ func (x *streamSession) encodeVideoUsing(first bridge.Frame, v *videoPacketizer,
 			force = true
 			continue
 		}
-		idr := isRecoveryFrame(au, x.options.videoFormat())
+		idr := isRecoveryFrameInfo(au, x.options.videoFormat(), encoded.Video())
 		if waitingIDR && !idr {
 			encoded.Release()
 			force = true
@@ -234,30 +288,14 @@ func (x *streamSession) encodeVideoUsing(first bridge.Frame, v *videoPacketizer,
 			encoded.Release()
 			return current, err
 		}
-		batch, err := v.packBatch(au, idr, timestamp, x.options.PacketSize, x.options.MinFEC)
-		encoded.Release() // The final FEC shards now own the packet payload.
-		if err != nil {
-			return current, err
-		}
-		err = v.pacer.send(x.ctx, x.server.videoSocket, peer, batch.packets)
-		batch.Release()
-		if err != nil {
-			return current, err
-		}
+		pendingStart, pendingTimestamp, pendingIDR = sendStart, timestamp, idr
+		sending.Start(func() (time.Time, error) {
+			defer encoded.Release()
+			err := v.sendBlocks(x.ctx, x.server.videoSocket, peer, au, idr, timestamp, x.options.PacketSize, x.options.MinFEC)
+			return time.Now(), err
+		})
 		now := time.Now()
-		if lastSent.IsZero() {
-			logging.Infof("gamestream: first encoded picture frame=%d output=%dx%d rtp_timestamp=%d", v.frame, o.Width, o.Height, timestamp)
-		}
-		maxSend = max(maxSend, now.Sub(sendStart))
-		if !lastSent.IsZero() {
-			maxGap = max(maxGap, now.Sub(lastSent))
-		}
-		lastSent = now
-		frames++
-		if idr {
-			idrs++
-		}
-		if elapsed := now.Sub(statsStart); elapsed >= 5*time.Second {
+		if elapsed := now.Sub(statsStart); elapsed >= logging.StatsInterval {
 			logging.Debugf("gamestream: video %.1f fps source=%dx%d output=%dx%d idrs=%d max_gap=%.1fms max_encode=%.1fms max_pacing=%.1fms max_packetize_send=%.1fms", float64(frames)/elapsed.Seconds(), current.Width, current.Height, o.Width, o.Height, idrs, float64(maxGap)/float64(time.Millisecond), float64(maxEncode)/float64(time.Millisecond), float64(maxPacing)/float64(time.Millisecond), float64(maxSend)/float64(time.Millisecond))
 			statsStart, frames, idrs = now, 0, 0
 			maxGap, maxEncode, maxPacing, maxSend = 0, 0, 0, 0
@@ -323,6 +361,9 @@ func (x *streamSession) audioEnabled() bool {
 }
 
 func (x *streamSession) audioLoop() {
+	restoreQoS := threadqos.UserInteractive()
+	defer restoreQoS()
+
 	if err := x.nativeAudioLoop(func() (nativeOpusEncoder, error) {
 		encoder, err := newNativeOpusEncoder(x.options.AudioDuration)
 		if err == nil {

@@ -28,6 +28,7 @@ const (
 	FormatYUV                        // packed/planar YUV bytes; PixFmt names the exact layout
 	FormatAV1                        // one AV1 low-overhead temporal unit
 	FormatSurface                    // immutable GPU snapshot, owned by Buffer; Data is empty
+	FormatRDPGFX                     // validated RDPGFX commands through one END_FRAME
 )
 
 // String returns a short label for logging.
@@ -47,6 +48,8 @@ func (f VideoFormat) String() string {
 		return "yuv"
 	case FormatSurface:
 		return "gpu"
+	case FormatRDPGFX:
+		return "rdpgfx"
 	default:
 		return "unknown"
 	}
@@ -70,6 +73,7 @@ type Frame struct {
 	// on the source's monotonic clock (not Unix time). Zero means unavailable.
 	// Windows desktop frames use QPC directly; CapturedAt remains independent.
 	PresentationPTS           int64
+	RDPStreamID               uint64      // identifies an ordered upstream RDPGFX surface/decoder lifetime
 	Data                      []byte      // payload bytes, encoding specified by Format
 	Format                    VideoFormat // FormatRaw, FormatJPEG, FormatH264, or FormatYUV
 	Width                     int
@@ -142,6 +146,31 @@ type DesktopDamageConfigurer interface{ SetDesktopDamage(bool) }
 type RDPAVC420Configurer interface {
 	SetRDPAVC420(enabled bool)
 }
+
+// RDPGFXOptions is the intersection of local codec policy and the downstream
+// client's confirmed capabilities. Codecs contains RDPGFX codec IDs.
+type RDPGFXOptions struct {
+	Version, Flags uint32
+	Codecs         []uint16
+	Desktop        RDPDesktopRequest
+}
+
+// RDPDesktopRequest retains the original client display fields for an upstream
+// RDP session. Layout is the validated single-monitor Display Control PDU.
+type RDPDesktopRequest struct {
+	Size              DesktopSize
+	CoreDisplay       []byte
+	MonitorAttributes []byte
+	Layout            []byte
+}
+
+// RDPDesktopConfigurer updates an upstream desktop without restarting capture.
+type RDPDesktopConfigurer interface{ SetRDPDesktop(RDPDesktopRequest) error }
+
+// RDPGFXPassthroughConfigurer selects ordered forwarding to a compatible RDP
+// consumer. Nil disables forwarding; other consumers require desktop pixels.
+// Apply before opening; switching modes requires reopening the source.
+type RDPGFXPassthroughConfigurer interface{ SetRDPGFXPassthrough(*RDPGFXOptions) }
 
 // KeyframeRestartPolicy identifies sender-driven sources that cannot generate
 // an IDR by reopening capture. Closing them would disconnect the remote sender.

@@ -10,6 +10,7 @@ import (
 	"anykvm/internal/rdp"
 	"anykvm/internal/rtsp"
 	"anykvm/internal/scrcpy"
+	"anykvm/internal/videoenc"
 	"anykvm/internal/vnc"
 )
 
@@ -33,7 +34,7 @@ func gamestreamConfig(cfg Config, pair bool) (gamestream.Config, error) {
 	if profile == "" {
 		profile = "constrained_baseline"
 	}
-	g := gamestream.Config{H264Profile: profile, DisableLowLatencyRateControl: !cfg.GameStream.LowDelay, EnableAV1: cfg.GameStream.Codecs.AV1, EnableHEVC: cfg.GameStream.Codecs.HEVC, HTTPAddr: httpAddr, HTTPSAddr: httpsAddr, StateFile: state, Name: "AnyKVM", VideoPacingMbps: cfg.GameStream.PacingMbps}
+	g := gamestream.Config{EnableH264444: cfg.YUV444, EnableHEVC444: cfg.YUV444 && cfg.GameStream.Codecs.HEVC, YUV444Enabled: videoenc.YUV444EncodingEnabled, H264Profile: profile, DisableLowLatencyRateControl: !cfg.GameStream.LowDelay, EnableAV1: cfg.GameStream.Codecs.AV1, EnableHEVC: cfg.GameStream.Codecs.HEVC, HTTPAddr: httpAddr, HTTPSAddr: httpsAddr, StateFile: state, Name: "AnyKVM", VideoPacingMbps: cfg.GameStream.PacingMbps}
 	g.ClientOS = clientOS
 	platforms := targetCoverPlatforms(cfg)
 	for i, m := range cfg.Targets {

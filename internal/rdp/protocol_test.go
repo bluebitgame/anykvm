@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"reflect"
@@ -88,19 +89,22 @@ func TestMobileWindowsAppAVCDisabledAdvertisement(t *testing.T) {
 	// Identical capability values were reported by Android Windows App
 	// 11.0.26081 and iOS Windows App in real connections on 2026-10-07.
 	// The iOS application version is unknown; this does not cover every session.
-	capabilities := [][2]uint32{
-		{0x00080004, 0x00000002},
-		{0x00080105, 0x00000002},
-		{0x000a0002, 0x00000022},
-		{0x000a0200, 0x00000022},
-		{0x000a0301, 0x00000020},
-		{0x000a0400, 0x00000022},
-		{0x000b0101, 0x000001a2},
-		{0x000b0300, 0x000001a2},
+	capabilities := []struct {
+		version, flags uint32
+		reason         string
+	}{
+		{0x00080004, 0x00000002, ""},
+		{0x00080105, 0x00000002, "AVC420_ENABLED_absent"},
+		{0x000a0002, 0x00000022, "AVC_DISABLED"},
+		{0x000a0200, 0x00000022, "AVC_DISABLED"},
+		{0x000a0301, 0x00000020, "AVC_DISABLED"},
+		{0x000a0400, 0x00000022, "AVC_DISABLED"},
+		{0x000b0101, 0x000001a2, ""},
+		{0x000b0300, 0x000001a2, "AVC_DISABLED"},
 	}
 	p := u16(len(capabilities))
 	for _, capability := range capabilities {
-		p = append(p, join(u32(capability[0]), u32(4), u32(capability[1]))...)
+		p = append(p, join(u32(capability.version), u32(4), u32(capability.flags))...)
 	}
 	version, flags, err := avcCapability(p)
 	if err == nil || version != 0 || flags != 0 {
@@ -109,11 +113,14 @@ func TestMobileWindowsAppAVCDisabledAdvertisement(t *testing.T) {
 	if errors.Is(err, errProtocol) {
 		t.Fatalf("valid capability layout rejected as malformed: %v", err)
 	}
-	if strings.Count(err.Error(), "AVC420=false") != len(capabilities) ||
-		strings.Count(err.Error(), "(AVC_DISABLED)") != 4 ||
-		!strings.Contains(err.Error(), "AVC420_ENABLED_absent") ||
-		!strings.Contains(err.Error(), "version=0x000b0300") {
-		t.Fatalf("incomplete recorded capability diagnostic: %v", err)
+	for _, capability := range capabilities {
+		want := fmt.Sprintf("version=0x%08x length=4 flags=0x%08x AVC420=false", capability.version, capability.flags)
+		if capability.reason != "" {
+			want += " (" + capability.reason + ")"
+		}
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("capability diagnostic omits %q: %v", want, err)
+		}
 	}
 }
 
@@ -512,6 +519,7 @@ type dvcRecordingConn struct {
 
 func (c *dvcRecordingConn) Write(p []byte) (int, error)      { return c.data.Write(p) }
 func (c *dvcRecordingConn) SetWriteDeadline(time.Time) error { return nil }
+func (c *dvcRecordingConn) RemoteAddr() net.Addr             { return &net.TCPAddr{} }
 
 func TestDVCMaximumVersionAdvertisement(t *testing.T) {
 	conn := &dvcRecordingConn{}

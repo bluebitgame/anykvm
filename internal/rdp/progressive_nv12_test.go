@@ -94,7 +94,7 @@ func TestProgressiveNV12ICT(t *testing.T) {
 }
 
 func TestProgressiveNV12Wire(t *testing.T) {
-	for _, backend := range []string{"go", "native-scalar", "native-sse2", "native-avx2", "native"} {
+	for _, backend := range []string{"go", "native-scalar", "native-sse2", "native-ssse3", "native-sse41", "native-sse42", "native-avx2", "native-avx512", "native"} {
 		t.Run(backend, func(t *testing.T) {
 			t.Setenv("ANYKVM_RDP_PROGRESSIVE_BACKEND", backend)
 			for q := 6; q <= 15; q++ {

@@ -2,6 +2,7 @@
 package gamestream
 
 import (
+	"anykvm/internal/tlsconfig"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -27,13 +28,16 @@ import (
 type PairingRequest struct{ ClientName, Address string }
 
 type Config struct {
+	EnableH264444, EnableHEVC444 bool
+	YUV444Enabled                func() bool // Optional global preference, sampled during negotiation.
+	Supports444                  func(machineIndex int, codec string) bool
 	H264Profile                  string // Native VideoToolbox: empty/constrained_baseline, baseline, main or high.
-	DisableLowLatencyRateControl bool   // Native VideoToolbox H.264 only; zero keeps low-latency rate control enabled.
+	DisableLowLatencyRateControl bool   // Disable encoder latency tuning; global disable takes precedence.
 	EnableAV1                    bool
 	SupportsAV1                  func(machineIndex int) bool
 	EnableHEVC                   bool // explicit opt-in; hardware support alone must not enable HEVC
 	SupportsHEVC                 func(machineIndex int) bool
-	VideoPacingMbps              int // UDP burst ceiling; 0 uses 800 Mbps, independent of encoder bitrate.
+	VideoPacingMbps              int // UDP burst ceiling; 0 uses twice the negotiated video bitrate.
 	HTTPAddr                     string
 	HTTPSAddr                    string
 	StateFile                    string
@@ -210,12 +214,12 @@ func (s *Server) Start() error {
 	if s.cfg.OnStreamStart != nil {
 		s.serveStreaming()
 	}
-	tlsCfg := &tls.Config{
-		Certificates: []tls.Certificate{s.cert}, MinVersion: tls.VersionTLS12,
+	tlsCfg := tlsconfig.New(&tls.Config{
+		Certificates: []tls.Certificate{s.cert},
 		// TLS verifies proof of private-key possession. Authorization below
 		// uses exact paired certificates, not public CAs or caller uniqueid.
 		ClientAuth: tls.RequestClientCert,
-	}
+	})
 	for _, listener := range []net.Listener{netstats.WrapListener(plain), tls.NewListener(netstats.WrapListener(secure), tlsCfg)} {
 		srv := &http.Server{
 			Handler: s, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second,
@@ -332,6 +336,13 @@ func (s *Server) serverInfo(w http.ResponseWriter, r *http.Request, auth bool) {
 	}
 	codecMask, hevcPixels := 1, "0"
 	for i := range s.cfg.Machines {
+		if s.supports444(i, "h264") {
+			codecMask |= 0x00040000
+		}
+		if s.supports444(i, "hevc") {
+			codecMask |= 0x00080000
+			hevcPixels = "1869449984"
+		}
 		if s.supportsHEVC(i) {
 			codecMask |= 0x100
 			hevcPixels = "1869449984"
@@ -352,4 +363,15 @@ func (s *Server) supportsHEVC(machine int) bool {
 
 func (s *Server) supportsAV1(machine int) bool {
 	return s != nil && s.cfg.EnableAV1 && s.cfg.SupportsAV1 != nil && s.cfg.SupportsAV1(machine)
+}
+
+func (s *Server) supports444(machine int, codec string) bool {
+	if s == nil || s.cfg.Supports444 == nil {
+		return false
+	}
+	enabled := codec == "h264" && s.cfg.EnableH264444 || codec == "hevc" && s.cfg.EnableHEVC444
+	if s.cfg.YUV444Enabled != nil {
+		enabled = s.cfg.YUV444Enabled() && (codec == "h264" || codec == "hevc" && s.cfg.EnableHEVC)
+	}
+	return enabled && s.cfg.Supports444(machine, codec)
 }

@@ -1,6 +1,7 @@
 package wsmedia
 
 import (
+	"anykvm/internal/tlsconfig"
 	"crypto/subtle"
 	"crypto/tls"
 	"encoding/binary"
@@ -350,7 +351,7 @@ func (s *Server) Start() error {
 	}
 	if s.cfg.HTTPSAddr != "" {
 		ep := &endpoints[index]
-		ep.server.TLSConfig = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
+		ep.server.TLSConfig = tlsconfig.New(&tls.Config{Certificates: []tls.Certificate{cert}})
 		ep.listener = tls.NewListener(ep.listener, ep.server.TLSConfig)
 		s.httpsSrv = ep.server
 	}

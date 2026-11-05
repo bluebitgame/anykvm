@@ -63,35 +63,6 @@ func TestWebBufferFramesConfig(t *testing.T) {
 	}
 }
 
-func TestDisableAWDLConfig(t *testing.T) {
-	for _, example := range []struct {
-		name, data string
-		want       bool
-	}{
-		{"default", "{}", false},
-		{"enabled", "disable_awdl: true", true},
-		{"disabled", "disable_awdl: false", false},
-	} {
-		t.Run(example.name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "config.yaml")
-			if err := os.WriteFile(path, []byte(example.data), 0600); err != nil {
-				t.Fatal(err)
-			}
-			cfg, err := LoadConfig(path)
-			if err != nil || cfg.DisableAWDL != example.want {
-				t.Fatalf("disable_awdl=%t, want %t, err=%v", cfg.DisableAWDL, example.want, err)
-			}
-			if err := SaveConfig(path, cfg); err != nil {
-				t.Fatal(err)
-			}
-			loaded, err := LoadConfig(path)
-			if err != nil || loaded.DisableAWDL != example.want {
-				t.Fatalf("saved disable_awdl changed: %v", err)
-			}
-		})
-	}
-}
-
 func TestProtocolConfigFormats(t *testing.T) {
 	want := DefaultConfig()
 	want.VNC = VNCConfig{Codecs: want.VNC.Codecs, Bitrate: 12000, Addr: ":5901", Password: "test-password", TLS: true, PixelTol: 9, JPEGQuality: 75, ForceCont: true}
@@ -318,7 +289,7 @@ gamestream:
 
 func TestRDPConfigRoundTrip(t *testing.T) {
 	cfg := DefaultConfig()
-	cfg.RDP = RDPConfig{Addr: "127.0.0.1:3389", Username: "test", Password: "secret", Bitrate: 8000, Codecs: RDPCodecsConfig{Progressive: true}, ProgressiveQuantization: 8, ProgressiveRefinement: 2}
+	cfg.RDP = RDPConfig{Addr: "127.0.0.1:3389", Username: "test", Password: "secret", Bitrate: 8000, Codecs: RDPCodecsConfig{Progressive: true}, ProgressiveQuantization: 8, RemoteFXProfile: "balanced"}
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	if err := SaveConfig(path, cfg); err != nil {
 		t.Fatal(err)

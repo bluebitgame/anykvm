@@ -97,19 +97,20 @@ class DXBCPreparationTests(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()):
             build_dxbc.prepare()
             build_dxbc.prepare()
-            self.assertEqual(len(self.commands), 15)
+            initial = sum(len(job[3]) for job in self.jobs)
+            self.assertEqual(len(self.commands), initial)
             self.kernel.write_bytes(self.kernel.read_bytes().replace(b"first", b"changed"))
             build_dxbc.prepare()
-            self.assertEqual(len(self.commands), 26)  # JPEG + surface share the tile kernel.
-            self.assertEqual([Path(command[-1]).name for command in self.commands[15:]],
-                             ["jpeg420.hlsl"] * 10 + ["progressive_surface.hlsl"])
+            self.assertEqual(len(self.commands), initial + 10 + len(self.jobs[2][3]))  # JPEG + all surface/plan stages share the tile kernel.
+            self.assertEqual([Path(command[-1]).name for command in self.commands[initial:]],
+                             ["jpeg420.hlsl"] * 10 + ["frame_surface.hlsl"] * len(self.jobs[2][3]))
             progressive, surface = self.jobs[1], self.jobs[2]
             progressive[1].write_bytes(progressive[1].read_bytes() + b"// changed\n")
             build_dxbc.prepare()
-            self.assertEqual(len(self.commands), 30)
+            self.assertEqual(len(self.commands), initial + 10 + len(self.jobs[2][3]) + len(progressive[3]))
             surface[2].write_bytes(b"corrupt surface header")
             build_dxbc.prepare()
-            self.assertEqual(len(self.commands), 31)
+            self.assertEqual(len(self.commands), initial + 10 + len(self.jobs[2][3]) + len(progressive[3]) + len(surface[3]))
             for _, source, output, entries, prefix in self.jobs:
                 self.assertTrue(build_dxbc.current(build_shaders.shader_source(source), output, entries, prefix))
                 self.assertIn((prefix + "_dxbc_stages").encode(), output.read_bytes())
@@ -191,8 +192,10 @@ class DXBCPreparationTests(unittest.TestCase):
         self.assertIn('entry, "cs_5_0",', native)
         progressive = (Path(__file__).resolve().parent.parent / "internal/gpuconv/progressive_windows.c").read_text()
         entries = re.search(r'const char \*entries\[\]=\{([^}]+)\}', progressive).group(1)
-        self.assertEqual(re.findall(r'"([^"]+)"', entries), list(self.real_jobs[1][3]))
-        self.assertEqual(self.real_jobs[2][3], ("main",))
+        self.assertEqual(re.findall(r'"([^"]+)"', entries), list(self.real_jobs[1][3][:10]))
+        self.assertEqual(self.real_jobs[2][3][:6], ("main", "framePlan", "idlePlan", "selectTiles", "exportTiles", "exportPlanarTiles"))
+        self.assertIn("float_direct_framePlan", self.real_jobs[2][3])
+        self.assertIn("r0q1_mainResident", self.real_jobs[1][3])
 
 
 if __name__ == "__main__":

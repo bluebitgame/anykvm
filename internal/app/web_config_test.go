@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"anykvm/internal/discovery"
+	"anykvm/internal/rdp"
 )
 
 func TestWebConfigYAMLReturnsFileVerbatim(t *testing.T) {
@@ -125,6 +126,48 @@ func TestWebConfigJSONRedactsAndRetainsSecrets(t *testing.T) {
 	}
 }
 
+func TestWebConfigRDPSourceCertificateVerificationRoundTrip(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Web.HTTP = ":8080"
+	cfg.Targets = []TargetConfig{
+		{Name: "Remote", Video: VideoConfig{Source: "rdp://localhost"}, RDP: rdp.SourceOptions{Username: "user", Password: "source-secret"}},
+		{Name: "Other", Video: VideoConfig{Source: "rdp://other"}},
+	}
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	handler := newWebConfigHandler(path, cfg)
+	for _, enabled := range []bool{true, false} {
+		get := httptest.NewRecorder()
+		handler.ServeHTTP(get, httptest.NewRequest(http.MethodGet, "/api/config.json", nil))
+		if get.Code != http.StatusOK || strings.Contains(get.Body.String(), "source-secret") {
+			t.Fatal("could not retrieve redacted source settings")
+		}
+		var candidate Config
+		if err := json.Unmarshal(get.Body.Bytes(), &candidate); err != nil {
+			t.Fatal(err)
+		}
+		candidate.Targets[0].RDP.InsecureSkipVerify = enabled
+		body, err := json.Marshal(candidate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		put := httptest.NewRecorder()
+		handler.ServeHTTP(put, httptest.NewRequest(http.MethodPut, "/api/config.json", bytes.NewReader(body)))
+		if put.Code != http.StatusOK {
+			t.Fatalf("save failed: %s", put.Body.String())
+		}
+		saved, err := LoadConfig(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if saved.Targets[0].RDP.InsecureSkipVerify != enabled || saved.Targets[0].RDP.Username != "user" || saved.Targets[0].RDP.Password != "source-secret" {
+			t.Fatal("source certificate setting or retained credentials did not round-trip")
+		}
+		if saved.Targets[1].RDP.InsecureSkipVerify || !reflect.DeepEqual(saved.RDP, cfg.RDP) {
+			t.Fatal("source setting changed another target or the RDP listener")
+		}
+	}
+}
+
 func TestSaveWebConfigOmitsDisabledServicesAndDefaults(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.Web.HTTP = ":8080"
@@ -188,7 +231,7 @@ func TestWebConfigRDPPoliciesRoundTrip(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	handler := newWebConfigHandler(path, cfg)
 	candidate := cfg
-	candidate.RDP.Codecs.H264 = false
+	candidate.RDP.Codecs.AVC = false
 	candidate.RDP.ClipboardOptions.Text = 1
 	candidate.RDP.ClipboardOptions.RichText = 2
 	candidate.RDP.ClipboardOptions.Images = 0

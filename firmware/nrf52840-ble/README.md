@@ -60,20 +60,3 @@ With macOS 11+ and an external GCMouse device detected at startup, relative mode
 uses raw GCMouse deltas and ignores SDL motion. A built-in trackpad uses SDL
 `XRel/YRel`, which is affected by the Mac tracking-speed setting. iOS
 AssistiveTouch applies its own pointer acceleration in either case.
-
-## Serial protocol
-
-Uses the shared [AnyKVM v1 protocol](../README.md) and the same host
-driver as Pico and ESP32-S3. Update firmware and the AnyKVM application together.
-The common C library handles framing, resynchronization, keyboard state, buttons,
-wheel movement, absolute coordinates, relative splitting, capabilities, and ACKs.
-The Zephyr adapter supplies BLE reports and persistent profile management.
-
-Use `ble:DEVICE:0` through `ble:DEVICE:3` for the four independent profiles.
-`anykvm -pair ble:DEVICE:0` clears that profile's bond and starts pairing.
-The target advertises as **AnyKVM**. Bond data survives power loss.
-
-Both absolute and relative mouse reports are supported. Changing mouse mode on
-this board rebuilds the GATT service and disconnects the target temporarily.
-For iOS/iPadOS, start with `mouse_mode: relative` and enable AssistiveTouch;
-absolute positioning requires validation on the target system.

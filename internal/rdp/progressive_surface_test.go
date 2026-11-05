@@ -27,11 +27,16 @@ type surfaceComputeFixture struct {
 	uploads, resident, commits atomic.Int32
 }
 
-func (f *surfaceComputeFixture) Run(p []byte, m []uint32) ([]byte, [48]uint32, error) {
+func (f *surfaceComputeFixture) RunTiles(p []byte, m []uint32) ([]byte, []uint32, error) {
 	if m[4] != 2 {
-		f.uploads.Add(1)
+		if m[6] != 0 {
+			f.resident.Add(1)
+			p = f.current
+		} else {
+			f.uploads.Add(1)
+		}
 	}
-	return f.program.Run(p, m)
+	return f.program.RunTiles(p, m)
 }
 func (f *surfaceComputeFixture) Close() { f.program.Close() }
 func (f *surfaceComputeFixture) PrepareSurface(s *gpuconv.Surface, w, h int, force bool) ([]uint32, bool, error) {
@@ -52,10 +57,6 @@ func (f *surfaceComputeFixture) PrepareSurfaceMoves(s *gpuconv.Surface, w, h int
 		f.prepared <- struct{}{}
 	}
 	return flags, false, nil
-}
-func (f *surfaceComputeFixture) RunSurface(m []uint32) ([]byte, [48]uint32, error) {
-	f.resident.Add(1)
-	return f.program.Run(f.current, m)
 }
 func (f *surfaceComputeFixture) CommitSurface() error {
 	f.previous = append(f.previous[:0], f.current...)
@@ -228,7 +229,8 @@ func TestProgressiveSurfaceResidentWire(t *testing.T) {
 			fixture := &surfaceComputeFixture{program: program, frames: map[*gpuconv.Surface][]byte{s: progressivePixels(s.Width, s.Height, "gradient")}}
 			gpu := &progressiveEncoder{native: &gpuProgressiveCodec{compute: fixture, quantization: 6}, required: true, first: true, quantization: 6, refineBits: bits}
 			defer gpu.close()
-			cpu := &progressiveEncoder{first: true, quantization: 6, refineBits: bits}
+			cpu := &progressiveEncoder{native: &gpuProgressiveCodec{compute: &floatEntropyReference{startShader(t, executable).(*shaderCompute)}, quantization: 6}, required: true, first: true, quantization: 6, refineBits: bits}
+			defer cpu.close()
 			for _, size := range [][2]int{{129, 131}, {93, 47}, {129, 131}} {
 				w, h := size[0], size[1]
 				for frame := 0; frame < 3; frame++ {

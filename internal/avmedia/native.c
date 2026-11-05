@@ -175,7 +175,7 @@ static int open_codec(bm_session *s, const AVCodec *codec, AVDictionary **opts, 
 int bm_has_encoder(const char *name) { return avcodec_find_encoder_by_name(name) != NULL; }
 
 static bm_session *encoder_new(const char *name, const char *device, int w, int h, int fps_num, int fps_den,
-                               int bitrate, int audio_ms, int quality, char *err, size_t len) {
+                               int bitrate, int audio_ms, int quality, int chroma444, int full_range, int low_latency, char *err, size_t len) {
     bm_session *s = alloc_session();
     if (!s)
         return NULL;
@@ -190,7 +190,8 @@ static bm_session *encoder_new(const char *name, const char *device, int w, int 
     AVCodecContext *c = s->codec;
     AVDictionary *opts = NULL;
     c->thread_count = 1;
-    c->flags |= AV_CODEC_FLAG_LOW_DELAY;
+    if (audio_ms || low_latency)
+        c->flags |= AV_CODEC_FLAG_LOW_DELAY;
     if (audio_ms) {
         s->audio = 1;
         c->sample_rate = 48000;
@@ -221,10 +222,10 @@ static bm_session *encoder_new(const char *name, const char *device, int w, int 
         if (!strcmp(name, "h264_nvenc") || !strcmp(name, "hevc_nvenc") || !strcmp(name, "av1_nvenc")) {
             c->pix_fmt = AV_PIX_FMT_NV12;
             av_dict_set(&opts, "preset", "p1", 0);
-            av_dict_set(&opts, "tune", "ull", 0);
+            av_dict_set(&opts, "tune", low_latency ? "ull" : "hq", 0);
             av_dict_set(&opts, "rc", "cbr", 0);
             av_dict_set(&opts, "delay", "0", 0);
-            av_dict_set(&opts, "zerolatency", "1", 0);
+            av_dict_set(&opts, "zerolatency", low_latency ? "1" : "0", 0);
             av_dict_set(&opts, "rc-lookahead", "0", 0);
             av_dict_set(&opts, "forced-idr", "1", 0);
             // NVENC exposes its baseline profile under this name; disable CABAC explicitly.
@@ -270,10 +271,11 @@ static bm_session *encoder_new(const char *name, const char *device, int w, int 
         } else if (!strcmp(name, "av1_amf")) {
             c->pix_fmt = AV_PIX_FMT_NV12;
             c->profile = AV_PROFILE_AV1_MAIN;
-            av_dict_set(&opts, "usage", "ultralowlatency", 0);
+            av_dict_set(&opts, "usage", low_latency ? "ultralowlatency" : "transcoding", 0);
             av_dict_set(&opts, "preset", "speed", 0);
             av_dict_set(&opts, "rc", "cbr", 0);
             av_dict_set(&opts, "preanalysis", "0", 0);
+            av_dict_set(&opts, "preencode", "0", 0);
             av_dict_set(&opts, "header_insertion_mode", "frame", 0);
             // AMF otherwise turns forced I pictures into non-recovery intra-only frames.
             av_dict_set(&opts, "forced_idr", "1", 0);
@@ -283,18 +285,20 @@ static bm_session *encoder_new(const char *name, const char *device, int w, int 
             c->profile = AV_PROFILE_AV1_MAIN;
             if (bitrate > 0) {
                 c->rc_max_rate = c->bit_rate;
-                c->rc_buffer_size = (int)(c->bit_rate * fps_den / fps_num);
+                if (low_latency)
+                    c->rc_buffer_size = (int)(c->bit_rate * fps_den / fps_num);
             }
             av_dict_set(&opts, "preset", "veryfast", 0);
             av_dict_set(&opts, "async_depth", "1", 0);
-            av_dict_set(&opts, "low_delay_brc", "1", 0);
+            av_dict_set(&opts, "low_delay_brc", low_latency ? "1" : "0", 0);
         } else if (!strcmp(name, "hevc_amf")) {
             c->pix_fmt = AV_PIX_FMT_NV12;
-            av_dict_set(&opts, "usage", "ultralowlatency", 0);
+            av_dict_set(&opts, "usage", low_latency ? "ultralowlatency" : "transcoding", 0);
             av_dict_set(&opts, "quality", "speed", 0);
             av_dict_set(&opts, "rc", "cbr", 0);
             av_dict_set(&opts, "profile", "main", 0);
             av_dict_set(&opts, "preanalysis", "0", 0);
+            av_dict_set(&opts, "preencode", "0", 0);
             av_dict_set(&opts, "header_insertion_mode", "idr", 0);
             av_dict_set(&opts, "forced_idr", "1", 0);
             av_dict_set(&opts, "async_depth", "1", 0);
@@ -305,18 +309,20 @@ static bm_session *encoder_new(const char *name, const char *device, int w, int 
             av_dict_set(&opts, "async_depth", "1", 0);
             av_dict_set(&opts, "look_ahead", "0", 0);
             av_dict_set(&opts, "forced_idr", "1", 0);
-            av_dict_set(&opts, "low_delay_brc", "1", 0);
+            av_dict_set(&opts, "low_delay_brc", low_latency ? "1" : "0", 0);
             if (bitrate > 0) {
                 c->rc_max_rate = c->bit_rate;
-                c->rc_buffer_size = (int)(c->bit_rate * fps_den / fps_num);
+                if (low_latency)
+                    c->rc_buffer_size = (int)(c->bit_rate * fps_den / fps_num);
             }
         } else if (!strcmp(name, "h264_amf")) {
             c->pix_fmt = AV_PIX_FMT_NV12;
-            av_dict_set(&opts, "usage", "ultralowlatency", 0);
+            av_dict_set(&opts, "usage", low_latency ? "ultralowlatency" : "transcoding", 0);
             av_dict_set(&opts, "quality", "speed", 0);
             av_dict_set(&opts, "rc", "cbr", 0);
             av_dict_set(&opts, "profile", "constrained_baseline", 0);
             av_dict_set(&opts, "preanalysis", "0", 0);
+            av_dict_set(&opts, "preencode", "0", 0);
             av_dict_set(&opts, "bf", "0", 0);
             av_dict_set(&opts, "header_spacing", "1", 0);
             av_dict_set(&opts, "forced_idr", "1", 0);
@@ -327,7 +333,7 @@ static bm_session *encoder_new(const char *name, const char *device, int w, int 
             av_dict_set(&opts, "async_depth", "1", 0);
             av_dict_set(&opts, "look_ahead", "0", 0);
             av_dict_set(&opts, "forced_idr", "1", 0);
-            av_dict_set(&opts, "low_delay_brc", "1", 0);
+            av_dict_set(&opts, "low_delay_brc", low_latency ? "1" : "0", 0);
             // QSV uses Media SDK profile values, not AV_PROFILE values.
             // MFX_PROFILE_AVC_CONSTRAINED_BASELINE = 66 | (0x100 << 1).
             av_dict_set(&opts, "profile", "578", 0);
@@ -335,14 +341,23 @@ static bm_session *encoder_new(const char *name, const char *device, int w, int 
             c->profile = AV_PROFILE_H264_CONSTRAINED_BASELINE;
             if (bitrate > 0) {
                 c->rc_max_rate = c->bit_rate;
-                c->rc_buffer_size = (int)(c->bit_rate * fps_den / fps_num);
+                if (low_latency)
+                    c->rc_buffer_size = (int)(c->bit_rate * fps_den / fps_num);
             }
         } else if (!strcmp(name, "libx264")) {
             // x264 baseline with progressive input and no B frames emits Constrained Baseline.
             av_dict_set(&opts, "preset", "ultrafast", 0);
-            av_dict_set(&opts, "tune", "zerolatency", 0);
+            if (low_latency)
+                av_dict_set(&opts, "tune", "zerolatency", 0);
             av_dict_set(&opts, "profile", "baseline", 0);
-            av_dict_set(&opts, "x264-params", "scenecut=0:bframes=0:repeat-headers=1", 0);
+            // The synchronous streaming API still requires one output per input.
+            av_dict_set(&opts, "x264-params", "scenecut=0:bframes=0:repeat-headers=1:rc-lookahead=0:sync-lookahead=0:force-cfr=1", 0);
+        } else if (!strcmp(name, "libx265")) {
+            av_dict_set(&opts, "preset", "ultrafast", 0);
+            if (low_latency)
+                av_dict_set(&opts, "tune", "zerolatency", 0);
+            av_dict_set(&opts, "x265-params", "bframes=0:rc-lookahead=0:repeat-headers=1:scenecut=0:open-gop=0:min-keyint=1:pools=none:frame-threads=1:log-level=error", 0);
+            av_dict_set(&opts, "forced-idr", "1", 0);
         } else if (!strcmp(name, "mjpeg")) {
             c->pix_fmt = AV_PIX_FMT_YUVJ420P;
             c->color_range = AVCOL_RANGE_JPEG;
@@ -356,6 +371,19 @@ static bm_session *encoder_new(const char *name, const char *device, int w, int 
                 c->qmin = c->qmax = quantizer;
             }
         }
+    }
+    if (!audio_ms && chroma444) {
+        if (strcmp(name, "libx265") && strcmp(name, "hevc_nvenc")) {
+            snprintf(err, len, "encoder does not implement HEVC444");
+            goto failopts;
+        }
+        c->pix_fmt = AV_PIX_FMT_YUV444P;
+        c->profile = AV_PROFILE_HEVC_REXT;
+        av_dict_set(&opts, "profile", !strcmp(name, "libx265") ? "main444-8" : "rext", 0);
+    }
+    if (!audio_ms && full_range) {
+        c->color_range = AVCOL_RANGE_JPEG;
+        c->color_trc = AVCOL_TRC_IEC61966_2_1;
     }
     if (open_codec(s, codec, &opts, err, len) < 0)
         goto failopts;
@@ -373,11 +401,16 @@ fail:
 }
 bm_session *bm_encoder(const char *name, const char *device, int w, int h, int fps_num, int fps_den,
                        int bitrate, int audio_ms, char *err, size_t len) {
-    return encoder_new(name, device, w, h, fps_num, fps_den, bitrate, audio_ms, 0, err, len);
+    return encoder_new(name, device, w, h, fps_num, fps_den, bitrate, audio_ms, 0, 0, 0, 1, err, len);
+}
+
+bm_session *bm_video_encoder(const char *name, const char *device, int w, int h, int fps_num, int fps_den,
+                             int bitrate, int chroma444, int full_range, int low_latency, char *err, size_t len) {
+    return encoder_new(name, device, w, h, fps_num, fps_den, bitrate, 0, 0, chroma444, full_range, low_latency, err, len);
 }
 
 bm_session *bm_jpeg_encoder(int w, int h, int quality, char *err, size_t len) {
-    return encoder_new("mjpeg", "", w, h, 1, 1, 0, 0, quality, err, len);
+    return encoder_new("mjpeg", "", w, h, 1, 1, 0, 0, quality, 0, 0, 0, err, len);
 }
 
 bm_session *bm_decoder(const char *name, char *err, size_t len) {
@@ -749,7 +782,10 @@ int bm_encode(bm_session *s, const uint8_t *data, size_t size, int w, int h, con
         uint8_t *dest[4] = {f->data[0] + y * f->linesize[0] + x, NULL, NULL, NULL};
         if (f->format == AV_PIX_FMT_NV12)
             dest[1] = f->data[1] + (y / 2) * f->linesize[1] + x;
-        else {
+        else if (f->format == AV_PIX_FMT_YUV444P) {
+            dest[1] = f->data[1] + y * f->linesize[1] + x;
+            dest[2] = f->data[2] + y * f->linesize[2] + x;
+        } else {
             dest[1] = f->data[1] + (y / 2) * f->linesize[1] + x / 2;
             dest[2] = f->data[2] + (y / 2) * f->linesize[2] + x / 2;
         }
@@ -858,8 +894,44 @@ struct bm_media {
     int preroll_count, preroll_index;
     size_t preroll_bytes;
     char *url;
+    uintptr_t http_owner;
+    AVIOContext *root_io;
     atomic_int cancelled;
 };
+extern uintptr_t bm_http_open(uintptr_t, const char *);
+extern int bm_http_read(uintptr_t, uint8_t *, int);
+extern int64_t bm_http_seek(uintptr_t, int64_t, int);
+extern void bm_http_close(uintptr_t);
+static int media_http_read(void *opaque, uint8_t *buffer, int size) {
+    int result = bm_http_read((uintptr_t)opaque, buffer, size);
+    return result > 0 ? result : result == 0 ? AVERROR_EOF : AVERROR(EIO);
+}
+static int64_t media_http_seek(void *opaque, int64_t offset, int whence) {
+    int64_t result = bm_http_seek((uintptr_t)opaque, offset, whence);
+    return result < 0 ? AVERROR(EIO) : result;
+}
+static int media_http_open(AVFormatContext *context, AVIOContext **io, const char *url,
+                           int flags, AVDictionary **options) {
+    (void)options;
+    if (flags & AVIO_FLAG_WRITE) return AVERROR(EACCES);
+    uintptr_t stream = bm_http_open((uintptr_t)context->opaque, url);
+    if (!stream) return AVERROR(EIO);
+    uint8_t *buffer = av_mallocz(32768);
+    if (!buffer) { bm_http_close(stream); return AVERROR(ENOMEM); }
+    *io = avio_alloc_context(buffer, 32768, 0, (void *)stream, media_http_read, NULL, media_http_seek);
+    if (!*io) { av_free(buffer); bm_http_close(stream); return AVERROR(ENOMEM); }
+    return 0;
+}
+static int media_http_close(AVFormatContext *context, AVIOContext *io) {
+    (void)context;
+    if (io) {
+        bm_http_close((uintptr_t)io->opaque);
+        av_free(io->buffer);
+        avio_context_free(&io);
+    }
+    return 0;
+}
+void bm_media_set_http(bm_media *m, uintptr_t owner) { m->http_owner = owner; }
 int bm_media_available(void) {
     return avio_find_protocol_name("http://localhost/") &&
            avio_find_protocol_name("https://localhost/") && av_find_input_format("mov") &&
@@ -895,6 +967,8 @@ static void media_close_impl(bm_media *m) {
     if (!m)
         return;
     avformat_close_input(&m->input);
+    media_http_close(NULL, m->root_io);
+    m->root_io = NULL;
     av_bsf_free(&m->filters[0]);
     av_bsf_free(&m->filters[1]);
     media_clear_preroll(m);
@@ -913,6 +987,15 @@ static int media_open_impl(bm_media *m, const char *url, char *err, size_t len) 
     if (!m->input)
         return -1;
     m->input->interrupt_callback = (AVIOInterruptCB){media_cancelled, m};
+    m->input->opaque = (void *)m->http_owner;
+    m->input->io_open = media_http_open;
+    m->input->io_close2 = media_http_close;
+    media_http_close(NULL, m->root_io);
+    m->root_io = NULL;
+    int opened = media_http_open(m->input, &m->root_io, url, AVIO_FLAG_READ, NULL);
+    if (opened < 0) return error_code(err, len, "open media HTTP resource", opened);
+    m->input->pb = m->root_io;
+    m->input->flags |= AVFMT_FLAG_CUSTOM_IO;
     AVDictionary *opts = NULL;
     // This also restricts redirects, HLS segments and key URIs. Never open local
     // files or arbitrary FFmpeg protocols from a sender-supplied playlist.

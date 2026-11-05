@@ -34,6 +34,8 @@ type Image struct {
 	ptr           *C.bk_vk_image
 	Width, Height int
 	NV12          bool
+	leases        int
+	closing       bool
 }
 
 func New(major, minor uint32) (*Converter, error) {
@@ -75,7 +77,7 @@ func (i *Image) Readback() ([]byte, error) {
 	c := i.owner
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if i.ptr == nil {
+	if i.ptr == nil || i.closing {
 		return nil, fmt.Errorf("Vulkan image closed")
 	}
 	var data unsafe.Pointer
@@ -105,11 +107,18 @@ func (i *Image) Close() {
 	c := i.owner
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if i.ptr != nil {
+	i.closing = true
+	i.finish()
+}
+
+// Called with the converter lock. Async GPU readers hold a lease after the
+// frame owner closes its Image; the final completion releases GPU memory.
+func (i *Image) finish() {
+	if i.closing && i.leases == 0 && i.ptr != nil {
 		C.bk_vk_image_free(i.ptr)
 		i.ptr = nil
-		c.images--
-		c.finish()
+		i.owner.images--
+		i.owner.finish()
 	}
 }
 func (c *Converter) finish() {
@@ -135,4 +144,19 @@ func nativeSource(f dmabuf.Frame) C.bk_vk_source {
 	}
 	return source
 
+}
+
+// NativeSurfaceHandles borrows the immutable image and device for submission.
+// The native encoder retains both before the submitting frame lease expires.
+func NativeSurfaceHandles(s *Surface) (uintptr, uintptr, error) {
+	if s == nil || s.Image == nil || s.Image.owner == nil {
+		return 0, 0, fmt.Errorf("Vulkan image required")
+	}
+	i := s.Image
+	i.owner.mu.Lock()
+	defer i.owner.mu.Unlock()
+	if i.ptr == nil || i.closing {
+		return 0, 0, fmt.Errorf("Vulkan image closed")
+	}
+	return uintptr(unsafe.Pointer(i.ptr)), uintptr(unsafe.Pointer(i.owner.ptr)), nil
 }

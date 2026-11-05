@@ -1,7 +1,7 @@
 # Experimental ARD capture client
 
 `video.source: ard://host[:port]` connects to Mac Screen Sharing as a capture
-source with remote keyboard/mouse input. The implementation is in `internal/ard`.
+source with remote keyboard/mouse input.
 Its High Performance path receives single-picture HEVC and decodes it to BGRA.
 
 ## Configuration
@@ -47,16 +47,8 @@ The HEVC path uses the optional FFmpeg software decoder. Follow
 
 ## Supported behavior and limits
 
-Apple account authentication types 30 and 33, keyed media negotiation,
-AES-CBC/ComCryption control records and authenticated SRTP HEVC reception are
-implemented. An audio offer is required during negotiation, but ARD audio
-forwarding is not implemented.
-
-The receiver accepts single NAL, aggregation and fragmentation packets, with
-bounded reordering and replay/integrity checks. Damaged pictures are discarded;
-dependent output waits for an IRAP with VPS/SPS/PPS. SRTCP reports, FIR and a
-rate-limited media restart provide recovery. Source RTP timing is retained;
-RTCP sender-clock synchronization and encoded downstream passthrough are absent.
+ARD audio forwarding is unsupported. Damaged video can require a new keyframe
+before playback resumes. Encoded downstream passthrough is unavailable.
 
 Input supports VNC keysyms, absolute/relative movement, three buttons and vertical
 wheel. Generic RFB cursor shapes can reach VNC/RDP output; Apple cached alpha
@@ -67,24 +59,3 @@ state. An idle desktop is distinguished from a terminated stream.
 Only one physical display and complete pictures up to 8,912,896 luma samples are
 supported. Compound/tiled HEVC, private displays, High Performance H.264 and
 hardware decode are unsupported. HEVC 4:4:4 compatibility remains unverified.
-
-## Validation
-
-After [preparing build inputs](build.md):
-
-```sh
-go test -race ./internal/ard ./internal/bridge ./internal/vnc ./internal/app
-ANYKVM_TEST_AVMEDIA=1 ANYKVM_FFMPEG_LIBDIR=/absolute/path/to/ffmpeg9/lib \
-  go test -tags ffmpeg -race ./internal/ard -run TestHEVCEncryptedCaptureRoundTrip -v
-```
-
-Tests cover credential ciphers, SRTP tampering/replay/reordering, HEVC assembly,
-fallback, lifecycle, input release and synthetic encrypted capture. Real-Mac
-validation is still needed for HEVC negotiation/4:4:4, codec parameters, cursor
-behavior, idle/resize, loss recovery, reconnect, takeover and downstream output.
-
-Remaining work is in [TODO](../TODO.md#capture-sources-ard-client).
-
-## References
-
-- [rootshell-vnc](https://github.com/kitknox/rootshell-vnc)

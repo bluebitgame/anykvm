@@ -24,6 +24,8 @@ type surfaceTestConn struct {
 	onGraphics             func(uint16, []byte)
 	frames                 chan struct{}
 	allowScaled            bool
+	allowSolid             bool
+	allowClipped           bool
 	resets, scaledMaps     int
 	surfaces               map[int]image.Point
 	mapped                 map[int]image.Rectangle
@@ -32,6 +34,26 @@ type surfaceTestConn struct {
 }
 
 func (c *surfaceTestConn) Write(packet []byte) (int, error) {
+	// TLS writes may coalesce several complete TPKTs. Packet framing, rather
+	// than the sender's Write boundaries, defines the virtual-channel stream.
+	size := len(packet)
+	for len(packet) > 0 {
+		if len(packet) < 4 {
+			return size - len(packet), fmt.Errorf("short TPKT")
+		}
+		n := int(be.Uint16(packet[2:]))
+		if n < 4 || n > len(packet) {
+			return size - len(packet), fmt.Errorf("invalid TPKT length")
+		}
+		if _, err := c.writePacket(packet[:n]); err != nil {
+			return size - len(packet), err
+		}
+		packet = packet[n:]
+	}
+	return size, nil
+}
+
+func (c *surfaceTestConn) writePacket(packet []byte) (int, error) {
 	p, _, err := readPacket(bytes.NewReader(packet))
 	if err != nil {
 		return 0, err
@@ -131,10 +153,10 @@ func (c *surfaceTestConn) Write(packet []byte) (int, error) {
 				c.progressiveInitialized = false
 			}
 		case 0xf:
-			if c.surfaceW != c.outputW || c.surfaceH != c.outputH {
+			if !c.allowClipped && (c.surfaceW != c.outputW || c.surfaceH != c.outputH) {
 				return 0, fmt.Errorf("mapped surface dimensions differ from graphics output")
 			}
-			c.mapped[int(le.Uint16(body))] = image.Rect(0, 0, c.outputW, c.outputH)
+			c.mapped[int(le.Uint16(body))] = image.Rect(0, 0, c.surfaceW, c.surfaceH).Intersect(image.Rect(0, 0, c.outputW, c.outputH))
 		case 0x17:
 			if !c.allowScaled || len(body) != 20 {
 				return 0, fmt.Errorf("unexpected scaled mapping")
@@ -149,6 +171,19 @@ func (c *surfaceTestConn) Write(packet []byte) (int, error) {
 			c.scaledMaps++
 		case 4:
 			id := int(le.Uint16(body))
+			if id == 1 {
+				bounds, ok := c.surfaces[id]
+				if !ok || len(body) < 8 || len(body) != 8+8*int(le.Uint16(body[6:])) {
+					return 0, fmt.Errorf("invalid SolidFill body")
+				}
+				for at := 8; at < len(body); at += 8 {
+					x, y, right, bottom := int(le.Uint16(body[at:])), int(le.Uint16(body[at+2:])), int(le.Uint16(body[at+4:])), int(le.Uint16(body[at+6:]))
+					if x >= right || y >= bottom || right > bounds.X || bottom > bounds.Y {
+						return 0, fmt.Errorf("SolidFill outside surface")
+					}
+				}
+				break
+			}
 			if !c.allowScaled || c.surfaces[id] != image.Pt(1, 1) || !bytes.Equal(body[2:], []byte{0, 0, 0, 255, 1, 0, 0, 0, 0, 0, 1, 0, 1, 0}) {
 				return 0, fmt.Errorf("invalid black bar surface %d", id)
 			}

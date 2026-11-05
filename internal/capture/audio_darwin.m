@@ -150,7 +150,7 @@ void* avfoundation_audio_start(const char *deviceName, int sampleRate, int chann
         };
 
         AnyKVMAudioDelegate *delegate = [[AnyKVMAudioDelegate alloc] init];
-        dispatch_queue_t queue = dispatch_queue_create("anykvm.audio", DISPATCH_QUEUE_SERIAL);
+        dispatch_queue_t queue = dispatch_queue_create("anykvm.audio", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
         [output setSampleBufferDelegate:delegate queue:queue];
 
         if (![session canAddOutput:output]) {

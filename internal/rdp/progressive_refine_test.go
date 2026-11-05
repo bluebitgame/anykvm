@@ -50,7 +50,7 @@ func TestProgressiveFirstPreservesSolidColors(t *testing.T) {
 	}
 	for _, rgb := range [][3]byte{{200, 190, 180}, {90, 110, 120}, {200, 199, 200}, {255, 255, 255}} {
 		pixels := bytes.Repeat([]byte{rgb[2], rgb[1], rgb[0], 255}, w*h)
-		cache := make([]int32, progressiveTileCoefficients)
+		cache := make([]int16, progressiveTileCoefficients)
 		full := tiles(encodeProgressivePass(pixels, w, h, rects, 1, true, 6, progressiveBGRA, 0, false, cache))
 		for bits := 1; bits <= 4; bits++ {
 			first := tiles(encodeProgressivePass(pixels, w, h, rects, 1, true, 6, progressiveBGRA, bits, false, cache))
@@ -72,7 +72,7 @@ func TestProgressiveFirstPreservesSolidColors(t *testing.T) {
 }
 
 func TestProgressiveLayeredNativeEquivalence(t *testing.T) {
-	modes := []string{"native-scalar", "native-sse2", "native-avx2"}
+	modes := []string{"native-scalar", "native-sse2", "native-ssse3", "native-sse41", "native-sse42", "native-avx2", "native-avx512"}
 	if runtime.GOARCH == "arm64" {
 		modes = append(modes, "native")
 	}
@@ -101,7 +101,7 @@ func TestProgressiveLayeredNativeEquivalence(t *testing.T) {
 									pixels = progressiveNV12Pixels(w, h, pattern)
 								}
 								rects := dirtyProgressiveRectsFormat(pixels, nil, w, h, format)
-								cache := make([]int32, ((w+63)/64)*((h+63)/64)*progressiveTileCoefficients)
+								cache := make([]int16, ((w+63)/64)*((h+63)/64)*progressiveTileCoefficients)
 								for i := 0; i < len(rects); {
 									end := progressiveBatchEnd(rects, i)
 									batch := rects[i:end]
@@ -149,7 +149,7 @@ func TestProgressiveRefinementState(t *testing.T) {
 	if _, err := e.encode(pixels, 129, 65, rects, 1); err != nil {
 		t.Fatal(err)
 	}
-	old := append([]int32(nil), e.coefficients...)
+	old := append([]int16(nil), e.coefficients...)
 	pixels = progressivePixels(129, 65, "noise")
 	if _, err := e.encode(pixels, 129, 65, rects[1:2], 2); err != nil {
 		t.Fatal(err)
@@ -189,7 +189,7 @@ func TestProgressiveRefinementState(t *testing.T) {
 
 type failedLayeredCodec struct{ failedProgressiveCodec }
 
-func (e *failedLayeredCodec) encodePass([]byte, int, int, []bitmapRect, uint32, bool, progressivePixelFormat, int, bool, []int32) ([]byte, error) {
+func (e *failedLayeredCodec) encodePass([]byte, int, int, []bitmapRect, uint32, bool, progressivePixelFormat, int, bool, []int16) ([]byte, error) {
 	return nil, errors.New("injected layered failure")
 }
 
@@ -206,7 +206,7 @@ func TestProgressiveLayeredFailureFallback(t *testing.T) {
 			if _, err := e.encode(pixels, 64, 64, rects, 1); err != nil {
 				t.Fatal(err)
 			}
-			cache := append([]int32(nil), e.coefficients...)
+			cache := append([]int16(nil), e.coefficients...)
 			broken := &failedLayeredCodec{}
 			e.native = broken
 			e.required = required
@@ -287,7 +287,7 @@ type captureDuringUpgradeCodec struct {
 	queued chan bridge.Frame
 }
 
-func (e *captureDuringUpgradeCodec) encodePass(pixels []byte, w, h int, rects []bitmapRect, frame uint32, first bool, format progressivePixelFormat, bits int, upgrade bool, cache []int32) ([]byte, error) {
+func (e *captureDuringUpgradeCodec) encodePass(pixels []byte, w, h int, rects []bitmapRect, frame uint32, first bool, format progressivePixelFormat, bits int, upgrade bool, cache []int16) ([]byte, error) {
 	encoded := encodeProgressivePass(pixels, w, h, rects, frame, first, 6, format, bits, upgrade, cache)
 	e.queued <- bridge.Frame{}
 	return encoded, nil

@@ -19,6 +19,9 @@ func (c *client) requestedOutputSize(w, h int) (int, int) {
 // canvas to that size instead of decoding a native AU just to rescale it.
 // Keep the client's requested layout separately for local-screen targets.
 func (c *client) videoOutputSize(f bridge.Frame) (int, int) {
+	if f.VirtualDesktop {
+		return f.Width, f.Height
+	}
 	maxW, maxH := f.OutputMaxW&^1, f.OutputMaxH&^1
 	if c.scaledMapping {
 		return sourceEncodingSize(f.Width, f.Height, maxW, maxH)
@@ -36,6 +39,9 @@ func (c *client) videoOutputSize(f bridge.Frame) (int, int) {
 }
 
 func (c *client) bitmapOutputSize(f bridge.Frame, w, h int) (int, int) {
+	if f.VirtualDesktop {
+		return w, h
+	}
 	if c.scaledMapping {
 		return sourceEncodingSize(w, h, f.OutputMaxW, f.OutputMaxH)
 	}
@@ -124,11 +130,11 @@ func scaleAxis(source, target, stride int) []scaleSample {
 
 // Fallback for capture devices without output scaling. Bilinear interpolation
 // keeps desktop text smooth; captures already at the target size bypass it.
-func scaleBitmap(pixels []byte, f bridge.Frame, w, h int) ([]byte, bridge.Frame) {
+func scaleBitmap(pixels []byte, f bridge.Frame, w, h int, even ...bool) ([]byte, bridge.Frame) {
 	if f.Width == w && f.Height == h {
 		return pixels, f
 	}
-	fit := fittedFrameRect(f.Width, f.Height, w, h, false)
+	fit := fittedFrameRect(f.Width, f.Height, w, h, len(even) > 0 && even[0])
 	xaxis, yaxis := scaleAxis(f.Width, fit.Dx(), 4), scaleAxis(f.Height, fit.Dy(), f.Width*4)
 	out := make([]byte, w*h*4)
 	for i := 3; i < len(out); i += 4 {

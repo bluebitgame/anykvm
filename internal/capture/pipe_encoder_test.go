@@ -235,16 +235,22 @@ func TestPipeEncoderYUVPassthrough(t *testing.T) {
 
 func captureOne(t *testing.T, d Device, timeout time.Duration) *Frame {
 	t.Helper()
+	return pollCaptureFrame(t, d, timeout, 5*time.Millisecond)
+}
+
+func pollCaptureFrame(t *testing.T, d Device, timeout, interval time.Duration) *Frame {
+	t.Helper()
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		f, err := d.Capture()
 		if err != nil {
 			t.Fatalf("capture: %v", err)
 		}
-		if f != nil && len(f.Data) > 0 {
+		// Region and surface frames can carry their payload outside Data.
+		if f != nil {
 			return f
 		}
-		time.Sleep(5 * time.Millisecond)
+		time.Sleep(interval)
 	}
 	t.Fatal("no frame within timeout")
 	return nil

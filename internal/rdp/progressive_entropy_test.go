@@ -19,7 +19,7 @@ func TestProgressiveNativeEntropy(t *testing.T) {
 		t.Skip("C compiler unavailable")
 	}
 	program := filepath.Join(t.TempDir(), "progressive-entropy")
-	command := exec.Command(compiler, "-std=c11", "-O3", "testdata/progressive_entropy.c", "progressive_avx2.c", "-o", program)
+	command := exec.Command(compiler, "-std=c11", "-O3", "testdata/progressive_entropy.c", "progressive_avx2.c", "progressive_avx512.c", "progressive_sse42_core.c", "progressive_ssse3_core.c", "progressive_avx2_core.c", "progressive_avx512_core.c", "progressive_neon_core.c", "-o", program)
 	if output, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("compile entropy fixture: %v\n%s", err, output)
 	}
@@ -39,10 +39,33 @@ func TestProgressiveNativeEntropy(t *testing.T) {
 			expected = append(expected, w.data)
 		}
 	}
+	// The local RLGR reservoir accepts complete 64-bit codes at every alignment.
+	for prefix := 0; prefix < 64; prefix++ {
+		for count := 0; count <= 64; count++ {
+			pairs := [][2]uint64{{rng.Uint64(), uint64(prefix)}, {rng.Uint64(), uint64(count)}, {rng.Uint64(), 64}}
+			binary.Write(&inputs, binary.LittleEndian, [4]uint32{3, 0, uint32(len(pairs)), 0})
+			w := rfxBitWriter{}
+			total := 0
+			appendBits := func(value uint64, n int) {
+				if n > 32 {
+					w.bits(uint32(value>>32), n-32)
+					n = 32
+				}
+				w.bits(uint32(value), n)
+			}
+			for _, pair := range pairs {
+				binary.Write(&inputs, binary.LittleEndian, [3]uint32{uint32(pair[0]), uint32(pair[0] >> 32), uint32(pair[1])})
+				appendBits(pair[0], int(pair[1]))
+				total += int(pair[1])
+			}
+			appendBits(0, (64-total%64)%64)
+			expected = append(expected, w.data)
+		}
+	}
 	modes := []struct {
 		name   string
 		number uint32
-	}{{"native-scalar", 0}, {"native-sse2", 1}, {"native-avx2", 2}}
+	}{{"native-scalar", 0}, {"native-sse2", 1}, {"native-avx2", 2}, {"native-avx512", 3}}
 	if runtime.GOARCH == "arm64" {
 		modes = modes[:1]
 		modes = append(modes, struct {
@@ -84,9 +107,15 @@ func TestProgressiveNativeEntropy(t *testing.T) {
 		}
 		for extra := uint32(1); extra <= 4; extra++ {
 			for _, count := range []int{0, 1, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 4015, 4096} {
-				for kind := 0; kind < 2; kind++ {
+				for kind := 0; kind < 4; kind++ {
 					values := make([]int32, count)
-					if kind == 1 {
+					if kind >= 2 && count > 0 {
+						maximum := int32(1<<extra) - 1
+						values[count-1] = maximum
+						if kind == 3 {
+							values[count-1] = -maximum
+						}
+					} else if kind == 1 {
 						maximum := int32(1<<extra) - 1
 						for i := range values {
 							if rng.Intn(4) == 0 {
@@ -95,6 +124,13 @@ func TestProgressiveNativeEntropy(t *testing.T) {
 						}
 					}
 					appendCoefficients(2, mode.number, extra, values, encodeProgressiveSRL(values, int(extra)))
+					if extra <= 2 {
+						appendCoefficients(4, mode.number, extra, values, encodeProgressiveSRL(values, int(extra)))
+						appendCoefficients(5, mode.number, extra, values, encodeProgressiveSRL(values, int(extra)))
+						if extra == 1 {
+							appendCoefficients(6, mode.number, extra, values, encodeProgressiveSRL(values, int(extra)))
+						}
+					}
 				}
 			}
 		}

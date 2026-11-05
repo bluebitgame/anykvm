@@ -13,8 +13,14 @@ import (
 const progressiveTileCoefficients = 3 * 4096
 const progressiveRefineCacheBytes = 128 << 20
 
+// ICT is bounded by +/-4096. First-level extrapolation grows by at most 3
+// per axis, then each later low pass by 2: 4096*9*4*4 = 589824. Quantization
+// >= 6 divides by at least 32, bounding retained values to +/-18432. Lifting
+// and LL differencing still use int32 intermediates.
+const progressiveCachedCoefficientMax = 18432
+
 type nativeProgressiveLayered interface {
-	encodePass([]byte, int, int, []bitmapRect, uint32, bool, progressivePixelFormat, int, bool, []int32) ([]byte, error)
+	encodePass([]byte, int, int, []bitmapRect, uint32, bool, progressivePixelFormat, int, bool, []int16) ([]byte, error)
 }
 
 func validateProgressiveRefinement(bits int) error {
@@ -43,13 +49,18 @@ func (e *progressiveEncoder) initRefinement(w, h int) {
 	if e.refineBits == 0 {
 		return
 	}
-	if n > progressiveRefineCacheBytes/(4*progressiveTileCoefficients) {
+	_, resident := e.native.(interface{ residentCoefficients() })
+	coefficientBytes := 2
+	if resident {
+		coefficientBytes = 4 // GPU words also retain prepared entropy input.
+	}
+	if n > progressiveRefineCacheBytes/(coefficientBytes*progressiveTileCoefficients) {
 		logging.Infof("rdp: Progressive %dx%d exceeds refinement cache limit; using SIMPLE", w, h)
 		return
 	}
 	// GPU backends own the coefficient cache; only scheduling bits live here.
-	if _, resident := e.native.(interface{ residentCoefficients() }); !resident {
-		e.coefficients = make([]int32, n*progressiveTileCoefficients)
+	if !resident {
+		e.coefficients = make([]int16, n*progressiveTileCoefficients)
 	}
 	e.pending = make([]bool, n)
 	e.stages = make([]uint8, n)
@@ -58,6 +69,9 @@ func (e *progressiveEncoder) initRefinement(w, h int) {
 func progressiveTileIndex(w, x, y int) int { return (y/64)*((w+63)/64) + x/64 }
 
 func (e *progressiveEncoder) discardRefinements() {
+	if g := e.asyncGPU(); g != nil {
+		g.framePending = 0
+	}
 	clear(e.pending)
 	clear(e.stages)
 	e.refineCursor = 0
@@ -69,6 +83,9 @@ func (e *progressiveEncoder) pendingRects(limit int) []bitmapRect {
 
 func (e *progressiveEncoder) hasRefinements() bool {
 	if e != nil {
+		if g := e.asyncGPU(); g != nil && g.frameActive {
+			return g.framePending != 0
+		}
 		for _, pending := range e.pending {
 			if pending {
 				return true
@@ -113,6 +130,10 @@ func (e *progressiveEncoder) encodeLayered(pixels []byte, rects []bitmapRect, fr
 	if upgrade {
 		bits += int(e.tileStage(progressiveTileIndex(e.w, rects[0].x, rects[0].y)))
 	}
+	return e.encodeLayeredPass(pixels, rects, frame, format, bits, upgrade)
+}
+
+func (e *progressiveEncoder) encodeLayeredPass(pixels []byte, rects []bitmapRect, frame uint32, format progressivePixelFormat, bits int, upgrade bool) ([]byte, error) {
 	if native, ok := e.native.(nativeProgressiveLayered); ok {
 		out, err := native.encodePass(pixels, e.w, e.h, rects, frame, e.first, format, bits, upgrade, e.coefficients)
 		if err == nil {
@@ -137,10 +158,11 @@ func (e *progressiveEncoder) tileStage(i int) uint8 {
 	return 1
 }
 
-// Source copies need final pixels before their scratch snapshot. Complete both
-// remaining stages, retaining separate progressive packets and sign histories.
+// Source copies need final pixels before their scratch snapshot. CPU-owned
+// coefficients can complete FIRST directly; GPU caches retain the staged path.
 func (e *progressiveEncoder) finishUpgrades(rects []bitmapRect, frame uint32) ([][]byte, error) {
 	var out [][]byte
+	_, resident := e.native.(interface{ residentCoefficients() })
 	for stage := uint8(1); stage <= 2; stage++ {
 		var batch []bitmapRect
 		for _, r := range rects {
@@ -150,10 +172,16 @@ func (e *progressiveEncoder) finishUpgrades(rects []bitmapRect, frame uint32) ([
 			}
 		}
 		if len(batch) > 0 {
-			packet, err := e.upgrade(batch, frame)
+			direct := stage == 1 && len(e.coefficients) != 0 && !resident
+			bits := 0
+			if direct {
+				bits = progressiveUpgradeDirect100
+			}
+			packet, err := e.prepareUpgradePass(batch, frame, bits)
 			if err != nil {
 				return nil, err
 			}
+			e.commitUpgradePass(batch, direct)
 			out = append(out, packet)
 		}
 	}
@@ -172,10 +200,15 @@ func (e *progressiveEncoder) upgrade(rects []bitmapRect, frame uint32) ([]byte, 
 // GPU. Background work can discard this packet without advancing the client's
 // precision/sign history; commit only after its transport write succeeds.
 func (e *progressiveEncoder) prepareUpgrade(rects []bitmapRect, frame uint32) ([]byte, error) {
-	if e.closed || len(e.pending) == 0 || len(rects) == 0 || len(rects) > progressiveBatchRects {
+	return e.prepareUpgradePass(rects, frame, 0)
+}
+
+func (e *progressiveEncoder) prepareUpgradePass(rects []bitmapRect, frame uint32, bits int) ([]byte, error) {
+	if e.closed || len(e.pending) == 0 || len(rects) == 0 || len(rects) > 16384 {
 		return nil, errors.New("invalid Progressive upgrade batch")
 	}
-	for i, r := range rects {
+	seen := make(map[int]bool, len(rects))
+	for _, r := range rects {
 		if r.x < 0 || r.y < 0 || r.x%64 != 0 || r.y%64 != 0 || r.x >= e.w || r.y >= e.h ||
 			r.w != min(64, e.w-r.x) || r.h != min(64, e.h-r.y) ||
 			!e.pending[progressiveTileIndex(e.w, r.x, r.y)] {
@@ -184,15 +217,40 @@ func (e *progressiveEncoder) prepareUpgrade(rects []bitmapRect, frame uint32) ([
 		if e.tileStage(progressiveTileIndex(e.w, r.x, r.y)) != e.tileStage(progressiveTileIndex(e.w, rects[0].x, rects[0].y)) {
 			return nil, errors.New("mixed Progressive upgrade stages")
 		}
-		for _, prior := range rects[:i] {
-			if prior.x == r.x && prior.y == r.y {
-				return nil, errors.New("duplicate Progressive upgrade tile")
-			}
+		if bits != 0 && (bits != progressiveUpgradeDirect100 || e.tileStage(progressiveTileIndex(e.w, r.x, r.y)) != 1 || len(e.coefficients) == 0) {
+			return nil, errors.New("direct Progressive completion requires CPU-owned FIRST coefficients")
 		}
+		index := progressiveTileIndex(e.w, r.x, r.y)
+		if seen[index] {
+			return nil, errors.New("duplicate Progressive upgrade tile")
+		}
+		seen[index] = true
+	}
+	// Packet-sized encoder batches do not cap the frame's refinement budget.
+	if len(rects) > progressiveBatchRects {
+		var packets []byte
+		for start := 0; start < len(rects); start += progressiveBatchRects {
+			packet, err := e.prepareUpgradePass(rects[start:min(start+progressiveBatchRects, len(rects))], frame, bits)
+			if err != nil {
+				return nil, err
+			}
+			packets = append(packets, packet...)
+		}
+		return packets, nil
 	}
 	started := time.Now()
-	out, err := e.encodeLayered(nil, rects, frame, progressiveBGRA, true)
-	if err == nil {
+	var out []byte
+	var err error
+	if bits == 0 {
+		out, err = e.encodeLayered(nil, rects, frame, progressiveBGRA, true)
+	} else {
+		out, err = e.encodeLayeredPass(nil, rects, frame, progressiveBGRA, bits, true)
+	}
+	deferred := false
+	if g, ok := e.native.(*gpuProgressiveCodec); ok {
+		deferred = g.deferred != nil
+	}
+	if err == nil && !deferred {
 		cost := max(time.Nanosecond, time.Since(started)/time.Duration(len(rects)))
 		e.upgradeCostAt = time.Now()
 		if e.upgradeTileCost == 0 || cost > e.upgradeTileCost {
@@ -205,22 +263,26 @@ func (e *progressiveEncoder) prepareUpgrade(rects []bitmapRect, frame uint32) ([
 }
 
 func (e *progressiveEncoder) commitUpgrade(rects []bitmapRect) {
+	e.commitUpgradePass(rects, false)
+}
+
+func (e *progressiveEncoder) commitUpgradePass(rects []bitmapRect, final bool) {
 	for _, r := range rects {
 		i := progressiveTileIndex(e.w, r.x, r.y)
 		stage := e.tileStage(i)
 		if len(e.stages) != len(e.pending) {
 			e.stages = make([]uint8, len(e.pending))
 		}
-		e.pending[i] = stage == 1
+		e.pending[i] = stage == 1 && !final
 		e.stages[i] = 0
-		if stage == 1 {
+		if e.pending[i] {
 			e.stages[i] = 2
 		}
 		e.refineCursor = (i + 1) % len(e.pending)
 	}
 }
 
-func encodeProgressivePass(pixels []byte, w, h int, rects []bitmapRect, frame uint32, first bool, quantization int, format progressivePixelFormat, bits int, upgrade bool, cache []int32) []byte {
+func encodeProgressivePass(pixels []byte, w, h int, rects []bitmapRect, frame uint32, first bool, quantization int, format progressivePixelFormat, bits int, upgrade bool, cache []int16) []byte {
 	var tiles []byte
 	count := 0
 	for _, r := range rects {
@@ -254,15 +316,7 @@ func encodeProgressivePass(pixels []byte, w, h int, rects []bitmapRect, frame ui
 					for c := 0; c < 3; c++ {
 						coeffs := progressiveReduceDWT(planes[c][:])
 						quantizeProgressive(coeffs, quantization)
-						copy(base[c*4096:], coeffs)
-						// FIRST uses the stage's per-band precision; retain full
-						// coefficients in the cache for the two UPGRADE passes.
-						for i := 0; i < len(coeffs); i++ {
-							coeffs[i] = progressiveCoarse(coeffs[i], bits, c, i)
-						}
-						for i := 4095; i > progressiveReduceLL; i-- {
-							coeffs[i] -= coeffs[i-1]
-						}
+						prepareProgressiveFirst(coeffs, base[c*4096:][:4096], bits, c)
 						components[c] = encodeRLGR1(coeffs)
 					}
 					body := join([]byte{0, 0, 0}, u16(x/64), u16(y/64), []byte{0, 0},
@@ -281,13 +335,14 @@ func progressiveLayeredWire(rects []bitmapRect, frame uint32, first bool, quanti
 	return progressiveWire(rects, frame, first, quantization, bits, upgrade, tiles, count, true)
 }
 
-func encodeProgressiveUpgradeComponent(coeffs []int32, bits int) ([]byte, []byte) {
+func encodeProgressiveUpgradeComponent[T ~int16 | ~int32](coeffs []T, bits int) ([]byte, []byte) {
 	var srlValues [progressiveReduceLL]int32
 	n := 0
 	raw := rfxBitWriter{}
 	mask := int32(1<<bits) - 1
 	// LL3's BitPos does not change; the decoder skips that band entirely.
-	for _, v := range coeffs[:progressiveReduceLL] {
+	for _, value := range coeffs[:progressiveReduceLL] {
+		v := int32(value)
 		magnitude := v
 		if magnitude < 0 {
 			magnitude = -magnitude

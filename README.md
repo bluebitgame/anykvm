@@ -1,67 +1,26 @@
 # AnyKVM
 
-AnyKVM is a Go application for capturing and remotely controlling computers and
-devices on macOS, Windows and Linux, configured through one YAML file.
-
-- **Capture:** desktop screens, cameras/capture cards, VNC/RTSP/RDP/ARD,
-  Linux SPICE (local GL / remote TCP, experimental), Android (scrcpy), and iPhone/iPad
-  (USB, CoreDevice and AirPlay).
-- **View and control:** browser, VNC, RDP, GameStream/Moonlight, or an optional
-  SDL2 local viewer, with multiple targets and viewer takeover.
-- **Input and audio:** local or serial/BLE/USB HID backends, source audio and
-  supported system-audio capture.
-
-Available backends depend on OS, drivers and hardware. The guides below describe
-experimental protocol/device support and its limits.
+AnyKVM lets you view and control computers, capture cards and mobile devices from
+a browser, VNC, RDP, GameStream/Moonlight or an optional SDL2 viewer. It runs on
+macOS, Windows and Linux. Capture, audio and input support depend on the host
+and connected hardware.
 
 ## Quick start
 
-Download a prebuilt archive from [GitHub Releases](https://github.com/bluebitgame/anykvm/releases),
-or build from source below. See [automated builds and releases](docs/build.md#github-actions-and-releases)
-for supported packages and runtime dependencies.
+1. Download the archive for your OS and CPU from [GitHub Releases](https://github.com/bluebitgame/anykvm/releases).
+   Extract the entire archive so the executable can find its runtime libraries.
+   To compile it yourself, follow the [build guide](docs/build.md).
+2. For a first run, launch `anykvm` (`anykvm.exe` on Windows). It creates
+   `config.yaml` beside the executable and starts the Web viewer on
+   [127.0.0.1:8080](http://127.0.0.1:8080/).
+3. Run `anykvm -list-devices` to find your capture and input devices. Edit
+   `config.yaml` to select a target, then restart AnyKVM. See
+   [configuration and authentication](docs/configuration.md) before enabling LAN access.
 
-Install the [build prerequisites](docs/build.md#requirements), then build for the
-current host:
+## Guides
 
-```sh
-python3 tools/build.py --targets native
-```
-
-The executable is `build/releases/<os>-<arch>/anykvm` (`anykvm.exe` on Windows).
-Use that executable for the commands below, or add its directory to PATH.
-
-Generate a configuration and list available devices:
-
-```sh
-anykvm -gen-config config.yaml
-anykvm -list-devices
-```
-
-Edit `config.yaml` to select capture, input and audio using the
-[configuration guide](docs/configuration.md), then run:
-
-```sh
-anykvm -config config.yaml
-```
-
-Open [the Web viewer](http://127.0.0.1:8080/). Other listeners are disabled by
-default. Platform capture/input permissions are covered in the setup guides.
-
-## Documentation
-
-- [Configuration, authentication and Web settings](docs/configuration.md).
-- [Local capture, audio and input](docs/capture.md).
-- [Android capture, audio and control](docs/android.md).
-- Remote sources: [VNC/RTSP/RDP and Wake-on-LAN](docs/network-sources.md),
-  [Apple Screen Sharing / ARD](docs/ard-client.md),
-  [Linux SPICE](docs/spice-source.md).
-- iPhone/iPad: [USB and CoreDevice](docs/iphone-coredevice.md),
-  [AirPlay](docs/iphone-airplay.md).
-- Viewer access: [Web, VNC and local viewer](docs/viewing.md),
-  [RDP server](docs/rdp-server.md), [GameStream/Moonlight](docs/gamestream.md).
-- [Automatic startup and services](docs/service.md).
-- [Builds, media libraries, development and tests](docs/build.md),
-  [native capture buffers](docs/capture-native-buffers.md).
-- [HID firmware, builds and shared protocol](firmware/README.md).
-
-Remaining work and known issues are tracked in [TODO](TODO.md).
+- **Local sources** — [Screens, cameras, capture cards, audio and input](docs/capture.md) · [Windows virtual display driver](docs/windows-virtual-display.md)
+- **Mobile sources** — [Android](docs/android.md) · [iPhone/iPad over USB](docs/iphone-coredevice.md) · [AirPlay](docs/iphone-airplay.md)
+- **Network sources** — [VNC, RTSP and RDP](docs/network-sources.md) · [Apple Screen Sharing](docs/ard-client.md) · [Linux SPICE](docs/spice-source.md)
+- **Viewers** — [Web, VNC and local viewer](docs/viewing.md) · [RDP](docs/rdp-server.md) · [GameStream/Moonlight](docs/gamestream.md)
+- **Installation** — [Builds and releases](docs/build.md) · [Automatic startup](docs/service.md) · [HID firmware and wiring](firmware/README.md)

@@ -113,6 +113,7 @@ func (d *rdp8LiteDecoder) record(v byte) {
 
 // decode commits history only after a complete valid segment. DVC compressed
 // PDUs contain one segment, with an 8192-byte expansion and history limit.
+// Uncompressed output borrows the packet; history owns a separate snapshot.
 func (d *rdp8LiteDecoder) decode(p []byte) ([]byte, error) {
 	if len(p) < 2 || len(p) > vcChunk {
 		return nil, fmt.Errorf("%w: RDP8 Lite container length %d", errProtocol, len(p))
@@ -142,7 +143,7 @@ func (d *rdp8LiteDecoder) decode(p []byte) ([]byte, error) {
 		if len(p) > liteWindow {
 			return nil, fmt.Errorf("%w: RDP8 Lite raw segment exceeds 8192 bytes", errProtocol)
 		}
-		out = append([]byte(nil), p...)
+		out = p
 		for _, v := range out {
 			next.record(v)
 		}

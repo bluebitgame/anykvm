@@ -240,11 +240,11 @@ func observe(label string, values map[string]time.Duration, trace *Trace) {
 	}
 	for name, value := range values {
 		// Bound memory even when one label receives many clients' samples.
-		if len(w.values[name]) < 1024 {
+		if len(w.values[name]) < 6144 {
 			w.values[name] = append(w.values[name], value)
 		}
 	}
-	if now.Sub(w.start) < 5*time.Second {
+	if now.Sub(w.start) < logging.StatsInterval {
 		stats.Unlock()
 		return
 	}

@@ -7,6 +7,9 @@ import (
 )
 
 func (m *MachineSession) outputLimit(frame *capture.Frame) (int, int) {
+	if capture.IsVirtualDesktop(m.Capture) || frame.Format == capture.FormatRDPGFX {
+		return 0, 0
+	}
 	if m.CapW > 0 && m.CapH > 0 || m.CapScale == 0 || m.CapScale == 1 {
 		return m.CapW, m.CapH
 	}
@@ -29,7 +32,6 @@ func (b *Bridge) ResizeRDPDesktopWithOptions(size capture.DesktopSize) error {
 	if size.Width < 200 || size.Height < 200 || size.Width > 8192 || size.Height > 8192 || size.Width%2 != 0 || size.ScalePercent < 0 || (size.ScalePercent > 0 && (size.ScalePercent < 100 || size.ScalePercent > 500)) {
 		return fmt.Errorf("invalid RDP desktop size %+v", size)
 	}
-	size = size.WithScaleProtection()
 	b.captureMu.Lock()
 	defer b.captureMu.Unlock()
 	b.sessionMu.Lock()
@@ -38,6 +40,20 @@ func (b *Bridge) ResizeRDPDesktopWithOptions(size capture.DesktopSize) error {
 	if !active {
 		return fmt.Errorf("RDP no longer controls capture")
 	}
+	if remote, ok := b.activeDevice().(capture.RDPDesktopConfigurer); ok {
+		request := capture.RDPDesktopRequest{Size: size}
+		if provider, ok := b.rdpSrv.(interface{ SourceGraphicsOptions() *capture.RDPGFXOptions }); ok {
+			if options := provider.SourceGraphicsOptions(); options != nil {
+				request = options.Desktop
+			}
+		}
+		if err := remote.SetRDPDesktop(request); err != nil {
+			return err
+		}
+		b.desktopSize = &size
+		return nil
+	}
+	size = size.WithScaleProtection()
 	if b.desktopSize != nil && *b.desktopSize == size {
 		return nil
 	}
@@ -47,6 +63,7 @@ func (b *Bridge) ResizeRDPDesktopWithOptions(size capture.DesktopSize) error {
 	dev := b.activeDevice()
 	_, local := dev.(capture.DesktopConfigurer)
 	_, scaled := dev.(capture.OutputSizeConfigurer)
+	scaled = scaled && !capture.IsVirtualDesktop(dev)
 	outputChanged := b.desktopSize == nil || b.desktopSize.Width != size.Width || b.desktopSize.Height != size.Height
 	if m == nil || (!m.AutoResolution || !local) && (!scaled || !outputChanged) {
 		b.desktopSize = &size
@@ -69,5 +86,19 @@ func (b *Bridge) restoreDesktopLocked(m *MachineSession) {
 func (b *Bridge) restoreDesktopsLocked() {
 	for _, m := range b.machines {
 		b.restoreDesktopLocked(m)
+	}
+}
+
+func (b *Bridge) releaseDesktopLocked(m *MachineSession) {
+	if desktop, ok := m.Capture.(capture.DesktopReleaser); ok {
+		if err := desktop.ReleaseDesktop(); err != nil {
+			logging.Infof("bridge: release desktop for %q: %v", m.Name, err)
+		}
+	}
+}
+
+func (b *Bridge) releaseSharedDesktopLocked() {
+	if err := capture.ReleaseSharedVirtualDisplay(); err != nil {
+		logging.Infof("bridge: release shared virtual desktop: %v", err)
 	}
 }

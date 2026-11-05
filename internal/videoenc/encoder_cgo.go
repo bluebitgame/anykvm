@@ -9,12 +9,14 @@ package videoenc
 */
 import "C"
 import (
-	"anykvm/internal/framebuf"
-	"anykvm/internal/logging"
 	"fmt"
 	"runtime"
 	"sync"
 	"unsafe"
+
+	"anykvm/internal/framebuf"
+	"anykvm/internal/h26x"
+	"anykvm/internal/logging"
 )
 
 type nativeEncoder struct {
@@ -33,9 +35,12 @@ func openNative(o Options, backend, device string) (Encoder, error) {
 	hevc := 0
 	if o.Codec == "hevc" {
 		hevc = 1
+		if o.HEVC444 {
+			hevc = 2
+		}
 	}
 	disableLowLatency := C.int(0)
-	if o.DisableLowLatencyRateControl {
+	if !o.lowLatencyEnabled() {
 		disableLowLatency = 1
 	}
 	profileIndex := C.int(0)
@@ -52,16 +57,35 @@ func openNative(o Options, backend, device string) (Encoder, error) {
 	default:
 		return nil, fmt.Errorf("invalid H.264 profile %q", profile)
 	}
-	p := C.bk_encoder_open(b, d, C.int(o.Width), C.int(o.Height), C.int(o.Rate.Num), C.int(o.Rate.Den), C.int(o.Bitrate), C.int(hevc), disableLowLatency, profileIndex, &msg[0], C.size_t(len(msg)))
+	if o.H264444 {
+		profileIndex = 4
+		profile = "hardware-declared 444"
+	}
+	var creation C.bk_vt_creation_info
+	p := C.bk_encoder_open(b, d, C.int(o.Width), C.int(o.Height), C.int(o.Rate.Num), C.int(o.Rate.Den), C.int(o.Bitrate), C.int(hevc), disableLowLatency, profileIndex, &creation, &msg[0], C.size_t(len(msg)))
+	if detail := C.GoString(&creation.diagnostics[0]); detail != "" {
+		logging.Infof("videoenc: %s", detail)
+	}
 	if p == nil {
 		return nil, fmt.Errorf("%s: %s", backend, C.GoString(&msg[0]))
 	}
 	if hevc == 0 {
-		logging.Infof("videoenc: VideoToolbox H.264 lowdelay=%t profile=%s", !o.DisableLowLatencyRateControl, profile)
+		logging.Infof("videoenc: VideoToolbox H.264 lowdelay=%t profile=%s", creation.low_latency != 0, profile)
 	}
 	return &nativeEncoder{ptr: p, options: o, name: backend}, nil
 }
 func (e *nativeEncoder) Name() string { return e.name }
+
+func (e *nativeEncoder) completionStats() (uint64, uint64) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.ptr == nil {
+		return 0, 0
+	}
+	var completed, forced C.uint64_t
+	C.bk_encoder_completion_stats(e.ptr, &completed, &forced)
+	return uint64(completed), uint64(forced)
+}
 func (e *nativeEncoder) CanSubmit() (bool, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -175,10 +199,12 @@ func (e *nativeEncoder) receive() (*Packet, error) {
 	var lease unsafe.Pointer
 	var out *C.uint8_t
 	var size C.size_t
+	var nals *C.bk_h26x_nal
+	var nalCount C.size_t
 	var id C.uint64_t
 	var dropped C.int
 	var msg [512]C.char
-	result := C.bk_encoder_receive(e.ptr, &lease, &out, &size, &id, &dropped, &msg[0], C.size_t(len(msg)))
+	result := C.bk_encoder_receive_info(e.ptr, &lease, &out, &size, &nals, &nalCount, &id, &dropped, &msg[0], C.size_t(len(msg)))
 	if lease != nil {
 		defer func() {
 			if lease != nil {
@@ -198,8 +224,9 @@ func (e *nativeEncoder) receive() (*Packet, error) {
 			return nil, fmt.Errorf("%s: invalid encoded access unit size %d", e.name, size)
 		}
 		packet.Data = unsafe.Slice((*byte)(unsafe.Pointer(out)), int(size))
+		info := h26x.FromNative(e.options.Codec, packet.Data, unsafe.Pointer(nals), uint64(nalCount))
 		owned := lease
-		packet.Buffer = framebuf.New(packet.Data, func() { C.bk_encoder_packet_release(owned) })
+		packet.Buffer = framebuf.NewVideo(packet.Data, func() { C.bk_encoder_packet_release(owned) }, info)
 		lease = nil
 	}
 	return packet, nil
@@ -209,7 +236,8 @@ func (e *nativeEncoder) Encode(nv12 []byte, force bool) ([]byte, error) {
 }
 
 // Compatibility for probes and callers needing one synchronous picture. Media
-// streaming uses Submit/Receive and never flushes between individual pictures.
+// streaming uses Submit/Receive. HEVC workers flush only when the hardware still
+// retains a submitted frame; synchronous callers join that worker here.
 func (e *nativeEncoder) EncodePixels(data []byte, w, h int, pixfmt string, force bool) ([]byte, error) {
 	buffer, err := e.EncodePixelsOwned(data, w, h, pixfmt, force)
 	if err != nil || buffer == nil {

@@ -36,6 +36,9 @@ static const uint coefficientScanIndex[64] = {
     35, 36, 48, 49, 57, 58, 62, 63
 };
 
+#define BK_FRAME_CONSTANT static const
+// ANYKVM_FRAME_POLICY
+
 #ifdef __spirv__
 #define BINDING(index) [[vk::binding(index, 0)]]
 #else
@@ -121,27 +124,27 @@ void markNonzeroAC(uint coefficientIndex, int value, inout uint lowMask, inout u
     else highMask |= bit;
 }
 
+// Pixel sampling: shared geometry, with JPEG's nearest-neighbor policy.
+#define BK_SAMPLE_OUT(name) out uint name
+#define BK_SAMPLE_WIDTH cropSize.x
+#define BK_SAMPLE_HEIGHT cropSize.y
+#define BK_SAMPLE_ROTATION rotationDegrees
+#define BK_SAMPLE_OUTPUT_WIDTH outputSize.x
+#define BK_SAMPLE_OUTPUT_HEIGHT outputSize.y
+#define BK_SAMPLE_CROP_X cropOrigin.x
+#define BK_SAMPLE_CROP_Y cropOrigin.y
+#define BK_SAMPLE_FIT_X 0
+#define BK_SAMPLE_FIT_Y 0
+#define BK_SAMPLE_FIT_WIDTH outputSize.x
+#define BK_SAMPLE_FIT_HEIGHT outputSize.y
+uint rawPixel(uint x,uint y) {
+    uint3 rgb=uint3(floor(sourceTexture.Load(int3(x,y,0)).rgb*255.0+0.5));
+    return rgb.x|(rgb.y<<8)|(rgb.z<<16);
+}
+#define BK_SAMPLE_READ(x,y) rawPixel(x,y)
+// ANYKVM_PIXEL_SAMPLER
 uint2 sourcePosition(uint2 outputPosition) {
-    // Extend incomplete edge blocks by repeating the last output pixel.
-    outputPosition = min(outputPosition, outputSize - 1);
-    bool swapsAxes = rotationDegrees == 90 || rotationDegrees == 270;
-    uint2 displayedSize = swapsAxes ? cropSize.yx : cropSize;
-
-    // Nearest-neighbor scaling, sampled at output pixel centers.
-    float2 scaledPosition = (float2(outputPosition) + 0.5) * float2(displayedSize) / float2(outputSize);
-    uint2 displayedPosition = min(uint2(scaledPosition), displayedSize - 1);
-
-    // Undo display rotation to address the unrotated source texture.
-    if (rotationDegrees == 90) {
-        return cropOrigin + uint2(displayedPosition.y, displayedSize.x - 1 - displayedPosition.x);
-    }
-    if (rotationDegrees == 180) {
-        return cropOrigin + displayedSize - 1 - displayedPosition;
-    }
-    if (rotationDegrees == 270) {
-        return cropOrigin + uint2(displayedSize.y - 1 - displayedPosition.y, displayedPosition.x);
-    }
-    return cropOrigin + displayedPosition;
+    uint x,y;sampleNearest(outputPosition.x,outputPosition.y,x,y);return uint2(x,y);
 }
 
 float3 loadRGB(uint2 outputPosition) {
@@ -158,9 +161,11 @@ uint comparePixel(uint x,uint y) {
 }
 uint comparePrevious(uint offset) { return previousPixels.Load(offset); }
 void compareStore(uint offset,uint pixel) { previousPixels.Store(offset,pixel); }
-void compareFlag(uint index,uint dirty) {
-    dirtyTiles[index]=dirty;
-    if (tileState.w == 0 || dirty == 0) return;
+void compareFlag(uint index,uint comparison) {
+    // JPEG has no refinements: completed FIRST is terminal quality 100.
+    uint action=frameDecision(comparison,false,100,100);
+    dirtyTiles[index]=action;
+    if (tileState.w == 0 || action == TileNone) return;
     uint tileColumns = (outputSize.x + 63) / 64;
     uint x = (index % tileColumns) * 4, y = (index / tileColumns) * 4;
     uint columns = min(4u, mcuColumns - x);
@@ -189,40 +194,31 @@ void compareFlag(uint index,uint dirty) {
 // JPEG solid comparison hooks. A lane owns one column of each 16x16 MCU.
 // Keep its first RGB and vertical mismatch locally, then reduce across columns.
 // These hooks reuse comparePixel's load; Progressive compiles them out entirely.
-struct JPEGCompareState { uint first[4]; uint different; };
+#define JPEGCompareState TileSolidState
 groupshared uint jpegFirstRGB[16];
 groupshared uint jpegDifferentRGB[16];
+#ifndef TILE_SOLID_REF
+#define TILE_SOLID_REF(T,name) inout T name
+#endif
+#define TILE_SOLID_ARGS
+#define TILE_SOLID_FIRST(i) jpegFirstRGB[i]
+#define TILE_SOLID_CLEAR(i) jpegDifferentRGB[i]=0
+#define TILE_SOLID_DIFFERENT(i) InterlockedOr(jpegDifferentRGB[i],1u)
+#define TILE_SOLID_BARRIER GroupMemoryBarrierWithGroupSync
+// ANYKVM_TILE_SOLID
 int quantizeCoefficient(float coefficient, uint blockIndex, uint coefficientIndex);
 bool storeSolidDC(uint mcu, int yDC, int cbDC, int crDC);
 
 void jpegCompareBegin(inout JPEGCompareState state, uint lane) {
-    state.different = 0;
-    for (uint b = 0; b < 4; b++) state.first[b] = 0;
-    if (tileState.z != 0 && lane < 16) jpegDifferentRGB[lane] = 0;
+    tileSolidBegin(state,lane);
 }
 void jpegCompareSample(inout JPEGCompareState state, uint x, uint y, uint pixel) {
-    if (tileState.z == 0) return;
-    uint band = (y & 63u) / 16;
-    if ((y & 15u) == 0) state.first[band] = pixel & 0xffffffu;
-    else if (state.first[band] != (pixel & 0xffffffu)) state.different |= 1u << band;
+    if(tileState.z!=0)tileSolidSample(state,y,pixel);
 }
 void jpegCompareEnd(JPEGCompareState state, uint3 group, uint lane, uint dirty) {
-    // Uniform group-wide branch: every lane reaches both barriers or none do.
-    if (tileState.z == 0 || dirty == 0) return;
-    uint x = group.x * 64 + lane;
-    for (uint b = 0; b < 4; b++) {
-        if (x >= outputSize.x || group.y * 64 + b * 16 >= outputSize.y) continue;
-        uint index = b * 4 + lane / 16;
-        if ((lane & 15u) == 0) jpegFirstRGB[index] = state.first[b];
-        if ((state.different & (1u << b)) != 0) InterlockedOr(jpegDifferentRGB[index], 1u);
-    }
-    GroupMemoryBarrierWithGroupSync();
-    for (uint b = 0; b < 4; b++) {
-        if (x >= outputSize.x || group.y * 64 + b * 16 >= outputSize.y) continue;
-        uint index = b * 4 + lane / 16;
-        if (state.first[b] != jpegFirstRGB[index]) InterlockedOr(jpegDifferentRGB[index], 1u);
-    }
-    GroupMemoryBarrierWithGroupSync();
+    // Uniform branch: every lane reaches the shared classifier's barriers.
+    if(tileState.z==0 || (dirty&1)==0)return;
+    tileSolidEnd(state,group,lane,outputSize.x,outputSize.y);
     if (lane >= 16) return;
     uint mx = group.x * 4 + lane % 4, my = group.y * 4 + lane / 4;
     if (mx >= mcuColumns || my >= (outputSize.y + 15) / 16) return;
@@ -254,6 +250,7 @@ uint3 compareCandidateGroup(uint3 group) {
     return group;
 }
 #define ANYKVM_COMPARE_GROUP(group) compareCandidateGroup(group)
+#define BK_COMPARE_SOLID 1
 // ANYKVM_TILE_COMPARE
 
 // Comparison appends work without ordering between tile groups. This small

@@ -13,16 +13,19 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"runtime/cgo"
 	"sync"
 	"unsafe"
 )
 
 type MediaSource struct {
-	mu, life sync.Mutex
-	ptr      *C.bm_media
-	duration float64
-	cancel   context.CancelFunc
-	done     chan struct{}
+	mu, life   sync.Mutex
+	ptr        *C.bm_media
+	duration   float64
+	cancel     context.CancelFunc
+	done       chan struct{}
+	httpOwner  cgo.Handle
+	httpClient *mediaHTTPClient
 }
 
 func URLMediaAvailable() error {
@@ -48,6 +51,9 @@ func openMedia(ctx context.Context, raw string) (*MediaSource, error) {
 	}
 	watch, cancel := context.WithCancel(ctx)
 	m.cancel = cancel
+	m.httpClient = newMediaHTTPClient(watch)
+	m.httpOwner = cgo.NewHandle(m.httpClient)
+	C.bm_media_set_http(m.ptr, C.uintptr_t(m.httpOwner))
 	go func() {
 		defer close(m.done)
 		<-watch.Done()
@@ -82,16 +88,19 @@ func (m *MediaSource) lock() bool {
 	return true
 }
 func (m *MediaSource) Close() {
+	// Cancel Go HTTP reads before waiting for a native demux operation to finish.
+	m.cancel()
 	m.life.Lock()
 	if m.ptr != nil {
 		C.bm_media_interrupt(m.ptr)
 		m.mu.Lock()
 		C.bm_media_close(m.ptr)
+		m.httpOwner.Delete()
+		m.httpClient.transport.CloseIdleConnections()
 		m.ptr = nil
 		m.mu.Unlock()
 	}
 	m.life.Unlock()
-	m.cancel()
 	<-m.done
 }
 func (m *MediaSource) Duration() float64 { return m.duration }

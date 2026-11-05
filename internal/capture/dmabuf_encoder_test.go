@@ -81,6 +81,9 @@ func (e *dmaJPEGFixture) EncodeRegions(dmabuf.Frame, int, int, int) (*jpegcodec.
 }
 
 func TestDMABUFJPEGUsesCommonRoutingAndOwnedIdleCache(t *testing.T) {
+	previous := gpuconv.JPEGEncodingEnabled()
+	gpuconv.SetJPEGEncodingEnabled(true)
+	t.Cleanup(func() { gpuconv.SetJPEGEncodingEnabled(previous) })
 	t.Setenv("ANYKVM_LINUX_GPU_JPEG", "1")
 	for _, regions := range []bool{false, true} {
 		t.Run(map[bool]string{false: "jpeg", true: "regions"}[regions], func(t *testing.T) {
@@ -229,6 +232,9 @@ func TestDMABUFOptionalCodecCapabilitiesMatchFallbackPolicy(t *testing.T) {
 }
 
 func TestDMABUFReopenChangesFormatWithoutRevivingOldCache(t *testing.T) {
+	previous := gpuconv.JPEGEncodingEnabled()
+	gpuconv.SetJPEGEncodingEnabled(true)
+	t.Cleanup(func() { gpuconv.SetJPEGEncodingEnabled(previous) })
 	t.Setenv("ANYKVM_LINUX_GPU_JPEG", "1")
 	for _, formats := range [][2]string{{"jpeg", "h264"}, {"h264", "jpeg"}, {"surface", "jpeg"}, {"surface", "h264"}, {"jpeg", "surface"}} {
 		t.Run(formats[0]+"/"+formats[1], func(t *testing.T) {
@@ -283,6 +289,27 @@ func TestDMABUFReopenChangesFormatWithoutRevivingOldCache(t *testing.T) {
 				t.Fatal("reopen freed a surface still held by the previous consumer")
 			}
 		})
+	}
+}
+
+func TestConfiguredGPUJPEGDisable(t *testing.T) {
+	previous := gpuconv.JPEGEncodingEnabled()
+	t.Cleanup(func() { gpuconv.SetJPEGEncodingEnabled(previous) })
+	gpuconv.SetJPEGEncodingEnabled(false)
+	t.Setenv("ANYKVM_LINUX_GPU_JPEG", "1")
+	for _, strict := range []bool{false, true} {
+		encoder := NewDMABUFEncoder(DMABUFEncoderOptions{RequireGPUEncoding: strict})
+		frame := &dmabufFrame{encoder: encoder}
+		for _, regions := range []bool{false, true} {
+			_, _, handled, err := frame.encodeJPEG(64, 64, 80, regions)
+			if handled != strict || (err != nil) != strict {
+				t.Fatalf("strict=%t: incorrect disabled policy: %v", strict, err)
+			}
+			if encoder.jpegEncoder != nil || encoder.converter != nil {
+				t.Fatal("disabled GPU JPEG allocated GPU resources")
+			}
+		}
+		encoder.Close()
 	}
 }
 

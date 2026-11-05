@@ -12,10 +12,10 @@ import (
 // encoding on actual hardware, including capture shutdown while a frame lives.
 func TestProgressiveGPUSurfaceHardware(t *testing.T) {
 	if os.Getenv("ANYKVM_TEST_RDP_GPU_SURFACE") != "1" {
-		t.Skip("set ANYKVM_TEST_RDP_GPU_SURFACE=1 on a native Windows desktop or Linux KMS GPU host")
+		t.Skip("set ANYKVM_TEST_RDP_GPU_SURFACE=1 on a native macOS/Windows desktop or Linux KMS GPU host")
 	}
-	if runtime.GOOS != "windows" && runtime.GOOS != "linux" {
-		t.Fatal("GPU surface capture requires Windows or Linux")
+	if runtime.GOOS != "windows" && runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Fatal("GPU surface capture requires macOS, Windows or Linux")
 	}
 	id := os.Getenv("ANYKVM_TEST_RDP_GPU_SOURCE")
 	if id == "" {
@@ -60,7 +60,7 @@ func TestProgressiveGPUSurfaceHardware(t *testing.T) {
 	if err := dev.Close(); err != nil {
 		t.Fatal(err)
 	} // Snapshot must outlive capture/context shutdown.
-	native, err := newGPUProgressive("gpu", 6)
+	native, err := newGPUComputeProgressive("gpu", 6)
 	if err != nil {
 		t.Fatal(err)
 	}

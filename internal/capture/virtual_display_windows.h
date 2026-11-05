@@ -1,0 +1,10 @@
+#ifndef BK_VIRTUAL_DISPLAY_WINDOWS_H
+#define BK_VIRTUAL_DISPLAY_WINDOWS_H
+#include <stddef.h>
+typedef struct bk_win_virtual bk_win_virtual;
+int bk_win_virtual_available(void);
+bk_win_virtual *bk_win_virtual_prepare(char *, size_t);
+int bk_win_virtual_set(bk_win_virtual *, int, int, int, char *, size_t, int *, int *, int *, char *, size_t);
+int bk_win_virtual_restore(bk_win_virtual *, char *, size_t);
+void bk_win_virtual_free(bk_win_virtual *);
+#endif

@@ -63,3 +63,23 @@ func TestRDPFullRangeScopedToAVC420(t *testing.T) {
 		t.Fatal("RDP color range leaked into VNC")
 	}
 }
+
+func TestRDPHEVCDoesNotEnableAVCColorMode(t *testing.T) {
+	dev := &rdpColorCapture{}
+	b := NewBridge([]*MachineSession{{Capture: dev, CapW: 1280, CapH: 720}}, "alt", 30, 0, 0)
+	if err := b.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer b.Stop()
+	b.StartRDPWithCodec("hevc")
+	dev.waitForRead(t)
+	if dev.openedFullRange {
+		t.Fatal("HEVC inherited AVC420 color mode")
+	}
+	b.codecMu.Lock()
+	h264, hevc := b.wantH264, b.wantHEVC
+	b.codecMu.Unlock()
+	if h264 || !hevc {
+		t.Fatal("HEVC capture preference not propagated")
+	}
+}

@@ -9,6 +9,6 @@ Flash the corresponding `build/firmware/releases/<target>/anykvm-ps2.uf2`.
 
 See the [shared wiring and usage guide](../pico-common/README.md), including
 [PS/2 circuitry and limitations](../pico-common/README.md#external-ps2-device-wiring)
-and [validation scope](../pico-common/README.md#validation). Both images build;
+and [compatibility limits](../pico-common/README.md#compatibility). Both images build;
 physical PS/2 acceptance remains pending. Protocol, wire timing and key/mouse
 translation have platform-independent host tests.

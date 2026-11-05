@@ -6,7 +6,7 @@
 typedef struct bk_mf_encoder bk_mf_encoder;
 int bk_mf_supports(int codec);
 bk_mf_encoder *bk_mf_open(int width, int height, int rate_num, int rate_den,
-                         int bitrate, int codec, int hardware, char *error, size_t capacity);
+                         int bitrate, int codec, int hardware, int low_latency, char *error, size_t capacity);
 int bk_mf_encode(bk_mf_encoder *encoder, const uint8_t *nv12, size_t size,
                  int force_idr, uint8_t **output, size_t *output_size,
                  char *error, size_t capacity);

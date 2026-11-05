@@ -43,13 +43,13 @@ func TestRTPHEVCNativeDecode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	assembler := hevcAssembler{waiting: true}
+	assembler := newDisplayAssembler()
 	seq := uint16(1)
 	stamp := uint32(1)
 	frames := 0
 	consume := func(payload []byte, marker bool) {
 		t.Helper()
-		au, _, _, err := assembler.feed(rtpPacket(seq, stamp, marker, payload))
+		au, _, _, err := assembler.Feed(rtpPacket(seq, stamp, marker, payload))
 		seq++
 		if err != nil {
 			t.Fatal(err)

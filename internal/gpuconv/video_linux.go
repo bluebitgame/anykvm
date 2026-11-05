@@ -10,6 +10,7 @@ import "C"
 
 import (
 	"anykvm/internal/dmabuf"
+	"anykvm/internal/framebuf"
 	"fmt"
 	"runtime"
 	"sync"
@@ -46,10 +47,10 @@ func SupportsVideoCodec(codec string) bool {
 }
 
 func NewVideoEncoder(major, minor uint32, w, h, num, den, bitrate int) (*VideoEncoder, error) {
-	return NewVideoEncoderCodec(major, minor, w, h, num, den, bitrate, "h264")
+	return NewVideoEncoderCodec(major, minor, w, h, num, den, bitrate, "h264", true)
 }
 
-func NewVideoEncoderCodec(major, minor uint32, w, h, num, den, bitrate int, codec string) (*VideoEncoder, error) {
+func NewVideoEncoderCodec(major, minor uint32, w, h, num, den, bitrate int, codec string, lowLatency bool) (*VideoEncoder, error) {
 	mode := C.int(C.BK_VK_VIDEO)
 	switch codec {
 	case "h264":
@@ -68,14 +69,18 @@ func NewVideoEncoderCodec(major, minor uint32, w, h, num, den, bitrate int, code
 	if context == nil {
 		return nil, fmt.Errorf("%w: %s", ErrUnavailable, C.GoString(&msg[0]))
 	}
-	ptr := C.bk_vk_encoder_new(context, C.int(w), C.int(h), C.int(num), C.int(den), C.int(bitrate), &msg[0], 512)
+	low := C.int(0)
+	if lowLatency {
+		low = 1
+	}
+	ptr := C.bk_vk_encoder_new(context, C.int(w), C.int(h), C.int(num), C.int(den), C.int(bitrate), low, &msg[0], 512)
 	if ptr == nil {
 		C.bk_vk_close(context)
 		return nil, fmt.Errorf("Vulkan Video %s: %s", codec, C.GoString(&msg[0]))
 	}
 	return &VideoEncoder{context: context, ptr: ptr}, nil
 }
-func (e *VideoEncoder) encode(source *C.bk_vk_source, pixels []byte, force bool) ([]byte, error) {
+func (e *VideoEncoder) encode(source *C.bk_vk_source, pixels []byte, force bool) (*framebuf.Buffer, error) {
 	if e.ptr == nil {
 		return nil, fmt.Errorf("Vulkan Video encoder closed")
 	}
@@ -95,7 +100,7 @@ func (e *VideoEncoder) encode(source *C.bk_vk_source, pixels []byte, force bool)
 	}
 	status := C.bk_vk_encoder_encode(e.ptr, source, input, C.size_t(len(pixels)), C.int(key), &data, &size, &msg[0], 512)
 	runtime.KeepAlive(pixels)
-	defer C.free(unsafe.Pointer(data))
+	defer func() { C.free(unsafe.Pointer(data)) }()
 	if status > 0 {
 		return nil, fmt.Errorf("%w: %s", ErrUnavailable, C.GoString(&msg[0]))
 	}
@@ -107,9 +112,11 @@ func (e *VideoEncoder) encode(source *C.bk_vk_source, pixels []byte, force bool)
 		e.failed = fmt.Errorf("Vulkan Video returned an invalid access unit")
 		return nil, e.failed
 	}
-	return C.GoBytes(unsafe.Pointer(data), C.int(size)), nil
+	buffer := framebuf.NewMalloc(unsafe.Pointer(data), int(size))
+	data = nil
+	return buffer, nil
 }
-func (e *VideoEncoder) EncodeSource(f dmabuf.Frame, force bool) ([]byte, error) {
+func (e *VideoEncoder) EncodeSourceOwned(f dmabuf.Frame, force bool) (*framebuf.Buffer, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	validate := f.Validate
@@ -126,7 +133,7 @@ func (e *VideoEncoder) EncodeSource(f dmabuf.Frame, force bool) ([]byte, error) 
 	}
 	return data, err
 }
-func (e *VideoEncoder) EncodeNV12(pixels []byte, force bool) ([]byte, error) {
+func (e *VideoEncoder) EncodeNV12Owned(pixels []byte, force bool) (*framebuf.Buffer, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.hasSource = false
@@ -149,7 +156,7 @@ func (e *VideoEncoder) Close() {
 // EncodeLast re-encodes the owned GPU NV12 image of the last RGB source. It
 // supports an IDR on an idle desktop after the SPICE producer was acknowledged.
 // It neither retains a borrowed DMA-BUF nor uploads or reads back pixels.
-func (e *VideoEncoder) EncodeLast(force bool) ([]byte, error) {
+func (e *VideoEncoder) EncodeLastOwned(force bool) (*framebuf.Buffer, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if !e.hasSource {

@@ -73,7 +73,7 @@ func TestJPEGDecodeShaderOutput(t *testing.T) {
 	broken := *cases[0].frame
 	broken.metadata = append([]uint32(nil), broken.metadata...)
 	broken.metadata[decodeSegmentBase+1] = 1
-	cases = append(cases, fixture{frame: &broken, invalid: true})
+	cases = append(cases, fixture{frame: &broken, invalid: true}, cases[0])
 	var input bytes.Buffer
 	for _, test := range cases {
 		frame := test.frame

@@ -1,6 +1,7 @@
 package rdp
 
 import (
+	"anykvm/internal/threadqos"
 	"errors"
 	"sync"
 )
@@ -8,12 +9,20 @@ import (
 type progressiveTileCodec interface {
 	nativeProgressiveCodec
 	nativeProgressiveLayered
-	encodeTiles([]byte, int, int, []bitmapRect, progressivePixelFormat, int, bool, []int32) ([]byte, error)
+	encodeTiles([]byte, int, int, []bitmapRect, progressivePixelFormat, int, bool, []int16) ([]byte, error)
+}
+
+// Frame tile codecs accept original frame dimensions/coordinates and a full
+// tile-grid coefficient cache, rather than requiring compact 64x64 input.
+type progressiveFrameTileCodec interface {
+	progressiveTileCodec
+	frameTiles()
 }
 
 type progressiveTileResult struct {
 	data []byte
 	err  error
+	done chan struct{}
 }
 
 type progressivePacket struct {
@@ -23,6 +32,7 @@ type progressivePacket struct {
 }
 
 type progressiveTileWork struct {
+	tileBatch *progressiveFrameTileBatch
 	packets   []progressivePacket
 	frame     uint32
 	first     bool
@@ -32,7 +42,7 @@ type progressiveTileWork struct {
 	format    progressivePixelFormat
 	bits      int
 	upgrade   bool
-	cache     []int32
+	cache     []int16
 	result    *progressiveTileResult
 	completed *sync.WaitGroup
 }
@@ -88,9 +98,13 @@ func (p *parallelProgressive) startWorkers(count int) error {
 		p.running++
 		p.stopped.Add(1)
 		go func() {
+			restoreQoS := threadqos.UserInteractive()
+			defer restoreQoS()
 			defer p.stopped.Done()
 			for work := range p.jobs {
-				if group, ok := codec.(interface{ encodePackets(progressiveTileWork) }); ok && len(work.packets) != 0 {
+				if work.tileBatch != nil {
+					work.tileBatch.encode(codec)
+				} else if group, ok := codec.(interface{ encodePackets(progressiveTileWork) }); ok && len(work.packets) != 0 {
 					group.encodePackets(work)
 				} else if len(work.packets) != 0 {
 					for i := range work.packets {
@@ -101,6 +115,9 @@ func (p *parallelProgressive) startWorkers(count int) error {
 				} else {
 					work.result.data, work.result.err = codec.encodeTiles(work.pixels, work.w, work.h, work.rects,
 						work.format, work.bits, work.upgrade, work.cache)
+					if work.result.done != nil {
+						close(work.result.done)
+					}
 				}
 				work.completed.Done()
 			}
@@ -113,7 +130,7 @@ func (p *parallelProgressive) encode(pixels []byte, w, h int, rects []bitmapRect
 	return p.encodePass(pixels, w, h, rects, frame, first, format, 0, false, nil)
 }
 
-func (p *parallelProgressive) encodePass(pixels []byte, w, h int, rects []bitmapRect, frame uint32, first bool, format progressivePixelFormat, bits int, upgrade bool, cache []int32) ([]byte, error) {
+func (p *parallelProgressive) encodePass(pixels []byte, w, h int, rects []bitmapRect, frame uint32, first bool, format progressivePixelFormat, bits int, upgrade bool, cache []int16) ([]byte, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed {
@@ -197,7 +214,7 @@ func (p *parallelProgressive) encodePass(pixels []byte, w, h int, rects []bitmap
 // Foreground captures amortize dispatch across several packets. Every packet
 // still has at most eight tiles; background UPGRADE keeps the smaller encodePass
 // path so it can yield to a new capture after each packet.
-func (p *parallelProgressive) encodeBatches(pixels []byte, w, h int, rects []bitmapRect, frame uint32, first bool, format progressivePixelFormat, bits int, cache []int32) ([][]byte, error) {
+func (p *parallelProgressive) encodeBatches(pixels []byte, w, h int, rects []bitmapRect, frame uint32, first bool, format progressivePixelFormat, bits int, cache []int16) ([][]byte, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed {

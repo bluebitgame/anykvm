@@ -14,7 +14,7 @@ type avEncoder struct {
 }
 
 func openAV(o Options, name, device string) (Encoder, error) {
-	s, err := avmedia.NewEncoder(avmedia.VideoOptions{Width: o.Width, Height: o.Height, FPS: o.FPS, Rate: o.Rate, Bitrate: o.Bitrate, Codec: name, Device: device})
+	s, err := avmedia.NewEncoder(avmedia.VideoOptions{Width: o.Width, Height: o.Height, FPS: o.FPS, Rate: o.Rate, Bitrate: o.Bitrate, Codec: name, Device: device, DisableLowLatencyRateControl: !o.lowLatencyEnabled()})
 	if err != nil {
 		return nil, err
 	}

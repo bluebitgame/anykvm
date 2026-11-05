@@ -20,10 +20,16 @@ const (
 	codecProgressive displayCodec = 0x0009
 	codecPlanar      displayCodec = 0x000a
 	codecAVC420      displayCodec = 0x000b
+	codecHEVC420     displayCodec = 0x0010
+	codecHEVC444     displayCodec = 0x0012
 )
 
 func (codec displayCodec) String() string {
 	switch codec {
+	case codecHEVC444:
+		return "hevc444"
+	case codecHEVC420:
+		return "hevc"
 	case codecAVC420:
 		return "h264"
 	case codecPlanar:
@@ -248,6 +254,8 @@ func graphicsCapabilityWithReport(p []byte, preference string, report func(strin
 		return 0, 0, 0, fmt.Errorf("%w: GFX capability count %d", errProtocol, count)
 	}
 	var version, flags uint32
+	var hevcVersion, hevcFlags uint32
+	var hevc444Version, hevc444Flags uint32
 	var bitmapVersion, bitmapFlags uint32
 	var progressiveVersion, progressiveFlags uint32
 	advertised := make([]string, 0, count)
@@ -276,18 +284,45 @@ func graphicsCapabilityWithReport(p []byte, preference string, report func(strin
 			supported = size == 16 && bytes.Equal(p[8:8+size], make([]byte, 16))
 			bitmap = supported
 			reason = "invalid_v10.1_reserved_data"
+		case 0x000b0200, 0x000b0300, 0x000b0500:
+			bitmap = (allowed.HEVC || allowed.HEVC444) && size == 4 && (v != 0xb0500 || allowed.HEVC444)
+			supported = bitmap && f&0x20 == 0
+			reason = "AVC_DISABLED"
+			if allowed.HEVC && bitmap && f&0x400 != 0 && v > hevcVersion {
+				hevcVersion, hevcFlags = v, f&(3|gfxCapsScaledMapDisable)|0x400
+				if !allowed.AVC || f&0x20 != 0 {
+					hevcFlags |= 0x20
+				}
+			}
 		case 0xa0002, 0xa0200, 0xa0301, 0xa0400, 0xa0502, 0xa0600, 0xa0601, 0xa0701:
 			// 0xa0601 is the historical documented spelling of version 10.6.
 			bitmap = size == 4
 			supported = bitmap && f&0x20 == 0
 			reason = "AVC_DISABLED"
 		}
+		if bitmap && v == 0xb0500 && allowed.HEVC444 && f&0x2400 == 0x2400 {
+			hevc444Version, hevc444Flags = v, f&(3|gfxCapsScaledMapDisable)|0x2400
+			if !allowed.AVC || f&0x20 != 0 {
+				hevc444Flags |= 0x20
+			}
+		}
 		if supported {
 			reason = "enabled"
 		}
 		advertised = append(advertised, fmt.Sprintf("version=0x%08x length=%d flags=0x%08x AVC420=%t (%s)", v, size, f, supported, reason))
+		if reason == "unknown_version" {
+			// Preserve extension bytes for interoperability investigations. New
+			// versions/unknown flags alone do not establish HEVC support. Bound
+			// client-controlled data even when reporting a rejected capability.
+			data := p[8 : 8+size]
+			suffix := ""
+			if len(data) > 64 {
+				data, suffix = data[:64], "..."
+			}
+			advertised[len(advertised)-1] += fmt.Sprintf(" data=%x%s", data, suffix)
+		}
 		scaledFlags := uint32(0)
-		if v == 0xa0701 {
+		if v == 0xa0701 || v == 0xb0200 || v == 0xb0300 || v == 0xb0500 {
 			scaledFlags = f & gfxCapsScaledMapDisable
 		}
 		if supported && v > version {
@@ -319,7 +354,19 @@ func graphicsCapabilityWithReport(p []byte, preference string, report func(strin
 		report(strings.Join(advertised, "; "))
 	}
 	automatic := preference == "" || preference == "auto"
-	if allowed.H264 && (automatic || preference == "h264") && version != 0 {
+	if allowed.HEVC444 && (automatic || preference == "hevc444") && hevc444Version != 0 {
+		return hevc444Version, hevc444Flags, codecHEVC444, nil
+	}
+	if preference == "hevc444" {
+		return 0, 0, 0, fmt.Errorf("HEVC444 requires an enabled policy and v11.5 HEVC_ENABLE + HEVC444_ENABLE")
+	}
+	if allowed.HEVC && (automatic || preference == "hevc") && hevcVersion != 0 {
+		return hevcVersion, hevcFlags, codecHEVC420, nil
+	}
+	if preference == "hevc" {
+		return 0, 0, 0, fmt.Errorf("no usable HEVC420 capability advertised; HEVC requires v11.2/v11.3 with HEVC_ENABLE and rdp.codecs.hevc=true; capabilities: [%s]", strings.Join(advertised, "; "))
+	}
+	if allowed.AVC && (automatic || preference == "h264") && version != 0 {
 		return version, flags, codecAVC420, nil
 	}
 	if preference == "h264" {
@@ -380,7 +427,11 @@ func (c *client) handleGFX(p []byte) error {
 				return err
 			}
 			logging.Infof("rdp: %s: RDPGFX capability confirmed version=0x%08x flags=0x%08x codec=%s allowed=[%s]", c.conn.RemoteAddr(), version, flags, codec, allowed)
+			c.gfxVersion, c.gfxFlags = version, flags
+			c.relayOptions = graphicsRelayOptions(body, version, flags, codec, runtime.Codec, allowed)
+			c.hevcFrameAttributes = version == 0xb0300 || version == 0xb0500
 			c.codec = codec
+			c.codecFallbacks = graphicsCodecFallbacks(body, version, codec, runtime.Codec, allowed, flags)
 			c.scaledMapping = graphicsSupportsScaledMapping(version, flags)
 			if err := c.activate(); err != nil {
 				return err
@@ -426,7 +477,12 @@ func segmentGFX(p []byte) []byte {
 		return join([]byte{0xe0, 4}, p)
 	}
 	n := (len(p) + chunk - 1) / chunk
-	out := join([]byte{0xe1}, u16(n), u32(uint32(len(p))))
+	// The complete container size is known. Avoid reallocating and recopying
+	// earlier segments while building each large graphics message.
+	out := make([]byte, 7, 7+len(p)+5*n)
+	out[0] = 0xe1
+	le.PutUint16(out[1:], uint16(n))
+	le.PutUint32(out[3:], uint32(len(p)))
 	for len(p) > 0 {
 		k := min(chunk, len(p))
 		out = append(out, u32(uint32(k+1))...)
@@ -438,27 +494,7 @@ func segmentGFX(p []byte) []byte {
 }
 
 func (c *client) sendGFX(p []byte) error {
-	if len(p) > maxMessage {
-		return errors.New("graphics message too large")
-	}
-	p = segmentGFX(p)
-	if len(p) <= vcChunk-2 {
-		return c.sendVC(join([]byte{0x30, gfxChannel}, p))
-	}
-	first := true
-	for len(p) > 0 {
-		h := []byte{0x30, gfxChannel}
-		if first {
-			h = join([]byte{0x28, gfxChannel}, u32(uint32(len(p))))
-			first = false
-		}
-		n := min(vcChunk-len(h), len(p))
-		if err := c.sendVC(join(h, p[:n])); err != nil {
-			return err
-		}
-		p = p[n:]
-	}
-	return nil
+	return c.sendGFXBatched(p, nil)
 }
 
 func (c *client) ensureGraphicsSize(w, h int) error {
@@ -481,10 +517,18 @@ func graphicsResetOutput(w, h int) []byte {
 }
 
 func graphicsFrame(data []byte, w, h int, id uint32, timestamp time.Time) []byte {
+	return join(graphicsFrameParts(data, w, h, id, timestamp)...)
+}
+
+// Keep the AU separate from its small headers. The sender borrows all parts
+// through completion; callers must retain or copy mutable capture storage.
+func graphicsFrameParts(data []byte, w, h int, id uint32, timestamp time.Time) [][]byte {
 	rect := join(u16(0), u16(0), u16(w), u16(h))
-	avc := join(u32(1), rect, []byte{22, 100}, data)
-	wire := join(u16(1), u16(0xb), []byte{0x20}, rect, u32(uint32(len(avc))), avc)
-	return join(graphicsStartFrame(id, timestamp), gfxPDU(1, wire), gfxPDU(0xc, u32(id)))
+	avc := join(u32(1), rect, []byte{22, 100})
+	wire := join(u16(1), u16(0xb), []byte{0x20}, rect, u32(uint32(len(avc)+len(data))), avc)
+	header := gfxPDU(1, wire)
+	le.PutUint32(header[4:], uint32(len(header)+len(data)))
+	return [][]byte{graphicsStartFrame(id, timestamp), header, data, gfxPDU(0xc, u32(id))}
 }
 
 func (c *client) frameWindowFull() bool {
@@ -505,6 +549,8 @@ func (c *client) waitWindow() error {
 			return nil
 		}
 		if timer == nil {
+			c.stalls.beginACKWait()
+			defer c.stalls.endACKWait()
 			timer = time.NewTimer(5 * time.Second)
 		}
 		select {
@@ -515,4 +561,8 @@ func (c *client) waitWindow() error {
 			return errors.New("graphics frame acknowledgment timed out")
 		}
 	}
+}
+
+func (c displayCodec) video() bool {
+	return c == codecAVC420 || c == codecHEVC420 || c == codecHEVC444
 }

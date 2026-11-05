@@ -3,5 +3,10 @@
     "https://codeload.github.com/mirror/x264/tar.gz/31e19f92f00c7003fa115047ce50978bc98c3a0d",
     "d053c9d86988d6bc78237ca5205865c5ddf99c98ef4cd9927eec8f6d388f6dd9",
     "x264-31e19f92.tar.gz"
+  ],
+  "x265": [
+    "https://download.videolan.org/videolan/x265/x265_4.1.tar.gz",
+    "a31699c6a89806b74b0151e5e6a7df65de4b49050482fe5ebf8a4379d7af8f29",
+    "x265_4.1.tar.gz"
   ]
 }

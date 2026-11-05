@@ -124,7 +124,7 @@ func (e *piEncoder) Encode(nv12 []byte, forceIDR bool) ([]byte, error) {
 		e.failed = fmt.Errorf("%s: invalid encoded access unit size %d", e.Name(), size)
 		return nil, e.failed
 	}
-	packet, header, err := raspberryPiPacket(C.GoBytes(unsafe.Pointer(output), C.int(size)), e.header, force != 0)
+	packet, header, err := raspberryPiPacket(unsafe.Slice((*byte)(unsafe.Pointer(output)), int(size)), e.header, force != 0)
 	if err != nil {
 		e.failed = fmt.Errorf("%s: %w", e.Name(), err)
 		return nil, e.failed
@@ -196,7 +196,7 @@ func (e *piEncoder) EncodeDMABUF(f dmabuf.Frame, key bool) ([]byte, bool, error)
 		e.failed = fmt.Errorf("invalid V4L2 DMA-BUF output")
 		return nil, true, e.failed
 	}
-	data, header, err := raspberryPiPacket(C.GoBytes(unsafe.Pointer(out), C.int(size)), e.dmaHeader, force != 0)
+	data, header, err := raspberryPiPacket(unsafe.Slice((*byte)(unsafe.Pointer(out)), int(size)), e.dmaHeader, force != 0)
 	if err != nil {
 		e.failed = err
 		return nil, true, err

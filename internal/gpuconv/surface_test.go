@@ -19,3 +19,19 @@ func TestSurfaceParametersBounds(t *testing.T) {
 		}
 	}
 }
+
+func TestMetalSurfaceHasOneLifetimeOwner(t *testing.T) {
+	s := &Surface{PixelBuffer: 1, Width: 65, Height: 67}
+	if err := s.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	s.SharedTexture = 1
+	if s.Validate() == nil {
+		t.Fatal("accepted two native surface backings")
+	}
+	s.SharedTexture = 0
+	s.Image = &Image{}
+	if s.Validate() == nil {
+		t.Fatal("accepted Metal and Vulkan surface together")
+	}
+}

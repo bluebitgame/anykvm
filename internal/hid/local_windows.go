@@ -5,6 +5,7 @@ package hid
 /*
 #cgo LDFLAGS: -luser32
 #include <windows.h>
+#include <wchar.h>
 static int anykvm_input_key(unsigned short scan, int up) {
  INPUT input = {0}; input.type = INPUT_KEYBOARD;
  if(scan == 0x200) {
@@ -28,6 +29,27 @@ static int anykvm_input_mouse(int x, int y, DWORD flags, int data) {
  input.mi.dx = x; input.mi.dy = y; input.mi.dwFlags = flags; input.mi.mouseData = data;
  return SendInput(1, &input, sizeof(input)) == 1;
 }
+static int anykvm_input_display_mouse(unsigned int id, int x, int y) {
+ WCHAR name[CCHDEVICENAME];
+ swprintf(name, CCHDEVICENAME, L"\\\\.\\DISPLAY%u", id);
+ typedef DPI_AWARENESS_CONTEXT (WINAPI *set_thread_dpi_fn)(DPI_AWARENESS_CONTEXT);
+ set_thread_dpi_fn set_thread_dpi = (set_thread_dpi_fn)GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetThreadDpiAwarenessContext");
+ DPI_AWARENESS_CONTEXT previous = set_thread_dpi ? set_thread_dpi(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) : NULL;
+ DEVMODEW mode = {0}; mode.dmSize = sizeof(mode);
+ if (!EnumDisplaySettingsExW(name, ENUM_CURRENT_SETTINGS, &mode, 0)) {
+  if (previous) set_thread_dpi(previous);
+  return 0;
+ }
+ int left = GetSystemMetrics(SM_XVIRTUALSCREEN), top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+ int width = GetSystemMetrics(SM_CXVIRTUALSCREEN), height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+ if (previous) set_thread_dpi(previous);
+ if (width < 2 || height < 2 || !mode.dmPelsWidth || !mode.dmPelsHeight) return 0;
+ int px = mode.dmPosition.x + (int)((long long)x * (mode.dmPelsWidth - 1) / 32767);
+ int py = mode.dmPosition.y + (int)((long long)y * (mode.dmPelsHeight - 1) / 32767);
+ return anykvm_input_mouse((int)((long long)(px - left) * 65535 / (width - 1)),
+   (int)((long long)(py - top) * 65535 / (height - 1)),
+   MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, 0);
+}
 */
 import "C"
 import (
@@ -37,10 +59,11 @@ import (
 )
 
 type localWindowsHID struct {
-	mu      sync.Mutex
-	keys    map[uint8]bool
-	buttons map[int]bool
-	closed  bool
+	mu        sync.Mutex
+	keys      map[uint8]bool
+	buttons   map[int]bool
+	closed    bool
+	displayID uint32
 }
 
 func openLocal() (hidi, error) {
@@ -119,7 +142,19 @@ func (d *localWindowsHID) mouse(x, y int, flags uint32, data int) error {
 func (d *localWindowsHID) MouseMove(x, y int) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.displayID != 0 {
+		if d.closed {
+			return fmt.Errorf("Windows input closed")
+		}
+		return inputResult(C.anykvm_input_display_mouse(C.uint(d.displayID), C.int(min(max(x, 0), 32767)), C.int(min(max(y, 0), 32767))))
+	}
 	return d.mouse(min(max(x, 0), 32767)*65535/32767, min(max(y, 0), 32767)*65535/32767, 0x8000|0x4000|1, 0)
+}
+
+func (d *localWindowsHID) SetDisplayID(id uint32) {
+	d.mu.Lock()
+	d.displayID = id
+	d.mu.Unlock()
 }
 func (d *localWindowsHID) MouseMoveRel(x, y int) error {
 	d.mu.Lock()

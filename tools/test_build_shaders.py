@@ -158,11 +158,15 @@ class ShaderPreparationTests(unittest.TestCase):
             root = Path(temporary)
             common = root / "internal/gpuconv/shaders/tile_compare.hlsl"
             common.parent.mkdir(parents=True)
-            common.write_text("void compareTile() {}")
+            common.write_text("void compareTile() {\n// ANYKVM_COMPARE_BODY\n}")
+            body = root / "internal/gpuconv/tile_compare.h"
+            body.write_text("BK_TILE_COMPARE_SHADER(uint changed=0;)")
+            sampler = root / "internal/gpuconv/pixel_sampler.h"
+            sampler.write_text("BK_PIXEL_SAMPLER_SHADER(uint sample=0;)")
             jpeg = root / "jpeg420.hlsl"
             surface = root / "progressive_surface.hlsl"
             for source in (jpeg, surface):
-                source.write_text("// ANYKVM_TILE_COMPARE")
+                source.write_text("// ANYKVM_PIXEL_SAMPLER\n// ANYKVM_TILE_COMPARE")
 
             def compile_shader(command, **kwargs):
                 entry = command[command.index("-e") + 1]
@@ -177,9 +181,15 @@ class ShaderPreparationTests(unittest.TestCase):
                 self.assertEqual(compile.call_count, 11)
                 build_shaders.prepare()
                 self.assertEqual(compile.call_count, 11)
-                common.write_text("void compareTile() { /* changed */ }")
+                common.write_text("void compareTile() { /* changed */\n// ANYKVM_COMPARE_BODY\n}")
                 build_shaders.prepare()
                 self.assertEqual(compile.call_count, 22)
+                body.write_text("BK_TILE_COMPARE_SHADER(uint changed=1;)")
+                build_shaders.prepare()
+                self.assertEqual(compile.call_count, 33)
+                sampler.write_text("BK_PIXEL_SAMPLER_SHADER(uint sample=1;)")
+                build_shaders.prepare()
+                self.assertEqual(compile.call_count, 44)
 
     def test_all_progressive_stages_are_built_and_cached(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -195,13 +205,14 @@ class ShaderPreparationTests(unittest.TestCase):
                     patch.object(build_shaders.shutil, "which", return_value="glslang"), \
                     patch.object(build_shaders.subprocess, "run", side_effect=compile_shader) as compile:
                 build_shaders.prepare()
-                self.assertEqual(compile.call_count, 4)
+                total = 9 + sum(job[0] == source for job in build_shaders.progressive_variants())
+                self.assertEqual(compile.call_count, total)
                 build_shaders.prepare()
-                self.assertEqual(compile.call_count, 4)
+                self.assertEqual(compile.call_count, total)
                 build_shaders.shader_output(source, "encodeTiles").unlink()
                 build_shaders.prepare()
-                self.assertEqual(compile.call_count, 5)
-                for entry in ("main", "encodeTiles", "indexSegments", "packSegments"):
+                self.assertEqual(compile.call_count, total + 1)
+                for entry in ("main", "encodeTiles", "indexSegments", "packSegments", "encodeIndependent", "encodeIndependentSparse", "prepareUpgrade", "encodeUpgrade", "encodeUpgradeSparse"):
                     self.assertTrue(build_shaders.current(source, entry))
 
 

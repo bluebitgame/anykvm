@@ -1,10 +1,8 @@
 # Experimental GameStream / Moonlight access
 
-AnyKVM implements pairing, target app lists, launch/resume/cancel, RTSP,
-ENet control, H.264 and optional HEVC/AV1 video with UDP FEC, plus stereo Opus.
-One viewer controls capture at a time; a new VNC/Web/RDP session takes ownership
-and closes GameStream. CGO is required; pinned ENet/nanors sources are restored
-by the [build scripts](build.md), without a system ENet dependency.
+Use Moonlight to pair with AnyKVM and launch a configured target. One viewer
+controls capture at a time. Connecting through Web, VNC or RDP takes over the
+session. GameStream requires a CGO build.
 
 ## Pairing and access
 
@@ -63,15 +61,18 @@ Codec availability is checked during negotiation. If encoding fails, the session
 does not switch codecs automatically; disable the failing codec and reconnect.
 Browser codec settings are independent.
 
-Video is SDR 4:2:0; HDR/Main10, surround audio and gamepads are unsupported.
+Video defaults to SDR 8-bit 4:2:0. The global **General → Encoder → YUV444**
+setting (`yuv444: true`) enables native single-stream 8-bit 4:4:4 for new
+connections. HEVC444 also requires `gamestream.codecs.hevc: true`. Support depends on the client and encoder: native macOS uses compatible
+VideoToolbox hardware and native Windows uses supported NVENC hardware.
+Other native backends currently do not provide 444. If unavailable or playback
+fails, disable YUV444 and reconnect. There is no software fallback for these
+native 444 paths.
+HDR/Main10, surround audio and gamepads are unsupported.
 
-For native macOS H.264, `profile` accepts constrained_baseline (default),
-baseline, main or high. `lowdelay` defaults to true and controls low-latency rate
-control. Native paths use one temporal layer, disable LTR/reordering and request
-one reference buffer on supported native Intel Macs. These settings do not
-rewrite compressed sources or affect HEVC/other encoders. Client compatibility
-depends on the selected encoder/profile; check nondefault combinations on the
-intended client.
+For native macOS H.264, `profile` accepts `constrained_baseline` (default),
+`baseline`, `main` or `high`. Both `gamestream.lowdelay` and the global
+**Encoder → Low latency** setting must be enabled for low-latency encoding.
 
 ## Video and recovery
 
@@ -80,37 +81,28 @@ Capture cards, USB iPhone video and direct compressed sources retain their sourc
 size; match the client resolution/aspect when its decoder or pointer mapping
 requires it. Capture-mode selection remains independent of output negotiation.
 
+On macOS, `screen:virtual` without fixed dimensions in `video.mode` creates the
+desktop at the negotiated client resolution and refresh rate. An explicit
+`@FPS` in the mode takes priority for desktop refresh and caps capture FPS.
+See [virtual desktop setup](capture.md#macos-virtual-desktop).
+The virtual screen becomes primary and physical screens are disabled for the
+remote session, then restored on disconnect. Ordinary physical screen capture
+only scales output; it never selects a nearby physical display mode.
+
 Compatible encoded frames pass through without transcoding, retaining source
 bitrate and ordered prediction references. Raw/MJPEG or incompatible formats
-need an encoder. AirPlay uses a separate [compatibility path](iphone-airplay.md#gamestream-test);
+need an encoder. AirPlay uses a separate [compatibility path](iphone-airplay.md#moonlight-viewing);
 CoreDevice has its own [native/USB policies](iphone-coredevice.md#web-and-gamestream).
 Absolute input compensates for known video padding; the host cannot force the
 client's local window geometry or decoder selection.
 
-Fixed-rate capture cards may use an integer frame divisor when it matches the
-requested rate within 0.1% (60→30, 59.94→29.97 for a 30 FPS request). Other rates
-retain source delivery; no frames are duplicated to raise FPS. USB iPhone capture
-uses arrival-time pacing because nominal AVFoundation rates can differ from
-actual delivery. Capture timestamps retain source intervals in RTP.
+Match Moonlight's requested frame rate to the source. Capture cards can also
+use integer divisions such as 60 to 30 FPS. Compressed passthrough retains the
+source bitrate and needs regular keyframes for recovery.
 
-H.264 and HEVC share the same playback-clock path for native passthrough and
-host encoding. Windows desktop uses QPC-relative microseconds; macOS uses the
-native host clock; Linux uses monotonic driver timestamps when available, or
-native monotonic capture time (KMS does not supply a Present timestamp here).
-These playback timestamps are independent of Go diagnostic time and become
-90 kHz RTP timestamps. The RTP clock survives encoder/capture transitions;
-retained-picture repeats advance the output cadence without reusing an old PTS.
-
-Recovery first requests a keyframe from the encoder/source. A source without
-feedback may use bounded capture restarts only when its backend permits it;
-passive AirPlay is not restarted to force recovery. Direct encoded sources need
-usable periodic/recovery pictures. Very large pictures can exceed bounded FEC
-packetization and end the session with a diagnostic.
-
-`pacing_mbps` limits short UDP bursts, not video quality bitrate: 0 uses an
-800 Mbps ceiling. It does not detect link capacity. The negotiated client total
-bitrate reserves FEC/audio/protocol overhead before setting the encoder budget;
-already encoded passthrough retains its original bitrate.
+`pacing_mbps` limits outgoing UDP bursts. At 0, AnyKVM uses twice the
+negotiated encoder bitrate after reserving protocol overhead. Set a positive
+Mbps ceiling for a constrained connection.
 
 ## Audio and input
 
@@ -128,29 +120,5 @@ the launch log. Values are darwin, macos, windows, linux, android, ios or unknow
 Assignments override User-Agent detection, do not authorize an unpaired client
 and do not remap shortcuts by default.
 
-Target covers use embedded source-platform artwork; see
-[cover art](gamestream-cover-art.md) for assets, selection and rendering.
-
-## Validation
-
-After preparing build inputs:
-
-```sh
-go test -race ./internal/gamestream ./internal/bridge
-ANYKVM_FFMPEG_LIBDIR=/path/to/ffmpeg9/lib ANYKVM_TEST_AVMEDIA=1 \
-  go test -tags ffmpeg -race ./internal/avmedia ./internal/gamestream
-```
-
-On Windows, `ANYKVM_TEST_WINDOWS_VENDOR=nvenc,amf,qsv` (installed GPUs only)
-and `ANYKVM_TEST_VENDOR_HEVC=1` enable `TestWindowsVendorNative` to test HEVC
-without FFmpeg libraries. Optional `ANYKVM_TEST_FFMPEG` supplies a test-only independent decoder. Tests
-cover pairing, encrypted RTSP/control, FEC, input release, takeover and synthetic
-media. Maintainer real-client testing is complete across desktop, Android and
-iOS for pairing, target listing, H.264/HEVC playback, audio, target switching
-and reconnection. Immediate relaunch during the stale client-state window
-remains an open issue. Logs beginning `gamestream:` report negotiation, encoder,
-input timing and stop reasons.
-
-## References
-
-- [Sunshine](https://github.com/LizardByte/Sunshine)
+Moonlight and the Web target picker use the capture source's platform for cover
+art. Unknown platforms get a generic cover.

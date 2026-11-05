@@ -7,20 +7,17 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/url"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"anykvm/internal/capture"
+	"anykvm/internal/framebuf"
 	"anykvm/internal/logging"
+	"anykvm/internal/tlsconfig"
 	"anykvm/internal/wol"
 )
-
-func IsVNCDevice(deviceID string) bool {
-	return strings.HasPrefix(deviceID, "vnc://")
-}
 
 // Bound allocations driven by the remote server before reading payloads.
 const (
@@ -69,47 +66,19 @@ type VNCClient struct {
 }
 
 func NewVNCClient(deviceID string) (*VNCClient, error) {
-	raw := strings.TrimPrefix(deviceID, "vnc://")
-	host, port, password := parseVNCHost(raw)
-	if host == "" {
-		return nil, fmt.Errorf("vnc: invalid device id %q", deviceID)
+	// Direct callers can also supply a bare host or host:port.
+	if !strings.Contains(deviceID, "://") {
+		deviceID = "vnc://" + deviceID
+	}
+	endpoint, err := ParseSource(deviceID)
+	if err != nil {
+		return nil, err
 	}
 	return &VNCClient{
-		host:     host,
-		port:     port,
-		password: password,
-		frameCh:  make(chan *capture.Frame, 2),
-		closed:   make(chan struct{}),
+		host: endpoint.Host, port: endpoint.Port, password: endpoint.Password,
+		frameCh: make(chan *capture.Frame, 2),
+		closed:  make(chan struct{}),
 	}, nil
-}
-
-func parseVNCHost(raw string) (host string, port int, password string) {
-	if strings.Contains(raw, "@") {
-		parts := strings.SplitN(raw, "@", 2)
-		password = parts[0]
-		raw = parts[1]
-	}
-	if u, err := url.Parse("vnc://" + raw); err == nil {
-		host = u.Hostname()
-		if p := u.Port(); p != "" {
-			fmt.Sscanf(p, "%d", &port)
-		}
-		if pw := u.Query().Get("password"); pw != "" {
-			password = pw
-		}
-	}
-	if host == "" {
-		if i := strings.LastIndexByte(raw, ':'); i >= 0 {
-			host = raw[:i]
-			fmt.Sscanf(raw[i+1:], "%d", &port)
-		} else {
-			host = raw
-		}
-	}
-	if port == 0 {
-		port = 5900
-	}
-	return
 }
 
 // SetWakeOnLAN configures waking before the first Open.
@@ -375,7 +344,7 @@ func (c *VNCClient) authVeNCrypt() error {
 	if buf[0] != 1 {
 		return fmt.Errorf("vnc: VeNCrypt subtype rejected")
 	}
-	tlsConn := tls.Client(c.conn, &tls.Config{InsecureSkipVerify: true})
+	tlsConn := tls.Client(c.conn, tlsconfig.New(&tls.Config{InsecureSkipVerify: true}))
 	if err := tlsConn.Handshake(); err != nil {
 		return fmt.Errorf("vnc: TLS handshake: %w", err)
 	}
@@ -621,10 +590,12 @@ func (c *VNCClient) handleFramebufferUpdate() error {
 		c.mu.Lock()
 		frame := &capture.Frame{Format: capture.FormatRaw,
 			Data: append([]byte(nil), c.fb...), Width: c.fbWidth, Height: c.fbHeight}
+		frame.Buffer = framebuf.New(frame.Data, nil)
 		c.mu.Unlock()
 		select {
 		case c.frameCh <- frame:
 		default:
+			frame.Release()
 		}
 	}
 	return nil
@@ -656,7 +627,14 @@ func (c *VNCClient) Close() error {
 		err = conn.Close()
 	}
 	c.workers.Wait()
-	return err
+	for {
+		select {
+		case frame := <-c.frameCh:
+			frame.Release()
+		default:
+			return err
+		}
+	}
 }
 
 func (c *VNCClient) SetDecodeImage(bool) {}

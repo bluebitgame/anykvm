@@ -13,10 +13,10 @@ func TestNegotiationUsesOnlyAllowedCodecs(t *testing.T) {
 		{"thin", 0x80004, 3, false, false},
 	} {
 		for mask := 0; mask < 16; mask++ {
-			allowed := CodecOptions{H264: mask&1 != 0, Progressive: mask&2 != 0, Planar: mask&4 != 0, ClearCodec: mask&8 != 0}
+			allowed := CodecOptions{AVC: mask&1 != 0, Progressive: mask&2 != 0, Planar: mask&4 != 0, ClearCodec: mask&8 != 0}
 			var want displayCodec
 			switch {
-			case allowed.H264 && peer.avc:
+			case allowed.AVC && peer.avc:
 				want = codecAVC420
 			case allowed.Progressive && peer.progressive:
 				want = codecProgressive

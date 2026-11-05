@@ -25,6 +25,7 @@ void bk_win_frame_timing(bk_win_frame *, bk_win_timing *);
 uint64_t bk_win_process_cpu_100ns(void);
 bk_win_capture *bk_win_open(const char *, int, int, int, int, int, char *, size_t);
 bk_win_capture *bk_win_open_video(const char *, int, int, double, const char *, int, int, char *, size_t);
+bk_win_capture *bk_win_open_display(const char *, double, int, char *, size_t);
 char *bk_win_modes(const char *, char *, size_t);
 const char *bk_win_input_format(bk_win_capture *);
 bk_win_frame *bk_win_next(bk_win_capture *, int, char *, size_t);

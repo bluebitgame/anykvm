@@ -272,7 +272,20 @@ func (d *ffmpegDevice) encodeMediaFrame(f *Frame) (*Frame, error) {
 			EncodeTexture(videoenc.Encoder, bool) ([]byte, bool, error)
 		}); ok {
 			force := d.forceIDR.Swap(false)
-			data, handled, err := texture.EncodeTexture(d.encoder, force)
+			var buffer *framebuf.Buffer
+			var handled bool
+			var err error
+			if owned, ok := f.nativeBuffer.(interface {
+				EncodeTextureOwned(videoenc.Encoder, bool) (*framebuf.Buffer, bool, error)
+			}); ok {
+				buffer, handled, err = owned.EncodeTextureOwned(d.encoder, force)
+			} else {
+				var data []byte
+				data, handled, err = texture.EncodeTexture(d.encoder, force)
+				if handled && err == nil {
+					buffer = framebuf.New(data, nil)
+				}
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -284,7 +297,6 @@ func (d *ffmpegDevice) encodeMediaFrame(f *Frame) (*Frame, error) {
 				} else if codec == "av1" {
 					format = FormatAV1
 				}
-				buffer := framebuf.New(data, nil)
 				return &Frame{Buffer: buffer, Data: buffer.Bytes(), Width: o.Width, Height: o.Height, SourceWidth: f.Width, SourceHeight: f.Height, Format: format, CapturedAt: f.CapturedAt, PresentationPTS: f.PresentationPTS}, nil
 			}
 			if force {
@@ -328,7 +340,7 @@ func (d *ffmpegDevice) encodeMediaFrame(f *Frame) (*Frame, error) {
 	}
 	// Native desktop JPEG can consume the texture before Materialize reads the
 	// entire frame into CPU memory. Device-compressed MJPEG keeps its passthrough.
-	if d.gpuSurface && codec == "rawvideo" && f.nativeBuffer != nil &&
+	if d.gpuSurface && (codec == "rawvideo" || codec == "nv12") && f.nativeBuffer != nil &&
 		((d.outputScale == 0 || d.outputScale == 1) || d.scaledW == f.Width && d.scaledH == f.Height) {
 		if source, ok := f.nativeBuffer.(interface {
 			SnapshotSurface() (*gpuconv.Surface, *framebuf.Buffer, bool, error)

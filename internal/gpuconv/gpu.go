@@ -3,4 +3,5 @@ package gpuconv
 
 import "errors"
 
-var ErrUnavailable = errors.New("Vulkan DMA-BUF conversion unavailable")
+var ErrUnavailable = errors.New("GPU conversion or compute unavailable")
+var ErrCapacity = errors.New("GPU buffer capacity exceeded")

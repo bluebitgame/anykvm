@@ -48,6 +48,9 @@
  X(av_packet_unref,3) \
  X(av_read_frame,4) \
  X(avio_find_protocol_name,4) \
+ X(avio_alloc_context,4) \
+ X(avio_context_free,4) \
+ X(av_free,0) \
  X(av_strerror,0) \
  X(avcodec_alloc_context3,3) \
  X(avcodec_find_decoder_by_name,3) \
@@ -119,6 +122,9 @@ BM_SYMBOLS(DECLARE)
 #define av_packet_unref (*p_av_packet_unref)
 #define av_read_frame (*p_av_read_frame)
 #define avio_find_protocol_name (*p_avio_find_protocol_name)
+#define avio_alloc_context (*p_avio_alloc_context)
+#define avio_context_free (*p_avio_context_free)
+#define av_free (*p_av_free)
 #define av_strerror (*p_av_strerror)
 #define avcodec_alloc_context3 (*p_avcodec_alloc_context3)
 #define avcodec_find_decoder_by_name (*p_avcodec_find_decoder_by_name)

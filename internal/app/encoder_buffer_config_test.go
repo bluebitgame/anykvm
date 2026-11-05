@@ -1,40 +1,59 @@
 package app
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
-func TestRDPBufferFramesConfig(t *testing.T) {
+func TestLegacyRDPBufferFramesIgnored(t *testing.T) {
 	for _, frames := range []int{-1, 0, 1, 3, 8, 9} {
 		t.Run(fmt.Sprint(frames), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "config.yaml")
-			source := fmt.Sprintf("rdp: {buffer_frames: %d}\n", frames)
+			source := fmt.Sprintf("rdp: {addr: ':3389', buffer_frames: %d, bitrate: 20000}\nweb: {http: ':8080', buffer_frames: 3}\n", frames)
 			if err := os.WriteFile(path, []byte(source), 0600); err != nil {
 				t.Fatal(err)
 			}
 			cfg, err := LoadConfig(path)
-			if frames < 0 || frames > 8 {
-				if err == nil || !strings.Contains(err.Error(), "rdp.buffer_frames") {
-					t.Fatalf("validation: %v", err)
-				}
-				return
-			}
 			if err != nil {
 				t.Fatal(err)
 			}
-			if cfg.RDP.BufferFrames != frames {
-				t.Fatal("RDP encoder limit lost")
+			if cfg.RDP.Bitrate != 20000 || cfg.Web.BufferFrames != 3 {
+				t.Fatal("legacy RDP setting affected bitrate or Web buffering")
 			}
-			if err := SaveConfig(path, cfg); err != nil {
-				t.Fatal(err)
+			data, err := json.Marshal(cfg.RDP)
+			if err != nil || strings.Contains(string(data), "BufferFrames") {
+				t.Fatalf("obsolete field exposed to settings UI: %s, %v", data, err)
 			}
-			again, err := LoadConfig(path)
-			if err != nil || again.RDP != cfg.RDP {
-				t.Fatalf("round trip: %v", err)
+			for _, save := range []func(string, Config) error{SaveConfig, SaveWebConfig} {
+				if err := save(path, cfg); err != nil {
+					t.Fatal(err)
+				}
+				saved, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var root map[string]yaml.Node
+				if err := yaml.Unmarshal(saved, &root); err != nil {
+					t.Fatal(err)
+				}
+				block := root["rdp"]
+				var fields map[string]any
+				if err := block.Decode(&fields); err != nil {
+					t.Fatal(err)
+				}
+				if _, exists := fields["buffer_frames"]; exists {
+					t.Fatal("saved obsolete RDP buffer setting")
+				}
+				again, err := LoadConfig(path)
+				if err != nil || again.RDP != cfg.RDP || again.Web.BufferFrames != 3 {
+					t.Fatalf("round trip changed active settings: %v", err)
+				}
 			}
 		})
 	}

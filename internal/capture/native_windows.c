@@ -637,28 +637,49 @@ static void desktop_rate(bk_win_capture *c) {
     }
 }
 
-static HRESULT open_desktop(bk_win_capture *c, int index) {
+static HRESULT desktop_device(bk_win_capture *c, IDXGIAdapter *adapter) {
+    HRESULT hr;
+    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1};
+    hr = D3D11CreateDevice(
+        adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, levels,
+        2, D3D11_SDK_VERSION, &c->device, NULL, &c->context);
+    if (FAILED(hr))
+        hr = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, 2, D3D11_SDK_VERSION,
+            &c->device, NULL, &c->context);
+    if (SUCCEEDED(hr)) {
+        D3D_FEATURE_LEVEL level = ID3D11Device_GetFeatureLevel(c->device);
+        fprintf(stderr, "capture: D3D11 feature level %s desktop capture%s\n",
+            level >= D3D_FEATURE_LEVEL_11_0 ? "11_0" : "10_1",
+            level < D3D_FEATURE_LEVEL_11_0 ? "; legacy D3D11 compatibility" : "");
+        fflush(stderr);
+    }
+    return hr;
+}
+
+static HRESULT open_desktop(bk_win_capture *c, int index, const char *name) {
     IDXGIFactory1 *factory = NULL;
     IDXGIAdapter1 *adapter = NULL;
     IDXGIOutput *output = NULL;
     HRESULT hr;
     int current = 0;
+    WCHAR display[CCHDEVICENAME] = {0};
+    if (name && !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, display, CCHDEVICENAME))
+        return E_INVALIDARG;
     TRY(CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&factory));
     hr = DXGI_ERROR_NOT_FOUND;
     for (UINT a = 0; IDXGIFactory1_EnumAdapters1(factory, a, &adapter) == S_OK; a++) {
         for (UINT o = 0; IDXGIAdapter1_EnumOutputs(adapter, o, &output) == S_OK; o++) {
             DXGI_OUTPUT_DESC desc;
             if (SUCCEEDED(IDXGIOutput_GetDesc(output, &desc)) && desc.AttachedToDesktop &&
-                current++ == index) {
+                (name ? !wcscmp(desc.DeviceName, display) : current++ == index)) {
                 c->output_desc = desc;
                 hr = IDXGIAdapter1_GetDesc1(adapter, &c->adapter_desc);
                 if (FAILED(hr)) goto done;
                 hr = IDXGIOutput_QueryInterface(output, &IID_IDXGIOutput1, (void **)&c->output);
                 if (SUCCEEDED(hr))
-                    hr = D3D11CreateDevice(
-                        (IDXGIAdapter *)adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL,
-                        D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, NULL,
-                        0, D3D11_SDK_VERSION, &c->device, NULL, &c->context);
+                    hr = desktop_device(c, (IDXGIAdapter *)adapter);
                 if (SUCCEEDED(hr))
                     hr = IDXGIOutput1_DuplicateOutput(c->output, (IUnknown *)c->device,
                                                       &c->duplication);
@@ -687,7 +708,7 @@ int bk_win_adapter(bk_win_capture *c, uint64_t *luid, uint32_t *vendor) {
 
 static bk_win_capture *open_capture(const char *id, int width, int height, double fps,
                                     const char *format, int hide, int audio, int jpeg, char *error,
-                                    size_t capacity) {
+                                    size_t capacity, const char *display) {
     bk_win_capture *c = calloc(1, sizeof(*c));
     if (!c) {
         error_text(error, capacity, "allocation", E_OUTOFMEMORY);
@@ -706,7 +727,7 @@ static bk_win_capture *open_capture(const char *id, int width, int height, doubl
         if (index < 0 || index > INT_MAX || (end && (end == id + 7 || *end)))
             hr = E_INVALIDARG;
         else
-            hr = open_desktop(c, (int)index);
+            hr = open_desktop(c, (int)index, display);
     } else
         hr = open_media(c, id, width, height, fps, format, jpeg);
     if (SUCCEEDED(com))
@@ -722,12 +743,15 @@ static bk_win_capture *open_capture(const char *id, int width, int height, doubl
 
 bk_win_capture *bk_win_open(const char *id, int width, int height, int fps, int hide, int audio,
                             char *error, size_t capacity) {
-    return open_capture(id, width, height, fps, "", hide, audio, 0, error, capacity);
+    return open_capture(id, width, height, fps, "", hide, audio, 0, error, capacity, NULL);
 }
 bk_win_capture *bk_win_open_video(const char *id, int width, int height, double fps,
                                   const char *format, int hide, int jpeg, char *error,
                                   size_t capacity) {
-    return open_capture(id, width, height, fps, format, hide, 0, jpeg, error, capacity);
+    return open_capture(id, width, height, fps, format, hide, 0, jpeg, error, capacity, NULL);
+}
+bk_win_capture *bk_win_open_display(const char *display, double fps, int hide, char *error, size_t capacity) {
+    return open_capture("screen", 0, 0, fps, "", hide, 0, 0, error, capacity, display);
 }
 const char *bk_win_input_format(bk_win_capture *c) {
     return c->screen ? "bgra" : c->input_format;

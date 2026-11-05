@@ -1,6 +1,7 @@
 package rdp
 
 import (
+	"anykvm/internal/threadqos"
 	"bytes"
 	"fmt"
 	"sync"
@@ -375,9 +376,10 @@ func (c *client) startAudioLoop() {
 }
 
 func (c *client) audioLoop() error {
+	restoreQoS := threadqos.UserInteractive()
+	defer restoreQoS()
+
 	a := &c.audio
-	ticker := time.NewTicker(5 * time.Millisecond)
-	defer ticker.Stop()
 	var nextSend time.Time
 	timer := time.NewTimer(time.Hour)
 	defer timer.Stop()
@@ -388,16 +390,18 @@ func (c *client) audioLoop() error {
 			default:
 			}
 		}
+		a.mu.Lock()
+		deadline := a.maintenanceDeadline(time.Now(), nextSend)
+		a.mu.Unlock()
 		var paced <-chan time.Time
-		if delay := time.Until(nextSend); delay > 0 {
-			timer.Reset(delay)
+		if !deadline.IsZero() {
+			timer.Reset(max(time.Nanosecond, time.Until(deadline)))
 			paced = timer.C
 		}
 		select {
 		case <-c.done:
 			return nil
 		case <-a.wake:
-		case <-ticker.C:
 		case <-paced:
 		}
 		now := time.Now()
@@ -423,7 +427,7 @@ func (c *client) audioLoop() error {
 				}
 			}
 		}
-		if a.trained && now.Sub(a.statsLogged) >= 5*time.Second {
+		if a.trained && now.Sub(a.statsLogged) >= logging.StatsInterval {
 			logging.Debugf("rdp: audio timing elapsed_ms=%d captured_ms=%d sent_ms=%d queued=%d unplayed_ms=%d confirms=%d playback_confirms=%d max_client_hold_ms=%d", now.Sub(a.statsStarted).Milliseconds(), a.capturedDuration.Milliseconds(), a.sentDuration.Milliseconds(), len(a.queue), a.playbackQueuedLocked().Milliseconds(), a.confirmCount, a.playbackCount, a.maxConfirmHold.Milliseconds())
 			a.statsLogged, a.maxConfirmHold = now, 0
 		}
@@ -507,3 +511,32 @@ func (c *client) sendAudioWaveLocked(chunk audioChunk, version, format uint16, b
 }
 
 var _ bridge.AudioSink = (*Server)(nil)
+
+// Queue arrivals and ACKs signal wake; timers serve only actual pacing and maintenance deadlines.
+func (a *audioState) maintenanceDeadline(now, nextSend time.Time) time.Time {
+	var deadline time.Time
+	add := func(t time.Time) {
+		if deadline.IsZero() || t.Before(deadline) {
+			deadline = t
+		}
+	}
+	if a.qualityPending {
+		add(a.formatsAt.Add(time.Second))
+	}
+	if a.trained {
+		add(a.statsLogged.Add(logging.StatsInterval))
+	}
+	for _, pending := range a.outstanding {
+		if !a.playbackConfirm || !pending.confirmed {
+			add(pending.sent.Add(2 * time.Second))
+		}
+	}
+	if a.trained && len(a.queue) > 0 && len(a.outstanding) < audioWindow && a.playbackQueuedLocked() < audioPlayWindow {
+		if nextSend.After(now) {
+			add(nextSend)
+		} else {
+			add(now)
+		}
+	}
+	return deadline
+}

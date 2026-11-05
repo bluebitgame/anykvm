@@ -5,17 +5,35 @@ import (
 	"errors"
 	"fmt"
 	"image/jpeg"
+	"iter"
 	"time"
 
 	"anykvm/internal/avmedia"
 	"anykvm/internal/bridge"
 	"anykvm/internal/capture"
+	"anykvm/internal/framebuf"
+	"anykvm/internal/h26x"
 	"anykvm/internal/jpegcodec"
 	"anykvm/internal/logging"
+	"anykvm/internal/threadqos"
+	"anykvm/internal/videodec"
 	"anykvm/internal/videoenc"
+	"anykvm/internal/videopipe"
 )
 
 type videoPipeline struct {
+	outputBuffer   *framebuf.Buffer // Encoded bytes remain valid through packet assembly.
+	outputInfo     *h26x.AccessUnit
+	inputFormat    capture.VideoFormat
+	haveInput      bool
+	hevc444Encoder interface {
+		Encode([]byte, int, int, string, bool) ([]byte, error)
+		Close()
+	}
+	hevc444Validated          bool
+	codec                     string // empty preserves the H.264 default
+	vps                       []byte
+	hevcWidth, hevcHeight     int
 	decoder                   *avmedia.Session
 	decodeCodec               string
 	encoder                   videoenc.Encoder
@@ -36,7 +54,17 @@ func captureFPS(f bridge.Frame) int {
 	return 60
 }
 
+func (v *videoPipeline) releaseOutput() {
+	v.outputInfo = nil
+	v.outputBuffer.Release()
+	v.outputBuffer = nil
+}
+
 func (v *videoPipeline) close() {
+	v.releaseOutput()
+	if v.hevc444Encoder != nil {
+		v.hevc444Encoder.Close()
+	}
 	if v.decoder != nil {
 		v.decoder.Close()
 	}
@@ -47,37 +75,24 @@ func (v *videoPipeline) close() {
 
 func (v *videoPipeline) logEncoder(name string) {
 	if name != v.loggedEncoder {
-		logging.Infof("rdp: video codec=h264 encoder=%q", name)
+		codec := v.codec
+		if codec == "" {
+			codec = "h264"
+		}
+		logging.Infof("rdp: video codec=%s encoder=%q", codec, name)
 		v.loggedEncoder = name
 	}
 }
 
-func annexNALs(p []byte) [][]byte {
-	var out [][]byte
-	start := -1
-	for i := 0; i+3 <= len(p); {
-		n := 0
-		if p[i] == 0 && p[i+1] == 0 {
-			if p[i+2] == 1 {
-				n = 3
-			} else if i+4 <= len(p) && p[i+2] == 0 && p[i+3] == 1 {
-				n = 4
+// annexNALs preserves RDP's policy of ignoring empty Annex-B units.
+func annexNALs(data []byte) iter.Seq[[]byte] {
+	return func(yield func([]byte) bool) {
+		for nal := range videodec.AnnexBNALs(data) {
+			if len(nal) != 0 && !yield(nal) {
+				return
 			}
 		}
-		if n == 0 {
-			i++
-			continue
-		}
-		if start >= 0 && i > start {
-			out = append(out, p[start:i])
-		}
-		start = i + n
-		i += n
 	}
-	if start >= 0 && start < len(p) {
-		out = append(out, p[start:])
-	}
-	return out
 }
 
 type bitReader struct {
@@ -161,26 +176,55 @@ func avc420SPS(nal []byte) bool {
 // Do not decode those units just to scale them: the native encoder will produce
 // the requested canvas, rounded up to even H.264 chroma dimensions.
 func (v *videoPipeline) waitingForCaptureSize(f bridge.Frame) bool {
-	return f.Format == capture.FormatH264 && f.CaptureScalesOutput && v.outputW > 0 && v.outputH > 0 &&
+	return (f.Format == capture.FormatH264 || f.Format == capture.FormatHEVC) && f.CaptureScalesOutput && v.outputW > 0 && v.outputH > 0 &&
 		(f.Width != (v.outputW+1)&^1 || f.Height != (v.outputH+1)&^1)
 }
 
+// frame returns bytes borrowed until the next frame or close. The sender builds
+// retains the output owner before invoking frame again.
 func (v *videoPipeline) frame(f bridge.Frame, bitrate, fps int) ([]byte, int, int, error) {
+	v.releaseOutput()
 	if f.OutputMaxW > 0 && f.OutputMaxW < 2 || f.OutputMaxH > 0 && f.OutputMaxH < 2 {
-		return nil, 0, 0, errors.New("Target resolution limit is too small for AVC420")
+		return nil, 0, 0, errors.New("Target resolution limit is too small for 4:2:0 video")
 	}
 	if f.Width < 2 || f.Height < 2 || f.Width > 8192 || f.Height > 8192 {
 		return nil, 0, 0, errors.New("invalid video dimensions")
 	}
+	if v.haveInput && v.inputFormat != f.Format {
+		v.close()
+		v.decoder, v.encoder, v.hevc444Encoder = nil, nil, nil
+		v.decodeCodec, v.loggedEncoder = "", ""
+		v.vps, v.sps, v.pps = nil, nil, nil
+		v.direct, v.waiting, v.forceIDR = false, true, true
+		v.hevc444Validated = false
+	}
+	v.inputFormat, v.haveInput = f.Format, true
 	if v.waitingForCaptureSize(f) {
 		// Dropping any prediction reference requires recovery with an IDR, even
 		// if the client quickly returns to the previous size and SPS is unchanged.
 		v.waiting, v.forceIDR = true, true
 		return nil, 0, 0, nil
 	}
+	if f.Format == capture.FormatHEVC && (v.outputCodec() == "hevc" || v.codec == "hevc444") {
+		ready, err := v.prepareHEVC(&f)
+		if err != nil || !ready {
+			return nil, 0, 0, err
+		}
+		if v.direct && v.encoder == nil && v.hevc444Encoder == nil && (v.outputW == 0 || (v.outputW+1)&^1 == f.Width && (v.outputH+1)&^1 == f.Height) {
+			v.logEncoder("passthrough")
+			return f.Data, f.Width, f.Height, nil
+		}
+	}
+	if v.codec == "hevc444" {
+		return v.frame444(f, bitrate, fps)
+	}
 	if f.Format == capture.FormatH264 {
 		idr, picture := false, false
-		for _, nal := range annexNALs(f.Data) {
+		nals := annexNALs(f.Data)
+		if info := f.Buffer.Video(); info.Matches(f.Data, h26x.H264) {
+			nals = info.NALs()
+		}
+		for nal := range nals {
 			switch nal[0] & 31 {
 			case 7:
 				if !bytes.Equal(nal, v.sps) {
@@ -205,7 +249,7 @@ func (v *videoPipeline) frame(f bridge.Frame, bitrate, fps int) ([]byte, int, in
 		if idr {
 			f.Data = join([]byte{0, 0, 0, 1}, v.sps, []byte{0, 0, 0, 1}, v.pps, f.Data)
 		}
-		if v.direct && (v.outputW == 0 || (v.outputW+1)&^1 == f.Width && (v.outputH+1)&^1 == f.Height) {
+		if v.outputCodec() == "h264" && v.direct && (v.outputW == 0 || (v.outputW+1)&^1 == f.Width && (v.outputH+1)&^1 == f.Height) {
 			v.logEncoder("passthrough")
 			return f.Data, f.Width, f.Height, nil
 		}
@@ -218,24 +262,47 @@ func (v *videoPipeline) frame(f bridge.Frame, bitrate, fps int) ([]byte, int, in
 	if v.outputW > 0 && v.outputH > 0 {
 		outputW, outputH = (v.outputW+1)&^1, (v.outputH+1)&^1
 	}
-	if v.encoder == nil || v.options.Width != outputW || v.options.Height != outputH || v.options.FPS != fps {
+	if v.encoder == nil || v.options.Width != outputW || v.options.Height != outputH || v.options.FPS != fps || v.options.Codec != v.outputCodec() {
 		if v.encoder != nil {
 			v.encoder.Close()
 			v.encoder = nil
 		}
-		v.options = videoenc.Options{Width: outputW, Height: outputH, FPS: fps, Bitrate: bitrate, OmitBitrate: bitrate == 0, Codec: "h264"}
+		v.options = videoenc.Options{Width: outputW, Height: outputH, FPS: fps, Bitrate: bitrate, OmitBitrate: bitrate == 0, Codec: v.outputCodec()}
 		v.encoder, err = videoenc.New(v.options)
 		if err != nil {
-			return nil, 0, 0, fmt.Errorf("H.264 encoder: %w", err)
+			return nil, 0, 0, fmt.Errorf("%w: %s encoder: %w", errRDPEncoderUnavailable, v.outputCodec(), err)
 		}
 		v.forceIDR = true
 	}
-	encoded, err := videoenc.EncodePixels(v.encoder, v.options, data, w, h, pixfmt, v.forceIDR)
+	buffer, err := videoenc.EncodePixelsOwned(v.encoder, v.options, data, w, h, pixfmt, v.forceIDR)
+	v.outputBuffer = buffer
+	v.outputInfo = buffer.Video()
+	var encoded []byte
+	if buffer != nil {
+		encoded = buffer.Bytes()
+	}
 	if err == nil && len(encoded) != 0 {
 		v.forceIDR = false
 		v.logEncoder(v.encoder.Name())
 	}
-	return encoded, outputW, outputH, err
+	if err != nil {
+		return nil, 0, 0, fmt.Errorf("%w: %s encode: %w", errRDPEncoderUnavailable, v.outputCodec(), err)
+	}
+	return encoded, outputW, outputH, nil
+}
+
+// Retain the producer's immutable storage for the sender. Legacy unowned data
+// still needs a compatibility copy; Go-built prefixes remain owned by their slice.
+func (v *videoPipeline) retainOutput(data []byte, f bridge.Frame) ([]byte, *framebuf.Buffer) {
+	source := v.outputBuffer
+	if source == nil {
+		source = f.Buffer
+	}
+	owner := framebuf.Acquire(data, source)
+	if source == nil {
+		data = owner.Bytes()
+	}
+	return data, owner
 }
 
 func (v *videoPipeline) sourcePixels(f bridge.Frame) ([]byte, int, int, string, error) {
@@ -291,18 +358,57 @@ func (v *videoPipeline) sourcePixels(f bridge.Frame) ([]byte, int, int, string, 
 }
 
 func (c *client) videoLoop() error {
-	if c.codec != codecAVC420 {
-		return c.bitmapLoop()
+	return c.videoLoopWithEncoder(nil)
+}
+
+func (c *client) videoLoopWithEncoder(progressive *progressiveEncoder) error {
+	return c.videoLoopWithPipeline(progressive, videoPipeline{codec: c.codec.String(), waiting: true, forceIDR: true})
+}
+
+func (c *client) videoLoopWithPipeline(progressive *progressiveEncoder, v videoPipeline) (result error) {
+	restoreQoS := threadqos.UserInteractive()
+	defer restoreQoS()
+
+	if !c.codec.video() {
+		return c.bitmapLoopWithEncoder(progressive)
 	}
-	v := videoPipeline{waiting: true, forceIDR: true}
 	defer v.close()
 	w, h := 0, 0
 	var layoutRequestW, layoutRequestH int
 	statsStarted := time.Now()
-	ticker := time.NewTicker(5 * time.Second)
+	ticker := time.NewTicker(logging.StatsInterval)
 	defer ticker.Stop()
 	var received, frames, skipped int64
 	var processTotal, sendTotal, ackTotal, processMax, sendMax, ackMax time.Duration
+	var lastPictureSent time.Time
+	var pictureGapMax time.Duration
+	var diagnostics videoDiagnostics
+	var relay graphicsRelay
+	type sendResult struct{ started, ended time.Time }
+	var sending videopipe.Flight[sendResult]
+	reap := func() error {
+		if sending.Ready() == nil {
+			return nil
+		}
+		r, err := sending.Wait()
+		if err != nil {
+			return err
+		}
+		sent := r.ended.Sub(r.started)
+		if !lastPictureSent.IsZero() {
+			pictureGapMax = max(pictureGapMax, r.ended.Sub(lastPictureSent))
+		}
+		lastPictureSent = r.ended
+		sendTotal, sendMax = sendTotal+sent, max(sendMax, sent)
+		frames++
+		return nil
+	}
+	defer sending.Close()
+	defer func() {
+		if err := reap(); result == nil {
+			result = err
+		}
+	}()
 	var held bridge.Frame
 	defer func() { held.Release() }()
 	for {
@@ -310,20 +416,49 @@ func (c *client) videoLoop() error {
 		select {
 		case <-c.done:
 			return nil
+		case <-sending.Ready():
+			if err := reap(); err != nil {
+				return err
+			}
 		case <-ticker.C:
 			elapsed := time.Since(statsStarted).Seconds()
-			logging.Debugf("rdp: %s: video input=%.1f fps output=%.1f fps skipped=%d process_ms=%.1f/%.1f send_ms=%.1f/%.1f ack_wait_ms=%.1f/%.1f %s queued=%d (mean/max)",
+			logging.Debugf("rdp: %s: video input=%.1f fps output=%.1f fps skipped=%d process_ms=%.1f/%.1f send_ms=%.1f/%.1f ack_wait_ms=%.1f/%.1f frame_gap_max_ms=%.1f %s queued=%d %s (mean/max)",
 				c.conn.RemoteAddr(), float64(received)/elapsed, float64(frames)/elapsed, skipped,
 				float64(processTotal)/float64(max(received, 1))/float64(time.Millisecond), float64(processMax)/float64(time.Millisecond),
 				float64(sendTotal)/float64(max(frames, 1))/float64(time.Millisecond), float64(sendMax)/float64(time.Millisecond),
-				float64(ackTotal)/float64(max(frames, 1))/float64(time.Millisecond), float64(ackMax)/float64(time.Millisecond), c.graphicsFlowStatus(), len(c.frames))
+				float64(ackTotal)/float64(max(frames, 1))/float64(time.Millisecond), float64(ackMax)/float64(time.Millisecond), float64(pictureGapMax)/float64(time.Millisecond), c.graphicsFlowStatus(), len(c.frames), diagnostics.status())
+			logging.Debugf("rdp: %s: GFX transport %s", c.conn.RemoteAddr(), c.graphicsTransportStatus())
+			logging.Debugf("rdp: %s: I/O %s", c.conn.RemoteAddr(), c.stalls.status())
+			logging.Debugf("rdp: %s: input %s", c.conn.RemoteAddr(), c.inputQueueStatus())
 			statsStarted = time.Now()
 			received, frames, skipped = 0, 0, 0
 			processTotal, sendTotal, ackTotal, processMax, sendMax, ackMax = 0, 0, 0, 0, 0, 0
+			pictureGapMax = 0
+			diagnostics.resetWindow()
 		case f := <-c.frames:
 			received++
+			diagnostics.received(f, time.Now())
 			held = f
 			c.setGraphicsFPS(captureFPS(f))
+			if f.Format == capture.FormatRDPGFX {
+				if err := reap(); err != nil {
+					return err
+				}
+				v.close()
+				v = videoPipeline{codec: c.codec.String(), waiting: true, forceIDR: true}
+				if err := relay.send(c, f); err != nil {
+					return err
+				}
+				frames++
+				continue
+			}
+			if relay.streamID != 0 {
+				if err := relay.clear(c); err != nil {
+					return err
+				}
+				w, h = 0, 0
+				c.reset.Store(true)
+			}
 			var frameAckWait time.Duration
 			if !predictionCoded(f.Format) {
 				ackStarted := time.Now()
@@ -346,7 +481,7 @@ func (c *client) videoLoop() error {
 			requestedW, requestedH := c.requestedOutputSize(f.Width, f.Height)
 			v.outputW, v.outputH = c.videoOutputSize(f)
 			refresh := c.reset.Swap(false)
-			if c.scaledMapping && (requestedW != layoutRequestW || requestedH != layoutRequestH) {
+			if c.scaledMapping && !f.VirtualDesktop && (requestedW != layoutRequestW || requestedH != layoutRequestH) {
 				refresh = true
 			}
 			layoutRequestW, layoutRequestH = requestedW, requestedH
@@ -362,6 +497,11 @@ func (c *client) videoLoop() error {
 			processed := time.Since(processStarted)
 			processTotal, processMax = processTotal+processed, max(processMax, processed)
 			if err != nil {
+				return err
+			}
+			// At most one successor is encoded while the previous frame is written.
+			// Join before layout changes, ACK admission, or another encode.
+			if err := reap(); err != nil {
 				return err
 			}
 			if len(data) == 0 {
@@ -383,7 +523,7 @@ func (c *client) videoLoop() error {
 				return nil
 			default:
 			}
-			layout := makeGraphicsLayout(width, height, requestedW, requestedH, c.scaledMapping)
+			layout := c.frameLayout(f, width, height, requestedW, requestedH)
 			if width != w || height != h || c.graphics != layout {
 				if err := c.ensureGraphicsLayout(layout); err != nil {
 					return err
@@ -392,17 +532,37 @@ func (c *client) videoLoop() error {
 			}
 			f.ContentRect = frameContentRect(f)
 			c.frameGeometry(f, w, h)
-			id := c.nextGraphicsFrame()
-			packet := graphicsFrame(data, w, h, id, time.Now())
-			sendStarted := time.Now()
-			c.recordGraphicsWrite(id, len(packet), true, sendStarted)
-			if err := c.sendGFX(packet); err != nil {
+			// Live captures are already paced at the source. Preserve their PTS on
+			// the wire, but let ACK admission drain references without replaying
+			// capture gaps after a stall or native IDR recovery.
+			timestamp, err := c.pictureTimestamp(f, time.Now())
+			if err != nil {
 				return err
 			}
-			sent := time.Since(sendStarted)
-			f.Timing.SentRDP("rdp-gfx", sendStarted, processed, sent, frameAckWait)
-			sendTotal, sendMax = sendTotal+sent, max(sendMax, sent)
-			frames++
+			id := c.nextGraphicsFrame()
+			data, payloadOwner := v.retainOutput(data, f)
+			var packet [][]byte
+			if c.codec == codecHEVC420 || c.codec == codecHEVC444 {
+				packet, err = graphicsHEVCFrameParts(data, w, h, id, timestamp, c.hevcFrameAttributes, v.outputInfo, c.codec)
+				if err != nil {
+					payloadOwner.Release()
+					return err
+				}
+			} else {
+				packet = graphicsFrameParts(data, w, h, id, timestamp)
+			}
+			sendStarted := time.Now()
+			diagnostics.sending(f, timestamp, sendStarted)
+			timing := f.Timing
+			sending.Start(func() (sendResult, error) {
+				defer payloadOwner.Release()
+				err := c.sendGraphicsFrameParts(packet, id, true)
+				ended := time.Now()
+				if err == nil {
+					timing.SentRDP("rdp-gfx", sendStarted, processed, ended.Sub(sendStarted), frameAckWait)
+				}
+				return sendResult{sendStarted, ended}, err
+			})
 		}
 	}
 }

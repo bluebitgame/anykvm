@@ -61,8 +61,11 @@ type fpsReporter interface {
 func NewDevice(deviceID string) Device {
 	// Local screen capture mode: "screen" or "screen:N" (N = display index).
 	// This captures the machine running AnyKVM (local-machine-as-target),
-	// uses ScreenCaptureKit on macOS and ffmpeg on other platforms.
+	// uses ScreenCaptureKit on macOS and DXGI on Windows.
 	if isScreenDevice(deviceID) {
+		if IsVirtualScreenDevice(deviceID) && runtime.GOOS != "darwin" && runtime.GOOS != "windows" {
+			return Failed(fmt.Errorf("screen:virtual requires macOS with CGVirtualDisplay or Windows with the AnyKVM display driver"))
+		}
 		return newScreenDevice(deviceID)
 	}
 	if nativeIsFFmpeg {

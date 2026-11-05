@@ -45,6 +45,10 @@ func (c *client) planCopies(frame *frameData, full bool, enc int32) []copyRectan
 	// A single self-overlapping move is valid (memmove semantics). Independent
 	// copies may run in any order. Reject interdependent copies, including cycles,
 	// rather than reading pixels overwritten by an earlier CopyRect.
+	return independentCopies(copies)
+}
+
+func independentCopies(copies []copyRectangle) []copyRectangle {
 	unsafe := make([]bool, len(copies))
 	for i, a := range copies {
 		for j := i + 1; j < len(copies); j++ {
@@ -102,7 +106,7 @@ func omitCopyDestinations(rects []rectangle, copies []copyRectangle) []rectangle
 	return rects
 }
 
-func writeCopyRectangle(buf *bytes.Buffer, move copyRectangle) {
+func writeCopyRectangle(buf pixelWriter, move copyRectangle) {
 	var packet [16]byte
 	for i, v := range []int{move.destination.Min.X, move.destination.Min.Y, move.destination.Dx(), move.destination.Dy()} {
 		binary.BigEndian.PutUint16(packet[i*2:], uint16(v))

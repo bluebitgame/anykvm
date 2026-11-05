@@ -61,7 +61,9 @@ func (c *client) prepareCompressedTight(frame *frameData, next *compressedJPEGSt
 		if err != nil {
 			continue
 		}
-		if color, solid := jpegcodec.SolidJPEGColor(data); solid {
+		color, solid := jpegcodec.SolidJPEGColor(data.Bytes())
+		data.Release()
+		if solid {
 			fills[r] = color
 		}
 	}

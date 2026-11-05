@@ -45,8 +45,12 @@ struct Buffer {
         old=words.at(offset/4);words.at(offset/4)|=value;
     }
 } entropyInput,metadata,nv12Output,decodeStatus;
-std::vector<int> coefficients;
-std::vector<float> samples;
+template<class T> struct CheckedVector : std::vector<T> {
+    T &operator[](size_t i) {return this->at(i);}
+    const T &operator[](size_t i) const {return this->at(i);}
+};
+CheckedVector<int> coefficients;
+CheckedVector<float> samples;
 class Barrier {
     std::mutex mutex;
     std::condition_variable changed;
@@ -85,7 +89,16 @@ int main() {
                 group([=](uint lane){entropyMain({g*64+lane,0,0},lane);});
             uint status=decodeStatus.Load(0);
             std::cout.write((char *)&status,4);
-            if (status) { std::cout.flush();continue; }
+            if (status) {
+                // Exercise the same GPU continuation used by both runtimes:
+                // even deliberately absent/stale buffers must never be read.
+                coefficients.clear();samples.clear();nv12Output.words.clear();
+                for(uint y=0;y<meta(7);y++)for(uint x=0;x<meta(6)*meta(8);x++)
+                    group([=](uint lane){inverseDCT({x,y,0},{lane%8,lane/8,0});});
+                for(uint word=0;word<(bytes+3)/4;word++)packNV12({word,0,0});
+                if(!samples.empty()||!nv12Output.words.empty())return 6;
+                std::cout.flush();continue;
+            }
             for (uint y=0;y<meta(7);y++) for (uint x=0;x<meta(6)*meta(8);x++)
                 group([=](uint lane){inverseDCT({x,y,0},{lane%8,lane/8,0});});
             for (uint word=0;word<(bytes+3)/4;word++) packNV12({word,0,0});

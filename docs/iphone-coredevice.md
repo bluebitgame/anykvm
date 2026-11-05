@@ -7,8 +7,7 @@ AnyKVM supports two explicit USB video paths:
 - `ios-usb[:name-substring]`: macOS AVFoundation USB capture, optionally combined
   with standalone CoreDevice HID. Video uses the host's native media backend.
 
-The selected backend is fixed. DisplayService startup errors do not switch to
-AVFoundation. Protocol integration is Go; no Python worker or phone app is needed.
+Select the USB backend explicitly. Both work without installing an app on the phone.
 
 ## Requirements and configuration
 
@@ -71,23 +70,12 @@ targets:
       source: auto
 ```
 
-This path opens AVFoundation video before HID and never negotiates DisplayService.
-HID requires a supported Universal HID service and the actual `mainTouchscreen`
-surface. A HID startup failure closes video and its tunnel. Unlock/trust,
-Developer Mode, DDI and tunnel requirements still apply; surface enumeration
-alone does not prove that apps accept injected events.
+Use the same trust, Developer Mode, DDI and tunnel setup as above. Input
+requires a Universal HID service with a `mainTouchscreen` surface.
 
 With several phones, pair `ios-usb:<name-substring>` with `coredevice:<UDID>`
-for the same phone. AVFoundation names are not UDIDs. USB video retains source
-dimensions and follows app rotation. NV12 can feed VideoToolbox directly; host
-codec/bitrate settings apply. Requested FPS does not duplicate source frames.
-
-Standalone HID polls SpringBoard orientation and maps touch back to the fixed
-portrait touchscreen. Video dimensions gate rotation changes, and an active drag
-is released before remapping. Unavailable orientation is retried with a warning;
-automatic landscape touch mapping then remains unavailable. This mode avoids
-requiring DisplayService. Physical input has passed testing with the maintainer's
-macOS setup; other iOS/DDI combinations depend on the services the phone exposes.
+for the same device. USB video follows app rotation and uses the source
+dimensions. Landscape touch mapping requires the device to report orientation.
 
 ## Web and GameStream
 
@@ -124,36 +112,10 @@ Moonlight, or its reconnection can repeatedly take ownership. Use the shared
 session, if the USB device exposes an audio port. It does not open a microphone
 or provide compressed AAC passthrough.
 
-DisplayService negotiates a separate 48 kHz stereo AAC-ELD RTP stream, with
-bounded reordering and RTCP feedback. Failed audio negotiation leaves video
-available. Web forwards AAC when its exact format is supported, otherwise
-receives PCM. GameStream uses Opus; macOS AudioToolbox decodes source AAC as
-needed. Audio does not change video geometry or HID mapping.
+DisplayService provides 48 kHz stereo AAC-ELD when the phone exposes audio.
+Web receives AAC or PCM depending on browser support. GameStream uses Opus.
 
-Input supports one-finger touch/drag, wheel-to-swipe and held keyboard reports.
-Closing releases touches and keys. Right/middle buttons, system buttons,
-multitouch, Unicode text injection and clipboard are unsupported. Missing
-DisplayService/HID services, error 9021 and rejected media startup fail explicitly.
-There is no verified control here for the phone encoder's orientation, size or
-FPS. Hardware decoder compatibility must be checked against the logged SPS
-profile, chroma, depth and dimensions.
-
-## Validation
-
-After preparing build inputs:
-
-```sh
-go test -race ./internal/coredevice ./internal/app ./internal/wsmedia
-```
-
-Synthetic tests cover negotiation, malformed RTP, reordering/recovery, HID,
-orientation and configuration. Maintainer physical-device testing is complete
-on macOS for USB video/audio and CoreDevice video, input, audio, rotation and
-reconnect. CoreDevice capture on Windows and Linux has not been physically
-tested. The existing tunnel requirement on Windows still applies. macOS USB
-capture also needs the corresponding system permissions.
-
-## References
-
-- [go-ios](https://github.com/danielpaulus/go-ios)
-- [pymobiledevice3](https://github.com/doronz88/pymobiledevice3)
+Input supports one-finger touch and drag, wheel-to-swipe and keyboard events.
+Right/middle buttons, system buttons, multitouch, Unicode text injection and
+clipboard are unsupported. For startup errors such as 9021, check the device's reported error for
+iOS version and developer-service requirements.

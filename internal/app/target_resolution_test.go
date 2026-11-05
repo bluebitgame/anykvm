@@ -42,3 +42,28 @@ func TestInitialTargetResolution(t *testing.T) {
 		t.Fatalf("explicit size scaled: %dx%d", w, h)
 	}
 }
+
+func TestVirtualDesktopFollowsClientUnlessFixed(t *testing.T) {
+	for _, tc := range []struct {
+		source, mode string
+		follow       bool
+		fps          int
+	}{
+		{"screen:virtual", "", true, 0},
+		{"screen:virtual", "@120", true, 120},
+		{"screen:virtual", "auto", true, 0},
+		{"screen:virtual", "1.0@60", true, 60},
+		{"screen:virtual", "2560x1440@60", false, 60},
+		{"screen:0", "", false, 0},
+		{"screen:0", "@30", false, 30},
+		{"screen:0", "auto", false, 0},
+	} {
+		t.Run(tc.source+"/"+tc.mode, func(t *testing.T) {
+			cfg := Config{Targets: []TargetConfig{{Video: VideoConfig{Source: tc.source, Mode: tc.mode}}}}
+			m := buildMachines(cfg)[0]
+			if m.AutoResolution != tc.follow || m.FPS != tc.fps {
+				t.Fatalf("follow=%t FPS=%d, want follow=%t FPS=%d", m.AutoResolution, m.FPS, tc.follow, tc.fps)
+			}
+		})
+	}
+}

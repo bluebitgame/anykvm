@@ -1,6 +1,7 @@
 package ard
 
 import (
+	"anykvm/internal/rtp"
 	"fmt"
 	"net"
 	"time"
@@ -89,8 +90,8 @@ func (s *session) mediaLoop() {
 			decoder.Close()
 		}
 	}()
-	assembler := hevcAssembler{waiting: true}
-	reorder := rtpReorder{}
+	assembler := rtp.NewHEVCAssembler(nil)
+	reorder := rtp.Reorder{}
 	var generation uint64
 	var origin time.Time
 	var firstStamp uint32
@@ -104,18 +105,18 @@ func (s *session) mediaLoop() {
 	// Datagram buffering is bounded even when media races the negotiated keys.
 	var beforeKeys [][]byte
 	process := func(p []byte) error {
-		au, stamp, recovery, err := assembler.feed(p)
+		au, stamp, recovery, err := assembler.Feed(p)
 		if err != nil {
-			assembler.loss()
+			assembler.Lost()
 			return nil
 		}
 		if len(au) == 0 {
 			return nil
 		}
 		if recovery || decoder == nil {
-			info, parseErr := parseSPS(assembler.sets[1])
+			info, parseErr := parseSPS(assembler.SPS())
 			if parseErr != nil {
-				assembler.loss()
+				assembler.Lost()
 				return nil
 			}
 			if info != lastInfo {
@@ -135,7 +136,7 @@ func (s *session) mediaLoop() {
 		}
 		frame, err := decoder.Decode(au)
 		if err != nil {
-			assembler.loss()
+			assembler.Lost()
 			decoder.Close()
 			decoder = nil
 			return nil
@@ -172,7 +173,7 @@ func (s *session) mediaLoop() {
 	}
 	deliver := func(packets [][]byte, gap bool) error {
 		if gap {
-			assembler.loss()
+			assembler.Lost()
 		}
 		for _, p := range packets {
 			if err := process(p); err != nil {
@@ -195,8 +196,8 @@ func (s *session) mediaLoop() {
 		}
 		if gen != generation {
 			generation = gen
-			assembler = hevcAssembler{waiting: true}
-			reorder = rtpReorder{}
+			assembler = rtp.NewHEVCAssembler(nil)
+			reorder = rtp.Reorder{}
 			origin = time.Time{}
 			if decoder != nil {
 				decoder.Close()
@@ -215,7 +216,7 @@ func (s *session) mediaLoop() {
 				continue
 			}
 			lastPacket = time.Now()
-			packets, gap := reorder.push(rtp, time.Now())
+			packets, gap := reorder.Push(rtp, time.Now())
 			if err = deliver(packets, gap); err != nil {
 				return err
 			}
@@ -236,13 +237,13 @@ func (s *session) mediaLoop() {
 				s.stop(err)
 				return
 			}
-			if assembler.active && !lastPacket.IsZero() && now.Sub(lastPacket) > 250*time.Millisecond {
-				assembler.loss()
+			if assembler.InProgress() && !lastPacket.IsZero() && now.Sub(lastPacket) > 250*time.Millisecond {
+				assembler.Lost()
 			}
 			s.mu.Lock()
-			s.mediaWaiting = assembler.waiting
+			s.mediaWaiting = assembler.WaitingForKeyframe()
 			s.mu.Unlock()
-			packets, gap := reorder.flush(now)
+			packets, gap := reorder.Flush(now)
 			if err := deliver(packets, gap); err != nil {
 				s.stop(err)
 				return
@@ -257,7 +258,7 @@ func (s *session) mediaLoop() {
 					packet[0], packet[1] = 128, 201
 					put16(packet[2:], 1)
 					put32(packet[4:], local)
-					if assembler.waiting {
+					if assembler.WaitingForKeyframe() {
 						fir++
 						p := make([]byte, 20)
 						p[0], p[1] = 132, 206
@@ -280,7 +281,7 @@ func (s *session) mediaLoop() {
 				}
 				lastFeedback = now
 			}
-			if assembler.waiting && now.Sub(lastRestart) > 5*time.Second {
+			if assembler.WaitingForKeyframe() && now.Sub(lastRestart) > 5*time.Second {
 				if err := s.write(mediaRequest()); err != nil {
 					s.stop(err)
 					return

@@ -153,14 +153,17 @@ func parseMCS(p []byte) (uint16, []byte, error) {
 }
 
 type clientData struct {
-	width, height int
-	scalePercent  int
-	clientBuild   uint32
-	channels      []string
-	dvc           uint16
-	clipboard     uint16
-	drives        uint16
-	audio         uint16
+	width, height                  int
+	scalePercent                   int
+	coreDisplay, monitorAttributes []byte
+	clientBuild                    uint32
+	channels                       []string
+	dvc                            uint16
+	clipboard                      uint16
+	drives                         uint16
+	audio                          uint16
+	netAutoDetect                  bool
+	message                        uint16
 }
 
 func parseConnect(p []byte) (clientData, error) {
@@ -191,6 +194,7 @@ func parseConnect(p []byte) (clientData, error) {
 		return c, errProtocol
 	}
 	gfx := false
+	messageChannel := false
 	extendedScale := 0
 	for len(blocks) > 0 {
 		if len(blocks) < 4 {
@@ -209,11 +213,13 @@ func parseConnect(p []byte) (clientData, error) {
 			c.width, c.height = int(le.Uint16(b[4:])), int(le.Uint16(b[6:]))
 			c.clientBuild = le.Uint32(b[16:])
 			gfx = le.Uint16(b[140:])&0x100 != 0
+			c.netAutoDetect = le.Uint16(b[140:])&0x80 != 0
 			// Optional DPI fields follow physical width/height and orientation.
 			// Require both scale fields; incomplete or invalid DPI is ignored.
 			// Payload offsets exclude the four-byte GCC user data header.
 			if len(b) >= 230 {
 				c.scalePercent = desktopScalePercent(le.Uint32(b[222:]), le.Uint32(b[226:]))
+				c.coreDisplay = bytes.Clone(b[212:230])
 			}
 		case 0xc003:
 			if len(b) < 4 {
@@ -248,17 +254,26 @@ func parseConnect(p []byte) (clientData, error) {
 					c.audio = uint16(1004 + i)
 				}
 			}
+		case 0xc006:
+			if len(b) != 4 || messageChannel {
+				return c, errProtocol
+			}
+			messageChannel = true // flags are reserved and ignored on receipt.
 		case 0xc008:
 			// Single-monitor attributes can provide DPI even when CS_CORE
 			// omits it. Data blocks may arrive in either order.
 			if len(b) == 32 && le.Uint32(b) == 0 && le.Uint32(b[4:]) == 20 && le.Uint32(b[8:]) == 1 {
 				extendedScale = desktopScalePercent(le.Uint32(b[24:]), le.Uint32(b[28:]))
+				c.monitorAttributes = bytes.Clone(b)
 			}
 		}
 		blocks = blocks[size:]
 	}
 	if extendedScale > 0 {
 		c.scalePercent = extendedScale
+	}
+	if messageChannel && c.netAutoDetect {
+		c.message = uint16(1004 + len(c.channels))
 	}
 	if !gfx || c.dvc == 0 {
 		return c, errors.New("RDPGFX client required")
@@ -279,9 +294,16 @@ func connectResponse(c clientData, requested uint32) []byte {
 		netdata = append(netdata, 0, 0)
 	}
 	blocks := join(capability(0xc01, core), capability(0xc02, make([]byte, 8)), capability(0xc03, netdata))
+	if c.message != 0 {
+		blocks = append(blocks, capability(0xc04, u16(int(c.message)))...)
+	}
 	gcc := join([]byte{0, 5, 0, 0x14, 0x7c, 0, 1, 0x2a, 0x14, 0x76, 0x0a, 1, 1, 0, 1, 0xc0, 0}, []byte("McDn"), perLength(len(blocks)), blocks)
 	domain := []byte{}
-	for _, n := range []int{34, 2, 0, 1, 0, 1, 65535, 2} {
+	maxChannels := 34
+	if c.message != 0 {
+		maxChannels = max(maxChannels, 4+len(c.channels))
+	}
+	for _, n := range []int{maxChannels, 2, 0, 1, 0, 1, 65535, 2} {
 		domain = append(domain, berInt(n)...)
 	}
 	return berValue([]byte{0x7f, 0x66}, join([]byte{0x0a, 1, 0}, berInt(0), berValue([]byte{0x30}, domain), berValue([]byte{4}, gcc)))
@@ -308,7 +330,8 @@ func demandActive(w, h int) []byte {
 	le.PutUint16(bitmap[10:], uint16(h))
 	le.PutUint16(bitmap[14:], 1)
 	le.PutUint16(bitmap[16:], 1)
-	bitmap[19] = 0x0e // Dynamic color fidelity, chroma subsampling, skip alpha.
+	bitmap[19] = 0x0e            // Dynamic color fidelity, chroma subsampling, skip alpha.
+	le.PutUint16(bitmap[20:], 1) // Mandatory multipleRectangleSupport.
 	input := make([]byte, 84)
 	le.PutUint16(input, 0x39) // Scancodes, Unicode, and fast-path input.
 	order := make([]byte, 84)

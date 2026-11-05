@@ -3,6 +3,7 @@ package bridge
 import (
 	"anykvm/internal/capture"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -40,19 +41,16 @@ func (d *outputDesktopCapture) OpenWithFormat(w, h, fps int) error {
 
 type bitrateDesktopCapture struct {
 	outputDesktopCapture
-	bitrate, openedBitrate             int
-	encoderFrames, openedEncoderFrames int
-	auto, openedAuto                   bool
+	bitrate, openedBitrate int
+	auto, openedAuto       bool
 }
 
-func (d *bitrateDesktopCapture) SetEncoderBufferFrames(frames int) { d.encoderFrames = frames }
-func (d *bitrateDesktopCapture) SetVideoBitrate(kbps int)          { d.bitrate = kbps }
+func (d *bitrateDesktopCapture) SetVideoBitrate(kbps int) { d.bitrate = kbps }
 func (d *bitrateDesktopCapture) SetVideoBitrateAuto(auto bool) {
 	d.auto = auto
 }
 func (d *bitrateDesktopCapture) OpenWithFormat(w, h, fps int) error {
 	d.openedBitrate = d.bitrate
-	d.openedEncoderFrames = d.encoderFrames
 	d.openedAuto = d.auto
 	return d.outputDesktopCapture.OpenWithFormat(w, h, fps)
 }
@@ -61,32 +59,31 @@ func TestRDPNativeBitrateAcrossCaptureRestartsAndProtocols(t *testing.T) {
 	dev := &bitrateDesktopCapture{}
 	b := NewBridge([]*MachineSession{{Capture: dev, CapW: 1280, CapH: 720, FPS: 30}}, "alt", 0, 0, 0)
 	b.SetRDPBitrate(20000)
-	b.SetRDPEncoderBufferFrames(3)
 	if err := b.Start(); err != nil {
 		t.Fatal(err)
 	}
 	defer b.Stop()
 	b.StartRDPWithSize("h264", 1280, 720)
 	dev.waitForRead(t)
-	if dev.openedEncoderFrames != 3 || dev.openedBitrate != 20000 || dev.openFPS != 30 || dev.preferredW != 1280 || dev.preferredH != 720 {
+	if dev.openedBitrate != 20000 || dev.openFPS != 30 || dev.preferredW != 1280 || dev.preferredH != 720 {
 		t.Fatalf("native capture bitrate=%d fps=%d source=%dx%d", dev.openedBitrate, dev.openFPS, dev.preferredW, dev.preferredH)
 	}
 	if err := b.ResizeRDPDesktop(1920, 1080); err != nil {
 		t.Fatal(err)
 	}
 	dev.waitForRead(t)
-	if dev.openedEncoderFrames != 3 || dev.openedBitrate != 20000 || dev.openW != 1280 || dev.openH != 720 || dev.openFPS != 30 {
+	if dev.openedBitrate != 20000 || dev.openW != 1280 || dev.openH != 720 || dev.openFPS != 30 {
 		t.Fatal("desktop resize lost bitrate/frame rate or exceeded Target size")
 	}
 	b.RequestRDPKeyframe() // Reopen when the backend cannot force a keyframe.
 	dev.waitForRead(t)
-	if dev.openedEncoderFrames != 3 || dev.openedBitrate != 20000 {
+	if dev.openedBitrate != 20000 {
 		t.Fatal("keyframe restart lost the RDP bitrate")
 	}
 	b.OnClientDisconnected()
 	b.StartRDPWithCodec("planar")
 	dev.waitForRead(t)
-	if dev.openedEncoderFrames != 0 || dev.openedBitrate != 0 {
+	if dev.openedBitrate != 0 {
 		t.Fatal("bitmap capture retained the native RDP encoding bitrate")
 	}
 	b.OnClientDisconnected()
@@ -95,7 +92,7 @@ func TestRDPNativeBitrateAcrossCaptureRestartsAndProtocols(t *testing.T) {
 		t.Fatal(err)
 	}
 	dev.waitForRead(t)
-	if dev.openedEncoderFrames != 0 || dev.openedBitrate != 0 || dev.profile == nil || *dev.profile != profile {
+	if dev.openedBitrate != 0 || dev.profile == nil || *dev.profile != profile {
 		t.Fatal("RDP bitrate leaked into GameStream or displaced its negotiated profile")
 	}
 }
@@ -218,6 +215,79 @@ func (s *nativeResizeSink) PushFrame(f Frame)            { s.frames <- f }
 func (*nativeResizeSink) UpdateFramebufferSize(int, int) {}
 func (*nativeResizeSink) CloseClients()                  {}
 
+type virtualResizeCapture struct {
+	nativeResizeCapture
+	desktop capture.DesktopSize
+}
+
+func (*virtualResizeCapture) IsVirtualDesktop() bool { return true }
+func (d *virtualResizeCapture) SetDesktopSize(size capture.DesktopSize) (capture.DesktopSize, error) {
+	d.desktop = size
+	_, err := d.desktopCapture.SetDesktopSize(size)
+	return size, err
+}
+func (d *virtualResizeCapture) OpenWithFormat(w, h, fps int) error {
+	// Model the native virtual source: output size is its actual display mode,
+	// regardless of an encoder preference or a stale output canvas.
+	d.preferredW, d.preferredH = w, h
+	return d.desktopCapture.OpenWithFormat(d.desktop.Width, d.desktop.Height, fps)
+}
+func (d *virtualResizeCapture) Capture() (*capture.Frame, error) {
+	f, err := d.nativeResizeCapture.Capture()
+	if f != nil {
+		f.SourceWidth, f.SourceHeight = d.desktop.Width, d.desktop.Height
+	}
+	return f, err
+}
+
+func TestRDPVirtualDesktopResizesSourceWithoutOutputScaling(t *testing.T) {
+	for _, fixed := range []bool{false, true} {
+		dev := &virtualResizeCapture{desktop: capture.DesktopSize{Width: 1920, Height: 1080}}
+		m := &MachineSession{Capture: dev, AutoResolution: !fixed, CapW: 1920, CapH: 1080, FPS: 60}
+		b := NewBridge([]*MachineSession{m}, "alt", 30, 0, 0)
+		sink := &nativeResizeSink{frames: make(chan Frame, 8)}
+		b.SetRDP(sink)
+		if err := b.Start(); err != nil {
+			t.Fatal(err)
+		}
+		b.StartRDPWithSize("h264", 1280, 720)
+		for index, size := range [][2]int{{1280, 720}, {2560, 1369}, {1600, 900}} {
+			if err := b.ResizeRDPDesktop(size[0], size[1]); err != nil {
+				t.Fatal(err)
+			}
+			if fixed && index > 0 {
+				if len(sink.frames) != 0 || len(dev.requests) != 0 || dev.openW != 1920 || dev.openH != 1080 {
+					t.Fatal("fixed virtual mode restarted or resized for a client canvas change")
+				}
+				continue
+			}
+			select {
+			case f := <-sink.frames:
+				w, h := size[0], size[1]
+				if fixed {
+					w, h = 1920, 1080
+				}
+				if !f.VirtualDesktop || f.CaptureScalesOutput || f.OutputMaxW != 0 || f.OutputMaxH != 0 || f.Width != w || f.Height != (h+1)&^1 || f.SourceWidth != w || f.SourceHeight != h {
+					t.Fatalf("fixed=%t request=%v frame=%+v", fixed, size, f)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("virtual desktop produced no native frame")
+			}
+			if dev.downscaleOnly || dev.outputW != 0 || dev.outputH != 0 || dev.maxW != 0 || dev.maxH != 0 || dev.restores != 0 {
+				t.Fatal("virtual desktop inherited physical-source scaling or restored during resize")
+			}
+			if !fixed && dev.requests[len(dev.requests)-1].Width != size[0] {
+				t.Fatal("client request was bounded to an earlier desktop size")
+			}
+		}
+		if fixed && len(dev.requests) != 0 {
+			t.Fatal("fixed virtual mode followed client resolution")
+		}
+		b.OnClientDisconnected()
+		b.Stop()
+	}
+}
+
 func TestRDPH264CaptureProducesRequestedOutput(t *testing.T) {
 	dev := &nativeResizeCapture{}
 	b := NewBridge([]*MachineSession{{Capture: dev, CapW: 1920, CapH: 1080}}, "alt", 30, 0, 0)
@@ -269,6 +339,107 @@ type slowRestoreCapture struct {
 	desktopCapture
 	block           atomic.Bool
 	entered, resume chan struct{}
+}
+
+type topologyRestoreCapture struct {
+	desktopCapture
+	topologyCalls    int
+	topologyRestored bool
+	failTopology     bool
+	closeEntered     chan struct{}
+	closeResume      chan struct{}
+}
+
+func (d *topologyRestoreCapture) RestoreDesktopTopology() error {
+	d.topologyCalls++
+	if d.failTopology {
+		return errors.New("early topology restore failed")
+	}
+	d.topologyRestored = true
+	return nil
+}
+
+func (d *topologyRestoreCapture) RestoreDesktopSize() error {
+	d.topologyRestored = true
+	return d.desktopCapture.RestoreDesktopSize()
+}
+
+func (d *topologyRestoreCapture) Close() error {
+	if entered := d.closeEntered; entered != nil {
+		d.closeEntered = nil
+		close(entered)
+		<-d.closeResume
+	}
+	return d.desktopCapture.Close()
+}
+
+func TestDesktopRestoresBeforeSlowCaptureShutdown(t *testing.T) {
+	for _, action := range []string{"disconnect", "shutdown", "switch", "gamestream"} {
+		for _, failEarly := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/early_error=%t", action, failEarly), func(t *testing.T) {
+				dev := &topologyRestoreCapture{failTopology: failEarly}
+				b := NewBridge([]*MachineSession{{Capture: dev, AutoResolution: true}, {Capture: &desktopCapture{}}}, "alt", 30, 0, 0)
+				if err := b.Start(); err != nil {
+					t.Fatal(err)
+				}
+				defer b.Stop()
+				if action == "gamestream" {
+					if err := b.StartGameStream(0, capture.VideoStreamOptions{Width: 1280, Height: 720, FPS: 60}); err != nil {
+						t.Fatal(err)
+					}
+					dev.waitForRead(t)
+					if err := b.RestartGameStreamVideo(); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					b.StartRDPWithSize("clearcodec", 1280, 720)
+					dev.waitForRead(t)
+					if err := b.ResizeRDPDesktop(1600, 900); err != nil {
+						t.Fatal(err)
+					}
+				}
+				dev.waitForRead(t)
+				if dev.topologyCalls != 0 {
+					t.Fatal("capture resize/restart restored the physical desktop")
+				}
+				entered, resume, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+				var once sync.Once
+				unblock := func() { once.Do(func() { close(resume) }) }
+				defer unblock()
+				dev.closeEntered, dev.closeResume = entered, resume
+				go func() {
+					defer close(done)
+					switch action {
+					case "disconnect":
+						b.OnClientDisconnected()
+					case "shutdown":
+						b.Stop()
+					case "switch":
+						b.SwitchMachine(1)
+					case "gamestream":
+						b.StopGameStream()
+					}
+				}()
+				select {
+				case <-entered:
+				case <-time.After(time.Second):
+					t.Fatal("capture teardown did not start")
+				}
+				if dev.topologyCalls != 1 || dev.topologyRestored == failEarly {
+					t.Fatal("physical restore did not precede slow capture teardown")
+				}
+				unblock()
+				select {
+				case <-done:
+				case <-time.After(time.Second):
+					t.Fatal("capture teardown did not finish")
+				}
+				if !dev.topologyRestored || dev.restores != 1 {
+					t.Fatal("post-close cleanup skipped restoration/retry")
+				}
+			})
+		}
+	}
 }
 
 func (d *slowRestoreCapture) RestoreDesktopSize() error {
@@ -459,6 +630,9 @@ func TestRDPDesktopResizeSwitchAndDisconnect(t *testing.T) {
 		t.Fatal(err)
 	}
 	first.waitForRead(t)
+	if len(first.requests) != 2 || first.requests[1] != (capture.DesktopSize{Width: 1280, Height: 720, ScalePercent: 100}) {
+		t.Fatalf("dynamic resize changed only the output canvas, not the desktop: %+v", first.requests)
+	}
 	if first.openW != 1280 || first.openH != 720 || first.restores != 0 {
 		t.Fatal("dynamic resize did not retain the original mode")
 	}

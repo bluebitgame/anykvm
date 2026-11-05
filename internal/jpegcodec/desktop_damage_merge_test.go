@@ -69,8 +69,8 @@ func TestDesktopDamageNearFull(t *testing.T) {
 		t.Fatal("overlaps counted more than once")
 	}
 	d.Rects = append(d.Rects, image.Rect(192, 0, 256, 64))
-	if _, valid := state.CandidateTiles(d, 320, 64, 0); valid {
-		t.Fatal("80 percent did not fall back")
+	if ids, valid := state.CandidateTiles(d, 320, 64, 0); !valid || len(ids) != 4 {
+		t.Fatal("80 percent discarded valid dirty tiles")
 	}
 	a := *d
 	a.Sequence = 1
@@ -78,8 +78,8 @@ func TestDesktopDamageNearFull(t *testing.T) {
 	a.Rects = d.Rects[:1]
 	b := *d
 	b.Rects = d.Rects[2:]
-	if MergeDesktopDamage(&a, &b).Valid {
-		t.Fatal("merged near-full area did not fall back")
+	if !MergeDesktopDamage(&a, &b).Valid {
+		t.Fatal("merged near-full area lost validity")
 	}
 	// Clipped edge tiles count their actual area, not a complete 64px tile.
 	d.SourceWidth = 257

@@ -91,6 +91,7 @@ int bk_d3d_convert(bk_d3d_converter *converter, ID3D11Device *device, ID3D11Devi
             goto fallback;
         }
         GPU_TRY(ID3D11VideoDevice_CreateVideoProcessor(e->video_device, e->enumerator, 0, &e->processor));
+        e->rotation = 0;
         e->input_width = desc.Width;
         e->input_height = desc.Height;
         e->output_width = target.Width;
@@ -133,11 +134,22 @@ int bk_d3d_convert(bk_d3d_converter *converter, ID3D11Device *device, ID3D11Devi
     }
     ID3D11VideoContext_VideoProcessorSetStreamSourceRect(e->video_context, e->processor, 0, TRUE, &source);
     ID3D11VideoContext_VideoProcessorSetStreamDestRect(e->video_context, e->processor, 0, TRUE, &dest);
-    ID3D11VideoContext_VideoProcessorSetStreamRotation(e->video_context, e->processor, 0, rotation != 0,
+    if (rotation || e->rotation || ID3D11Device_GetFeatureLevel(device) >= D3D_FEATURE_LEVEL_11_0) {
+        D3D11_VIDEO_PROCESSOR_CAPS capabilities = {0};
+        if (rotation && ID3D11Device_GetFeatureLevel(device) < D3D_FEATURE_LEVEL_11_0) {
+            GPU_TRY(ID3D11VideoProcessorEnumerator_GetVideoProcessorCaps(e->enumerator, &capabilities));
+            if (!(capabilities.FeatureCaps & D3D11_VIDEO_PROCESSOR_FEATURE_CAPS_ROTATION)) {
+                hr = E_NOTIMPL;
+                goto fallback;
+            }
+        }
+        ID3D11VideoContext_VideoProcessorSetStreamRotation(e->video_context, e->processor, 0, rotation != 0,
                                                        rotation == 90    ? D3D11_VIDEO_PROCESSOR_ROTATION_90
                                                        : rotation == 180 ? D3D11_VIDEO_PROCESSOR_ROTATION_180
                                                        : rotation == 270 ? D3D11_VIDEO_PROCESSOR_ROTATION_270
                                                                          : D3D11_VIDEO_PROCESSOR_ROTATION_IDENTITY);
+        e->rotation = rotation;
+    }
     D3D11_VIDEO_COLOR black = {0};
     black.RGBA.A = 1;
     ID3D11VideoContext_VideoProcessorSetOutputBackgroundColor(e->video_context, e->processor, FALSE, &black);

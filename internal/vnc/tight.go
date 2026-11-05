@@ -1,6 +1,9 @@
 package vnc
 
-import "anykvm/internal/pixelops"
+import (
+	"anykvm/internal/gpuconv"
+	"anykvm/internal/pixelops"
+)
 
 // prepareTightRects classifies only regions already selected by dirty detection.
 // Keep temporal comparison in pixelops (SIMD, tolerance and early exits), and
@@ -78,14 +81,5 @@ func prepareTightRegionsSized(dirty []rectangle, blockSize int, colorAt func(rec
 // solidBGRRect ignores alpha and row padding, just like dirty comparison.
 // Non-solid blocks normally fail on the first row; solid rows use SIMD RunBGR.
 func solidBGRRect(pixels []byte, width int, r rectangle) (uint32, bool) {
-	offset := (r.y*width + r.x) * 4
-	b, g, red := pixels[offset], pixels[offset+1], pixels[offset+2]
-	for y := 0; y < r.h; y++ {
-		start := offset + y*width*4
-		row := pixels[start : start+r.w*4]
-		if row[0] != b || row[1] != g || row[2] != red || pixelops.RunBGR(row) != r.w {
-			return 0, false
-		}
-	}
-	return uint32(red)<<16 | uint32(g)<<8 | uint32(b), true
+	return gpuconv.SolidBGRRect(pixels, width, r.x, r.y, r.w, r.h)
 }

@@ -6,17 +6,33 @@ import "fmt"
 // keeps the texture/Image alive; copying this descriptor does not retain it.
 // Windows snapshots use a keyed-mutex shared RGB texture. Linux snapshots use
 // a Converter Image on its original device, without exporting pixels to Go.
+// macOS borrows an IOSurface-backed BGRA CVPixelBuffer held by the frame lease.
 type Surface struct {
 	Width, Height int
+	NV12          bool // Video-range BT.709; otherwise BGRA.
 	SharedTexture uintptr
 	AdapterLUID   uint64
 	Rotation      int
 	Image         *Image
+	PixelBuffer   uintptr
 }
 
 func (s *Surface) Validate() error {
-	if s == nil || s.Width < 1 || s.Height < 1 || s.Width > 8192 || s.Height > 8192 ||
-		s.Width*s.Height > (64<<20)/4 || (s.SharedTexture == 0) == (s.Image == nil) ||
+	if s == nil {
+		return fmt.Errorf("invalid immutable GPU surface")
+	}
+	backings := 0
+	if s.SharedTexture != 0 {
+		backings++
+	}
+	if s.Image != nil {
+		backings++
+	}
+	if s.PixelBuffer != 0 {
+		backings++
+	}
+	if s.Width < 1 || s.Height < 1 || s.Width > 8192 || s.Height > 8192 ||
+		s.Width*s.Height > (64<<20)/4 || backings != 1 ||
 		(s.Rotation != 0 && s.Rotation != 90 && s.Rotation != 180 && s.Rotation != 270) {
 		return fmt.Errorf("invalid immutable GPU surface")
 	}

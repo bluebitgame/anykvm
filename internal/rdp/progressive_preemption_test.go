@@ -30,7 +30,7 @@ func (e *interleavedProgressiveCodec) close() {
 	}
 }
 
-func (e *interleavedProgressiveCodec) encodePass(pixels []byte, w, h int, rects []bitmapRect, frame uint32, first bool, format progressivePixelFormat, bits int, upgrade bool, cache []int32) ([]byte, error) {
+func (e *interleavedProgressiveCodec) encodePass(pixels []byte, w, h int, rects []bitmapRect, frame uint32, first bool, format progressivePixelFormat, bits int, upgrade bool, cache []int16) ([]byte, error) {
 	var out []byte
 	var err error
 	if e.nativeProgressiveCodec == nil {
@@ -97,6 +97,10 @@ func TestProgressiveRefinementPreemptionAndReplacement(t *testing.T) {
 							return encoder.encode(pixels, w, h, rects, frame)
 						}
 						oracle := &progressiveEncoder{first: true, quantization: 6, refineBits: 2}
+						if executable != "" {
+							oracle.native = &gpuProgressiveCodec{compute: &floatEntropyReference{startShader(t, executable).(*shaderCompute)}, quantization: 6}
+							oracle.required = true
+						}
 						defer oracle.close()
 						rects := []bitmapRect{{0, 0, 64, 64}, {64, 0, 64, 64}}
 						for _, encoder := range []*progressiveEncoder{e, oracle} {

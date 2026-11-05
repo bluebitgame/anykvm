@@ -1,6 +1,9 @@
 package rdp
 
 import (
+	"anykvm/internal/tlsconfig"
+	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -8,9 +11,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"anykvm/internal/capture"
+	"anykvm/internal/logging"
 	"anykvm/internal/videodec"
 )
 
@@ -64,11 +69,28 @@ func ValidateSource(raw string, o SourceOptions) error {
 }
 
 type SourceClient struct {
-	address  string
-	opts     SourceOptions
-	life, mu sync.Mutex
-	s        *sourceSession
-	epoch    uint64
+	address         string
+	opts            SourceOptions
+	life, mu        sync.Mutex
+	s               *sourceSession
+	epoch           uint64
+	graphicsOptions *capture.RDPGFXOptions
+	desktop         capture.RDPDesktopRequest
+}
+
+var sourceStreamSequence atomic.Uint64
+
+func (c *SourceClient) SetRDPGFXPassthrough(options *capture.RDPGFXOptions) {
+	c.life.Lock()
+	defer c.life.Unlock()
+	c.graphicsOptions = nil
+	c.desktop = capture.RDPDesktopRequest{}
+	if options != nil && len(options.Codecs) != 0 {
+		copy := *options
+		copy.Codecs = append([]uint16(nil), options.Codecs...)
+		c.graphicsOptions = &copy
+		c.desktop = copy.Desktop
+	}
 }
 
 func NewSource(raw string, o SourceOptions) (capture.Device, bool) {
@@ -103,6 +125,9 @@ func (c *SourceClient) OpenWithFormat(w, h, _ int) error {
 	if c.current() != nil {
 		return fmt.Errorf("RDP source already open")
 	}
+	if c.graphicsOptions != nil && c.desktop.Size.Width > 0 && c.desktop.Size.Height > 0 {
+		w, h = c.desktop.Size.Width, c.desktop.Size.Height
+	}
 	if w <= 0 || h <= 0 {
 		w, h = 1920, 1080
 	}
@@ -122,29 +147,60 @@ func (c *SourceClient) OpenWithFormat(w, h, _ int) error {
 			return fmt.Errorf("RDP source credential exceeds 4096 UTF-16 bytes")
 		}
 	}
-	decoder, err := videodec.NewH264()
-	if err != nil {
-		return fmt.Errorf("RDP source needs H.264 decoding for surface composition: %w", err)
+	var decoder videodec.Decoder
+	var err error
+	if c.graphicsOptions == nil {
+		decoder, err = videodec.NewH264()
+		if err != nil {
+			return fmt.Errorf("RDP source needs H.264 decoding for surface composition: %w", err)
+		}
+	}
+	closeDecoder := func() {
+		if decoder != nil {
+			decoder.Close()
+		}
 	}
 	timeout := c.opts.Timeout
 	if timeout == 0 {
 		timeout = 15 * time.Second
 	}
-	conn, err := net.DialTimeout("tcp", c.address, timeout)
-	if err != nil {
-		decoder.Close()
-		return err
-	}
 	c.mu.Lock()
 	c.epoch++
 	epoch := c.epoch
 	c.mu.Unlock()
-	s := &sourceSession{conn: conn, timeout: timeout, opts: c.opts, decoder: decoder, done: make(chan struct{}), finished: make(chan struct{}), ready: make(chan struct{}), frames: make(chan *capture.Frame, 2), audio: make(chan *capture.AudioFrame, 5), surfaces: make(map[uint16]*sourceSurface), epoch: epoch, width: w, height: h, vc: make(map[uint16]*sourceFragments)}
-	conn.SetDeadline(time.Now().Add(timeout))
-	if err = s.handshake(c.address, password, w, h); err != nil {
+	var s *sourceSession
+	var initialErr error
+	for _, maxTLS := range []uint16{0, tls.VersionTLS12} {
+		var conn net.Conn
+		conn, err = net.DialTimeout("tcp", c.address, timeout)
+		if err != nil {
+			err = fmt.Errorf("dial: %w", err)
+			break
+		}
+		s = &sourceSession{conn: conn, timeout: timeout, opts: c.opts, decoder: decoder, done: make(chan struct{}), finished: make(chan struct{}), ready: make(chan struct{}), frames: make(chan *capture.Frame, 2), audio: make(chan *capture.AudioFrame, 5), surfaces: make(map[uint16]*sourceSurface), epoch: epoch, width: w, height: h, vc: make(map[uint16]*sourceFragments)}
+		s.graphicsOptions, s.streamID = c.graphicsOptions, sourceStreamSequence.Add(1)
+		s.displayRequest = c.desktop
+		if s.displayRequest.Size.Width <= 0 || s.displayRequest.Size.Height <= 0 {
+			s.displayRequest.Size.Width, s.displayRequest.Size.Height = w, h
+		}
+		conn.SetDeadline(time.Now().Add(timeout))
+		err = s.handshake(c.address, password, w, h, maxTLS)
+		if err == nil {
+			break
+		}
 		conn.Close()
-		decoder.Close()
-		return fmt.Errorf("RDP source: %w", err)
+		if maxTLS != 0 || tlsconfig.MinVersion() > tls.VersionTLS12 || !sourceRetryTLS12(s.conn, err) {
+			break
+		}
+		initialErr = err
+		logging.Infof("rdp: source %s rejected CredSSP before NTLM challenge over TLS 1.3; retrying once with TLS 1.2", c.address)
+	}
+	if err != nil {
+		closeDecoder()
+		if initialErr != nil {
+			err = errors.Join(initialErr, fmt.Errorf("TLS 1.2 retry: %w", err))
+		}
+		return fmt.Errorf("%w: RDP source: %w", capture.ErrSourceConnection, err)
 	}
 	c.mu.Lock()
 	c.s = s
@@ -158,7 +214,7 @@ func (c *SourceClient) OpenWithFormat(w, h, _ int) error {
 	case <-s.done:
 		err = s.failure()
 	case <-timer.C:
-		err = fmt.Errorf("RDP server did not negotiate H.264/AVC420 before timeout")
+		err = fmt.Errorf("RDP server did not negotiate compatible graphics before timeout")
 	}
 	s.stop(err)
 	<-s.finished

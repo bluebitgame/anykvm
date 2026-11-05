@@ -28,6 +28,7 @@ func mergeProgressiveDamage(old, next bridge.Frame) bridge.Frame {
 		d := *next.Damage
 		d.Valid = false
 		d.Moves = nil
+		d.TileMotion = nil
 		next.Damage = &d
 	}
 	return next
@@ -41,7 +42,10 @@ func fittedProgressiveDamage(d *jpegcodec.DesktopDamage, w, h int) *jpegcodec.De
 		return nil
 	}
 	fit := fittedFrameRect(d.SourceWidth, d.SourceHeight, w, h, false)
-	mapped := jpegcodec.MapDesktopDamage(d, fit.Dx(), fit.Dy(), 0)
+	withoutMotion := *d
+	withoutMotion.TileMotion = nil
+	mapped := jpegcodec.MapDesktopDamage(&withoutMotion, fit.Dx(), fit.Dy(), 0)
+	mapped.TileMotion = jpegcodec.MapDesktopTileMotion(d, w, h, 0, fit)
 	mapped.SourceWidth, mapped.SourceHeight = w, h
 	offset := fit.Min
 	for i := range mapped.Moves {

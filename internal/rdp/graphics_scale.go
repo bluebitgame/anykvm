@@ -14,7 +14,7 @@ func graphicsSupportsScaledMapping(version, flags uint32) bool {
 	switch version {
 	case 0xa0502, 0xa0600, 0xa0601:
 		return true
-	case 0xa0701:
+	case 0xa0701, 0xb0200, 0xb0300, 0xb0500:
 		return flags&gfxCapsScaledMapDisable == 0
 	}
 	return false
@@ -33,6 +33,22 @@ func makeGraphicsLayout(w, h, outputW, outputH int, scaled bool) graphicsLayout 
 		outputW, outputH = w, h
 	}
 	return graphicsLayout{w, h, outputW, outputH, fittedFrameRect(w, h, outputW, outputH, false)}
+}
+
+func (c *client) frameLayout(f bridge.Frame, w, h, requestedW, requestedH int) graphicsLayout {
+	if !f.VirtualDesktop {
+		return makeGraphicsLayout(w, h, requestedW, requestedH, c.scaledMapping)
+	}
+	// The virtual mode is the canvas. Encoder chroma padding may add one row or
+	// column; crop it with the canvas, never scale the desktop to remove it.
+	ow, oh := w, h
+	if f.SourceWidth > 0 && f.SourceWidth <= w {
+		ow = f.SourceWidth
+	}
+	if f.SourceHeight > 0 && f.SourceHeight <= h {
+		oh = f.SourceHeight
+	}
+	return graphicsLayout{w, h, ow, oh, image.Rect(0, 0, w, h)}
 }
 
 func graphicsCreateSurface(id, w, h int) []byte {
@@ -55,7 +71,7 @@ func (g graphicsLayout) bars() []image.Rectangle {
 	if g.surfaceW == 0 {
 		return nil
 	}
-	v := g.viewport
+	v := g.viewport.Intersect(image.Rect(0, 0, g.outputW, g.outputH))
 	var bars []image.Rectangle
 	for _, r := range []image.Rectangle{
 		image.Rect(0, 0, g.outputW, v.Min.Y),
@@ -91,7 +107,7 @@ func (c *client) ensureGraphicsLayout(next graphicsLayout) error {
 		p = append(p, graphicsResetOutput(next.outputW, next.outputH)...)
 	}
 	p = append(p, graphicsCreateSurface(1, next.surfaceW, next.surfaceH)...)
-	if next.surfaceW == next.outputW && next.surfaceH == next.outputH {
+	if next.viewport == image.Rect(0, 0, next.surfaceW, next.surfaceH) {
 		p = append(p, gfxPDU(0xf, join(u16(1), u16(0), u32(0), u32(0)))...)
 	} else {
 		p = append(p, graphicsMapScaledSurface(1, next.viewport)...)
@@ -110,13 +126,17 @@ func (c *client) ensureGraphicsLayout(next graphicsLayout) error {
 }
 
 func (c *client) frameGeometry(f bridge.Frame, w, h int) {
-	if !c.scaledMapping {
+	if !c.scaledMapping && !f.VirtualDesktop {
 		c.input.frameGeometry(f, w, h)
 		return
 	}
 	// Account for encoder padding/capture letterboxing first, then apply exactly
 	// the viewport sent to the client. Input and the separately sent cursor share it.
-	content := transformedContentRect(frameContentRect(f), f.Width, f.Height, fittedFrameRect(f.Width, f.Height, w, h, c.codec == codecAVC420))
+	fit := fittedFrameRect(f.Width, f.Height, w, h, c.codec.video())
+	if f.VirtualDesktop && c.codec == codecHEVC444 {
+		fit = image.Rect(0, 0, f.Width, f.Height)
+	}
+	content := transformedContentRect(frameContentRect(f), f.Width, f.Height, fit)
 	g := c.graphics
 	content = transformedContentRect(content, w, h, g.viewport)
 	if f.SourceWidth < 1 || f.SourceHeight < 1 {

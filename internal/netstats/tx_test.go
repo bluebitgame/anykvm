@@ -23,7 +23,7 @@ type reportLog chan string
 
 func (c reportLog) Write(p []byte) (int, error) { c <- string(p); return len(p), nil }
 
-func TestGlobalReportEveryFiveSecondsWithoutFinalFlush(t *testing.T) {
+func TestGlobalReportAtStatsIntervalWithoutFinalFlush(t *testing.T) {
 	messages := make(reportLog, 4)
 	logging.Configure(false, true)
 	t.Cleanup(func() { logging.Configure(false, false) })
@@ -37,7 +37,7 @@ func TestGlobalReportEveryFiveSecondsWithoutFinalFlush(t *testing.T) {
 	select {
 	case line := <-messages:
 		t.Fatalf("idle application reported uplink: %s", line)
-	case <-time.After(5500 * time.Millisecond):
+	case <-time.After(logging.StatsInterval + 500*time.Millisecond):
 	}
 	active.Store(true)
 	select {
@@ -45,14 +45,14 @@ func TestGlobalReportEveryFiveSecondsWithoutFinalFlush(t *testing.T) {
 		if !strings.Contains(line, "AnyKVM: uplink=") {
 			t.Fatalf("unexpected reporting interval or label: %s", line)
 		}
-	case <-time.After(7 * time.Second):
-		t.Fatal("no global uplink report after five seconds")
+	case <-time.After(logging.StatsInterval + 2*time.Second):
+		t.Fatal("no global uplink report within the statistics interval")
 	}
 	active.Store(false)
 	select {
 	case line := <-messages:
 		t.Fatalf("disconnected application reported uplink: %s", line)
-	case <-time.After(5500 * time.Millisecond):
+	case <-time.After(logging.StatsInterval + 500*time.Millisecond):
 	}
 	Add(100)
 	cancel()

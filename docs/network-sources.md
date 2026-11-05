@@ -40,6 +40,12 @@ override URL credentials. `password_env` is resolved on every open and cannot
 be combined with `password`. Saved source passwords select private file
 permissions and are redacted/retained by the Web configuration editor.
 
+URL credentials are decoded once: `*` can remain literal, `%` must be `%25`,
+and `@` must be `%40`. For example, password `abc%*123` becomes
+`source: "rdp://user:abc%25*123@desktop.example:3389"`. A password containing
+the literal text `%2A` must use `%252A`. Separate credential fields contain
+literal values and do not need URL encoding.
+
 ## VNC support and Wake-on-LAN
 
 For a remote VNC desktop, use `video.source: vnc://host:5900`. Automatic input
@@ -56,6 +62,10 @@ targets:
       device: auto
 ```
 
+Set an upstream password with `vnc://host:5900?password=VALUE`. URL-encode
+the value, using `%40` for `@` and `%2B` for `+`. The legacy
+`vnc://password@host:5900` form treats the password as literal text.
+
 The client requests Raw, CopyRect and desktop-resize updates. Tight, Hextile and
 ZRLE decoding are not negotiated by this source. Audio requires the upstream
 server's QEMU Audio extension; video and input work without it. Relative movement
@@ -70,58 +80,35 @@ do not trigger wake packets. The Web target editor exposes these options.
 
 ## RTSP support
 
-The Go client implements DESCRIBE/SETUP/PLAY, keepalive, Basic/Digest MD5
-authentication and interleaved RTP/RTCP over TCP. `rtsps://` verifies TLS
-certificates. Default ports are 554 for RTSP and 322 for RTSPS.
+Use RTSP over TCP for H.264 video with optional AAC-LC or G.711 mono audio.
+Basic and Digest authentication are supported. `rtsps://` verifies the server
+certificate. The default ports are 554 (RTSP) and 322 (RTSPS). UDP, multicast,
+HEVC and generic HLS URLs are unsupported.
 
-H.264 supports RFC 6184 modes 0/1: single NAL, STAP-A and FU-A. SDP parameter
-sets determine dimensions. Packet gaps discard the damaged access unit and
-suppress prediction frames until an IDR; complete units remain ordered.
-
-Audio supports AAC-LC MPEG4-GENERIC/AAC-hbr (13/3/3-bit AU headers) and 8 kHz
-mono G.711 PCMU/PCMA. AAC remains encoded for capable consumers; G.711 converts
-to 48 kHz stereo PCM. An absent or unsupported audio track leaves video usable.
-UDP, multicast, HEVC and generic HLS/IPTV playback are unsupported.
-
-Connection and H.264 passthrough need no FFmpeg. Pixel/JPEG output needs H.264
-decoding, using VideoToolbox on macOS or the optional FFmpeg backend elsewhere.
-AAC-to-PCM uses AudioToolbox on macOS or optional FFmpeg.
+H.264 passthrough works with the standard build. Pixel/JPEG output uses
+VideoToolbox on macOS or FFmpeg elsewhere. AAC-to-PCM uses AudioToolbox on
+macOS or FFmpeg. Video remains available if the audio format is unsupported.
 
 ## RDP support and limits
 
-The experimental Go client uses NLA/CredSSP v5+ with NTLMv2 over verified TLS.
-`security: tls` selects TLS-only login. `insecure_skip_verify: true` explicitly
-allows an untrusted certificate for a controlled test server. A domain can also
-be supplied as a percent-encoded `DOMAIN\user` URL username. Kerberos, legacy
-RDP encryption and interactive authentication are unsupported.
+Use `security: nla` for NLA/CredSSP with NTLMv2 or `security: tls` for TLS-only
+login. The upstream certificate is verified by default. For a controlled test
+server, enable **Skip upstream certificate verification** on that RDP target.
+Kerberos, interactive login and legacy RDP encryption are unsupported.
 
-Video uses RDPGFX 8.1 AVC420. The client decodes H.264 surfaces in order,
-composes update rectangles into complete BGRA desktop snapshots and acknowledges
-frames. Only complete snapshots can replace queued snapshots. macOS uses
-VideoToolbox; other platforms need optional FFmpeg.
-
-Input supports scan codes, modifiers, absolute/relative movement, three buttons
-and wheel; closing releases held input. RDPSND receives 48 kHz stereo S16LE PCM,
-with confirmations and bounded queues, without an audio codec dependency.
-
-The source supports at most four surfaces, their mapping/deletion and desktop
-reset. It requires licensing completion with `STATUS_VALID_CLIENT`; a full
-licensing challenge exchange is absent. Legacy bitmap updates, AVC444,
-ClearCodec/Planar/Progressive, unsupported graphics/cache operations, upstream
-cursor shapes, clipboard and drives are not implemented in the client.
-
-## Validation
-
-After [preparing build inputs](build.md), run:
-
-```sh
-go test -race ./internal/rtsp ./internal/rdp ./internal/app
-```
-
-Local tests cover RTSP authentication, fragmented H.264/audio, RDP NLA/TLS,
-H.264 composition, input and PCM. Maintainer testing confirmed real upstream RDP
-video, input and audio through the downstream outputs, including resize,
-reconnection and takeover. Video can still be lost after sleep/wake; this known
-exception is tracked under [session recovery](../TODO.md#session-recovery).
-Real-camera RTSP compatibility still needs testing. Remaining RDP implementation
-work is tracked in [TODO](../TODO.md#capture-sources-rdp-client).
+- **Login failures:** Check the log for the TLS or NLA stage. NTLM status
+  `0xc000006d` indicates a rejected logon. Check the domain and credentials.
+  For older TLS peers, see [TLS settings](configuration.md#authentication-and-tls).
+- **RDP viewers:** Compatible RDPGFX updates pass through in the standard build.
+  Both endpoints and the local `rdp.codecs` settings must allow the codec.
+  Supported formats include AVC420, Progressive, Planar, ClearCodec and
+  explicitly enabled HEVC420/HEVC444. With upstream Display Control support,
+  a single monitor follows the viewer's resolution, orientation and scale.
+- **Other viewers:** Decoded video requires an upstream AVC420 session and
+  VideoToolbox on macOS or the optional FFmpeg build on other hosts.
+- **Input and audio:** Keyboard, absolute/relative mouse, three buttons, wheel
+  and 48 kHz stereo PCM are supported. Upstream clipboard, drives and cursor
+  shapes are unsupported.
+- **Server compatibility:** The upstream must complete licensing with
+  `STATUS_VALID_CLIENT`. Full licensing challenges, legacy bitmap updates and
+  AVC444/AVC444v2 are unsupported.

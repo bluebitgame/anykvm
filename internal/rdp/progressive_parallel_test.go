@@ -12,7 +12,7 @@ import (
 )
 
 type parallelTestCodec struct {
-	encodeWork func([]byte, []bitmapRect, bool, []int32) ([]byte, error)
+	encodeWork func([]byte, []bitmapRect, bool, []int16) ([]byte, error)
 	active     atomic.Bool
 	closed     atomic.Bool
 	serial     atomic.Int32
@@ -23,7 +23,7 @@ func (c *parallelTestCodec) close()       { c.closed.Store(true) }
 func (c *parallelTestCodec) encode(p []byte, w, h int, r []bitmapRect, f uint32, first bool, format progressivePixelFormat) ([]byte, error) {
 	return c.encodePass(p, w, h, r, f, first, format, 0, false, nil)
 }
-func (c *parallelTestCodec) encodePass(p []byte, w, h int, r []bitmapRect, f uint32, first bool, format progressivePixelFormat, bits int, upgrade bool, cache []int32) ([]byte, error) {
+func (c *parallelTestCodec) encodePass(p []byte, w, h int, r []bitmapRect, f uint32, first bool, format progressivePixelFormat, bits int, upgrade bool, cache []int16) ([]byte, error) {
 	c.serial.Add(1)
 	data, err := c.encodeTiles(p, w, h, r, format, bits, upgrade, cache)
 	if err != nil {
@@ -35,7 +35,7 @@ func (c *parallelTestCodec) encodePass(p []byte, w, h int, r []bitmapRect, f uin
 	}
 	return progressiveWire(r, f, first, 6, bits, upgrade, data, count, bits != 0), nil
 }
-func (c *parallelTestCodec) encodeTiles(p []byte, w, h int, r []bitmapRect, format progressivePixelFormat, bits int, upgrade bool, cache []int32) ([]byte, error) {
+func (c *parallelTestCodec) encodeTiles(p []byte, w, h int, r []bitmapRect, format progressivePixelFormat, bits int, upgrade bool, cache []int16) ([]byte, error) {
 	if c.closed.Load() || !c.active.CompareAndSwap(false, true) {
 		return nil, errors.New("codec reused while busy or closed")
 	}
@@ -58,7 +58,7 @@ func TestProgressiveParallelOrderAndCache(t *testing.T) {
 	for i := range release {
 		release[i] = make(chan struct{})
 	}
-	work := func(p []byte, rects []bitmapRect, upgrade bool, cache []int32) ([]byte, error) {
+	work := func(p []byte, rects []bitmapRect, upgrade bool, cache []int16) ([]byte, error) {
 		group := rects[0].x / 128
 		started <- group
 		<-release[group]
@@ -66,7 +66,7 @@ func TestProgressiveParallelOrderAndCache(t *testing.T) {
 		for _, r := range rects {
 			index := r.x / 64
 			if !upgrade {
-				cache[index*progressiveTileCoefficients] = int32(p[0])
+				cache[index*progressiveTileCoefficients] = int16(p[0])
 			}
 			data = append(data, byte(index), byte(cache[index*progressiveTileCoefficients]))
 		}
@@ -77,7 +77,7 @@ func TestProgressiveParallelOrderAndCache(t *testing.T) {
 	first, _ := makeCodec()
 	pool := newParallelProgressive(first, 6, 4, makeCodec)
 	defer pool.close()
-	cache := make([]int32, 8*progressiveTileCoefficients)
+	cache := make([]int16, 8*progressiveTileCoefficients)
 	pixels := make([]byte, 512*64*4)
 	pixels[0] = 7
 	rects := parallelTestRects()
@@ -85,7 +85,7 @@ func TestProgressiveParallelOrderAndCache(t *testing.T) {
 		returned := make(chan progressiveTileResult, 1)
 		go func() {
 			data, err := pool.encodePass(pixels, 512, 64, rects, 17, true, progressiveBGRA, 2, upgrade, cache)
-			returned <- progressiveTileResult{data, err}
+			returned <- progressiveTileResult{data: data, err: err}
 		}()
 		for range 4 {
 			<-started
@@ -123,7 +123,7 @@ func TestProgressiveParallelErrorDrainsBeforeClose(t *testing.T) {
 	release := make(chan struct{})
 	var active atomic.Int32
 	failure := errors.New("tile encoding failed")
-	work := func(_ []byte, r []bitmapRect, _ bool, _ []int32) ([]byte, error) {
+	work := func(_ []byte, r []bitmapRect, _ bool, _ []int16) ([]byte, error) {
 		active.Add(1)
 		defer active.Add(-1)
 		started <- struct{}{}
@@ -185,7 +185,7 @@ func TestProgressiveParallelErrorDrainsBeforeClose(t *testing.T) {
 }
 
 func TestProgressiveParallelSmallAndOverlappingBatches(t *testing.T) {
-	first := &parallelTestCodec{encodeWork: func(_ []byte, _ []bitmapRect, _ bool, _ []int32) ([]byte, error) { return []byte{1}, nil }}
+	first := &parallelTestCodec{encodeWork: func(_ []byte, _ []bitmapRect, _ bool, _ []int16) ([]byte, error) { return []byte{1}, nil }}
 	pool := newParallelProgressive(first, 6, 4, func() (progressiveTileCodec, error) { t.Fatal("unexpected worker allocation"); return nil, nil })
 	defer pool.close()
 	pixels := make([]byte, 512*64*4)
@@ -204,7 +204,7 @@ func TestProgressiveParallelSmallAndOverlappingBatches(t *testing.T) {
 }
 
 func TestProgressiveParallelLayeredLifecycle(t *testing.T) {
-	modes := []string{"native-sse2", "native-avx2"}
+	modes := []string{"native-sse2", "native-ssse3", "native-sse41", "native-sse42", "native-avx2", "native-avx512"}
 	if runtime.GOARCH == "arm64" {
 		modes = []string{"native"}
 	}
@@ -287,7 +287,7 @@ func TestProgressiveParallelWindowOrderAndFailure(t *testing.T) {
 			}
 			failure := errors.New("window encoding failed")
 			var active atomic.Int32
-			work := func(p []byte, r []bitmapRect, _ bool, cache []int32) ([]byte, error) {
+			work := func(p []byte, r []bitmapRect, _ bool, cache []int16) ([]byte, error) {
 				active.Add(1)
 				defer active.Add(-1)
 				group := r[0].x / (16 * 64)
@@ -301,7 +301,7 @@ func TestProgressiveParallelWindowOrderAndFailure(t *testing.T) {
 				data := make([]byte, 0, len(r))
 				for _, rect := range r {
 					index := rect.x / 64
-					cache[index*progressiveTileCoefficients] = int32(p[0])
+					cache[index*progressiveTileCoefficients] = int16(p[0])
 					data = append(data, byte(index))
 				}
 				return data, nil
@@ -420,7 +420,7 @@ func TestProgressiveGraphicsAppend(t *testing.T) {
 func TestProgressiveParallelWindowFallback(t *testing.T) {
 	failure := errors.New("injected packet error")
 	var active atomic.Int32
-	work := func(_ []byte, r []bitmapRect, _ bool, cache []int32) ([]byte, error) {
+	work := func(_ []byte, r []bitmapRect, _ bool, cache []int16) ([]byte, error) {
 		active.Add(1)
 		defer active.Add(-1)
 		for _, rect := range r {
@@ -459,7 +459,7 @@ func TestProgressiveParallelWindowFallback(t *testing.T) {
 }
 
 func TestProgressiveParallelWindowRetainsOutput(t *testing.T) {
-	for _, mode := range []string{"native-sse2", "native-avx2", "native"} {
+	for _, mode := range []string{"native-sse2", "native-ssse3", "native-sse41", "native-sse42", "native-avx2", "native-avx512", "native"} {
 		if mode == "native" && runtime.GOARCH != "arm64" {
 			continue
 		}

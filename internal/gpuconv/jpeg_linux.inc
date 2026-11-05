@@ -9,16 +9,13 @@ enum jpeg_buffer_index {
     JPEG_HEADER,
     JPEG_PARAMETERS,
     JPEG_LENGTH,
-    JPEG_PREVIOUS_PIXELS,
-    JPEG_DIRTY_TILES,
     JPEG_READBACK,
     JPEG_BUFFER_COUNT
 };
 
 struct jpeg_buffers {
     buffer items[JPEG_BUFFER_COUNT];
-    bk_jpeg_parameters cached_parameters;
-    int cache_valid;
+    bk_frame_analyzer analyzer;
 };
 
 static void jpeg_buffers_free(bk_vk *v) {
@@ -26,25 +23,16 @@ static void jpeg_buffers_free(bk_vk *v) {
     for (unsigned i = 0; i < JPEG_BUFFER_COUNT; i++) {
         buffer_free(v, &v->jpeg_buffers->items[i]);
     }
+    bk_frame_analyzer_free(v,&v->jpeg_buffers->analyzer);
     free(v->jpeg_buffers);
     v->jpeg_buffers = NULL;
 }
 
-static int jpeg_buffer_reserve(bk_vk *v, buffer *b, VkDeviceSize size, VkBufferUsageFlags usage,
-                               int host, char *error, size_t capacity) {
-    if (b->buffer && b->size >= size) return 0;
-    buffer replacement = {0};
-    if (buffer_new(v, &replacement, size, usage, host, error, capacity) < 0) return -1;
-    buffer_free(v, b);
-    *b = replacement;
-    return 0;
-}
-
-static int jpeg_create_pipeline(bk_vk *v, const void *spirv, size_t size, const char *entry,
-                          VkPipeline *pipeline, char *error, size_t capacity) {
+static int compute_create_pipeline(bk_vk *v, const void *spirv, size_t size, const char *entry,
+                          const VkSpecializationInfo *specialization,VkPipeline *pipeline, char *error, size_t capacity) {
     VkShaderModule shader = VK_NULL_HANDLE;
     if (!spirv || !size || size % 4) {
-        snprintf(error, capacity, "invalid JPEG SPIR-V");
+        snprintf(error, capacity, "invalid compute SPIR-V");
         return -1;
     }
     uint32_t *aligned = malloc(size);
@@ -53,15 +41,20 @@ static int jpeg_create_pipeline(bk_vk *v, const void *spirv, size_t size, const 
     VkShaderModuleCreateInfo module = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = size, .pCode = aligned};
     VkResult code = v->CreateShaderModule(v->device, &module, NULL, &shader);
     free(aligned);
-    if (code != VK_SUCCESS) return vk_error(error, capacity, "JPEG shader module", code);
+    if (code != VK_SUCCESS) return vk_error(error, capacity, "compute shader module", code);
     VkComputePipelineCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = v->layout,
         .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                  .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = shader, .pName = entry}
+                  .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = shader, .pName = entry,
+                  .pSpecializationInfo=specialization}
     };
     code = v->CreateComputePipelines(v->device, VK_NULL_HANDLE, 1, &info, NULL, pipeline);
     v->DestroyShaderModule(v->device, shader, NULL);
-    return code == VK_SUCCESS ? 0 : vk_error(error, capacity, "JPEG compute pipeline", code);
+    return code == VK_SUCCESS ? 0 : vk_error(error, capacity, "compute pipeline", code);
+}
+static int jpeg_create_pipeline(bk_vk *v,const void *spirv,size_t size,const char *entry,
+    VkPipeline *pipeline,char *error,size_t capacity) {
+    return compute_create_pipeline(v,spirv,size,entry,NULL,pipeline,error,capacity);
 }
 
 int bk_vk_jpeg_init(bk_vk *v, const void *entropy, size_t entropy_size, const void *index, size_t index_size,
@@ -113,7 +106,7 @@ static void jpeg_bind_resources(bk_vk *v, const source *input, buffer buffers[JP
     VkDescriptorBufferInfo infos[10] = {0};
     VkWriteDescriptorSet writes[10] = {0};
     // Binding order matches jpeg420.hlsl; binding 0 is the source image.
-    const unsigned resources[] = {
+    const unsigned resources[10] = {
         [1] = JPEG_COEFFICIENTS,
         [2] = JPEG_PARAMETERS,
         [3] = JPEG_SEGMENTS,
@@ -121,8 +114,6 @@ static void jpeg_bind_resources(bk_vk *v, const source *input, buffer buffers[JP
         [5] = JPEG_OUTPUT,
         [6] = JPEG_HEADER,
         [7] = JPEG_ARGUMENTS,
-        [8] = JPEG_PREVIOUS_PIXELS,
-        [9] = JPEG_DIRTY_TILES
     };
     for (uint32_t binding = 0; binding < 10; binding++) {
         writes[binding] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
@@ -132,7 +123,7 @@ static void jpeg_bind_resources(bk_vk *v, const source *input, buffer buffers[JP
         if (binding == 0) {
             writes[binding].pImageInfo = &image;
         } else {
-            buffer *b = &buffers[resources[binding]];
+            buffer *b=binding==8?&v->jpeg_buffers->analyzer.previous:binding==9?&v->jpeg_buffers->analyzer.flags:&buffers[resources[binding]];
             infos[binding] = (VkDescriptorBufferInfo){.buffer = b->buffer, .range = b->size};
             writes[binding].pBufferInfo = &infos[binding];
         }
@@ -161,7 +152,7 @@ static int jpeg_read_output(bk_vk *v, buffer buffers[JPEG_BUFFER_COUNT], size_t 
     VkDeviceSize copy_bytes = ((VkDeviceSize)bytes + 3) & ~(VkDeviceSize)3;
     // Leave headroom so small changes in compressed size do not allocate each frame.
     VkDeviceSize readback_capacity = (copy_bytes + 65535) & ~(VkDeviceSize)65535;
-    if (jpeg_buffer_reserve(v, &buffers[JPEG_READBACK], readback_capacity, VK_BUFFER_USAGE_TRANSFER_DST_BIT, 1, error, capacity) < 0 ||
+    if (buffer_reserve(v,&buffers[JPEG_READBACK],readback_capacity,1,VK_BUFFER_USAGE_TRANSFER_DST_BIT,error,capacity) < 0 ||
         begin(v, error, capacity) < 0) return -1;
     VkMemoryBarrier host_ready = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
@@ -216,9 +207,7 @@ int bk_vk_jpeg_encode_mode(bk_vk *v, const bk_vk_source *f, int width, int heigh
         [JPEG_ARGUMENTS] = BK_JPEG_ARGUMENT_BYTES,
         [JPEG_HEADER] = (header_bytes + 3) & ~(size_t)3,
         [JPEG_PARAMETERS] = sizeof(bk_jpeg_parameters),
-        [JPEG_LENGTH] = sizeof(uint32_t),
-        [JPEG_PREVIOUS_PIXELS] = (VkDeviceSize)width*height*4,
-        [JPEG_DIRTY_TILES] = bk_jpeg_work_words(((width+63)/64)*((height+63)/64),count)*4
+        [JPEG_LENGTH] = sizeof(uint32_t)
     };
     for (unsigned i = 0; i < JPEG_READBACK; i++) {
         VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
@@ -227,7 +216,7 @@ int bk_vk_jpeg_encode_mode(bk_vk *v, const bk_vk_source *f, int width, int heigh
         if (i == JPEG_ARGUMENTS) usage |= VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         if (i == JPEG_LENGTH) usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         int host_visible = i == JPEG_HEADER || i == JPEG_PARAMETERS || i == JPEG_LENGTH;
-        if (jpeg_buffer_reserve(v, &buffers[i], sizes[i], usage, host_visible, error, capacity) < 0) goto failed;
+        if (buffer_reserve(v,&buffers[i],sizes[i],host_visible,usage,error,capacity) < 0) goto failed;
     }
     bk_jpeg_parameters parameters = {
         .source_width = f->width, .source_height = f->height,
@@ -237,11 +226,13 @@ int bk_vk_jpeg_encode_mode(bk_vk *v, const bk_vk_source *f, int width, int heigh
     };
     bk_jpeg_prepare_quantization(&parameters, quantization);
     memcpy(parameters.huffman, huffman, sizeof(parameters.huffman));
-    parameters.tile_state[0] = !v->jpeg_buffers->cache_valid || (regions != 0) != v->jpeg_buffers->cached_parameters.tile_state[2] || memcmp(&parameters, &v->jpeg_buffers->cached_parameters, offsetof(bk_jpeg_parameters, tile_state)) != 0;
+    int reset=0;
+    if(bk_frame_analyzer_prepare(v,&v->jpeg_buffers->analyzer,width,height,&parameters,offsetof(bk_jpeg_parameters,tile_state),
+        regions!=0,0,bk_jpeg_work_words(((width+63)/64)*((height+63)/64),count)*4,0,&reset,error,capacity))goto failed;
+    parameters.tile_state[0]=reset;
     parameters.tile_state[1] = 1;
     parameters.tile_state[2] = regions != 0;
     parameters.tile_state[3] = regions != 0;
-    v->jpeg_buffers->cache_valid = 0;
     memcpy(buffers[JPEG_PARAMETERS].mapped, &parameters, sizeof(parameters));
     memset(buffers[JPEG_HEADER].mapped, 0, sizes[JPEG_HEADER]);
     memcpy(buffers[JPEG_HEADER].mapped, header, header_bytes);
@@ -344,11 +335,10 @@ int bk_vk_jpeg_encode_mode(bk_vk *v, const bk_vk_source *f, int width, int heigh
                           0, 1, &host_ready, 0, NULL, 0, NULL);
     if (submit(v, f->fd, error, capacity) < 0 || invalidate_buffer(v, &buffers[JPEG_LENGTH], error, capacity) < 0) goto failed;
     if (jpeg_read_output(v, buffers, regions ? 2 : header_bytes, regions ? count : 0, output_capacity, jpeg, jpeg_bytes, error, capacity) < 0) goto failed;
-    v->jpeg_buffers->cached_parameters = parameters;
-    v->jpeg_buffers->cache_valid = 1;
+    bk_frame_analyzer_ready(&v->jpeg_buffers->analyzer);bk_frame_analyzer_commit(&v->jpeg_buffers->analyzer);
     result = 0;
 failed:
-    if (result < 0 && v && v->jpeg_buffers) v->jpeg_buffers->cache_valid = 0;
+    if(result<0&&v&&v->jpeg_buffers)bk_frame_analyzer_invalidate(&v->jpeg_buffers->analyzer);
     if (result < 0 && !error[0]) snprintf(error, capacity, "Vulkan JPEG encoding failed");
     source_free(v, &input);
     return result;

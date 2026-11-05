@@ -24,8 +24,12 @@ int bk_vk_encoder_supports(bk_vk *v) {
     VkVideoCapabilitiesKHR caps = {.sType = VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR, .pNext = &encode};
     if (v->GetPhysicalDeviceVideoCapabilitiesKHR(v->physical, &profile, &caps) != VK_SUCCESS) {
         usage.tuningMode = VK_VIDEO_ENCODE_TUNING_MODE_LOW_LATENCY_KHR;
-        if (v->GetPhysicalDeviceVideoCapabilitiesKHR(v->physical, &profile, &caps) != VK_SUCCESS)
-            return 0;
+        if (v->GetPhysicalDeviceVideoCapabilitiesKHR(v->physical, &profile, &caps) != VK_SUCCESS) {
+            // Ordinary encoding must remain discoverable when latency tuning is disabled.
+            usage.tuningMode = VK_VIDEO_ENCODE_TUNING_MODE_DEFAULT_KHR;
+            if (v->GetPhysicalDeviceVideoCapabilitiesKHR(v->physical, &profile, &caps) != VK_SUCCESS)
+                return 0;
+        }
     }
     if (!(encode.rateControlModes & VK_VIDEO_ENCODE_RATE_CONTROL_MODE_CBR_BIT_KHR) || caps.maxDpbSlots < 2 ||
         caps.maxActiveReferencePictures < 1 ||

@@ -9,11 +9,27 @@ int main(void) {
     e->output = realloc(e->output, 1);
     e->capacity = 1;
     uint32_t request[4];
+    int local_growth = 0, symbol_growth[3] = {0,0,0};
     while (fread(request, sizeof(request), 1, stdin) == 1) {
         unsigned kind = request[0], mode = request[1], count = request[2], extra = request[3];
         if (count > 4096 || !bk_rfx_set_simd(e, (int)mode)) return 2;
         e->length = 0; e->failed = 0; e->pending = 0; e->used = 0;
-        if (kind == 0) {
+        if ((kind >= 4 && kind <= 6) && !symbol_growth[kind-4]++) {
+            e->output = realloc(e->output,1); e->capacity = 1;
+        }
+        if (kind == 3) {
+            if (!local_growth++) { e->output = realloc(e->output, 1); e->capacity = 1; }
+            size_t limit = e->output_limit ? e->output_limit : MAX_OUTPUT;
+            rfx_writer w = {e, e->output, e->output + (e->capacity < limit ? e->capacity : limit), 0, 0, 0};
+            for (unsigned i = 0; i < count; i++) {
+                uint32_t pair[3];
+                if (fread(pair, sizeof(pair), 1, stdin) != 1 || pair[2] > 64) return 3;
+                writer_bits(&w, ((uint64_t)pair[1] << 32) | pair[0], pair[2]);
+            }
+            // Pad to a whole word; RLGR cases below separately check final bytes.
+            writer_bits(&w, 0, (64 - w.used) % 64);
+            e->length = (size_t)(w.cursor - e->output);
+        } else if (kind == 0) {
             for (unsigned i = 0; i < count; i++) {
                 uint32_t pair[2];
                 if (fread(pair, sizeof(pair), 1, stdin) != 1 || pair[1] > 32) return 3;
@@ -24,6 +40,16 @@ int main(void) {
             if (fread(e->coeffs, sizeof(int32_t), count, stdin) != count) return 3;
             if (kind == 1 && count == 4096) rlgr(e);
             else if (kind == 2 && extra >= 1 && extra <= 4) srl(e, count, extra, NULL);
+            else if (((kind == 4 || kind == 5) && extra >= 1 && extra <= 2) || (kind == 6 && extra == 1)) {
+                int32_t maximum = (1 << extra)-1;
+                for (unsigned i = 0; i < count; ++i) {
+                    if (e->coeffs[i] < -maximum || e->coeffs[i] > maximum) return 3;
+                    e->vertical.narrow[i] = bk_progressive_srl_symbols[extra-1][e->coeffs[i]+3];
+                }
+                if (kind == 4) srl_symbols(e,count);
+                else if (kind == 5) srl_symbols_local(e,count);
+                else srl_symbols_one_bit(e,count);
+            }
             else return 4;
         }
         if (e->failed) return 5;
@@ -67,6 +93,25 @@ int main(void) {
     e->pending = 0; e->used = 0;
     bits(e, UINT32_MAX, 32); bits(e, UINT32_MAX, 32);
     if (!e->failed || e->length != MAX_OUTPUT - 7) return 7;
+    // The local writer must enforce both full-word and partial-tail bounds.
+    e->failed = 0; e->length = MAX_OUTPUT - 7;
+    for (unsigned i = 0; i < 4096; i++) e->coeffs[i] = 32767;
+    rlgr(e);
+    if (!e->failed || e->length != MAX_OUTPUT - 7) return 13;
+    e->failed = 0; e->length = MAX_OUTPUT - 1;
+    memset(e->coeffs, 0, sizeof(e->coeffs));
+    rlgr(e);
+    if (!e->failed || e->length != MAX_OUTPUT - 1) return 14;
+    // Both reservoirs must reject overflow, including the SRL lookahead byte.
+    for (unsigned local = 0; local < 3; ++local) {
+        e->failed = 0; e->length = MAX_OUTPUT-7;
+        for (unsigned i = 0; i < 4096; ++i) e->vertical.narrow[i] = local == 2 ? 5 : 23;
+        if (local == 2) srl_symbols_one_bit(e,4096); else if (local) srl_symbols_local(e,4096); else srl_symbols(e,4096);
+        if (!e->failed || e->length > MAX_OUTPUT) return 15;
+        e->failed = 0; e->length = MAX_OUTPUT;
+        if (local == 2) srl_symbols_one_bit(e,0); else if (local) srl_symbols_local(e,0); else srl_symbols(e,0);
+        if (!e->failed || e->length != MAX_OUTPUT) return 16;
+    }
     bk_rfx_close(e);
     return 0;
 }

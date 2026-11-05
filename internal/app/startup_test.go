@@ -14,7 +14,7 @@ func TestServerFlagsRequireYAMLSettings(t *testing.T) {
 	for _, name := range []string{
 		"vnc", "rdp", "rdp-username", "rdp-password", "http", "https",
 		"gamestream", "gamestream-state", "tls-cert", "tls-key", "vnc-tls",
-		"password", "pixel-tolerance", "force-continuous", "disable-awdl",
+		"password", "pixel-tolerance", "force-continuous",
 		"video", "video-size", "jpeg-quality", "audio", "hid", "mouse-mode",
 	} {
 		t.Run(name, func(t *testing.T) {

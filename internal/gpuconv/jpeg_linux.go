@@ -10,6 +10,7 @@ import "C"
 
 import (
 	"anykvm/internal/dmabuf"
+	"anykvm/internal/framebuf"
 	"fmt"
 	"sync"
 	"unsafe"
@@ -63,15 +64,15 @@ func NewJPEGEncoder(major, minor uint32, stages [10][]byte) (*JPEGEncoder, error
 	return &JPEGEncoder{ptr: ptr, major: major, minor: minor}, nil
 }
 
-func (e *JPEGEncoder) EncodeSource(frame dmabuf.Frame, width, height int, quantization *[128]uint32, huffman *[3072]uint32, header []byte) ([]byte, error) {
+func (e *JPEGEncoder) EncodeSourceOwned(frame dmabuf.Frame, width, height int, quantization *[128]uint32, huffman *[3072]uint32, header []byte) (*framebuf.Buffer, error) {
 	return e.encodeSource(frame, width, height, quantization, huffman, header, false)
 }
 
-func (e *JPEGEncoder) EncodeRegions(frame dmabuf.Frame, width, height int, quantization *[128]uint32, huffman *[3072]uint32, header []byte) ([]byte, error) {
+func (e *JPEGEncoder) EncodeRegionsOwned(frame dmabuf.Frame, width, height int, quantization *[128]uint32, huffman *[3072]uint32, header []byte) (*framebuf.Buffer, error) {
 	return e.encodeSource(frame, width, height, quantization, huffman, header, true)
 }
 
-func (e *JPEGEncoder) encodeSource(frame dmabuf.Frame, width, height int, quantization *[128]uint32, huffman *[3072]uint32, header []byte, regions bool) ([]byte, error) {
+func (e *JPEGEncoder) encodeSource(frame dmabuf.Frame, width, height int, quantization *[128]uint32, huffman *[3072]uint32, header []byte, regions bool) (*framebuf.Buffer, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.ptr == nil {
@@ -98,14 +99,16 @@ func (e *JPEGEncoder) encodeSource(frame dmabuf.Frame, width, height int, quanti
 	status := C.bk_vk_jpeg_encode_mode(e.ptr, &input, C.int(width), C.int(height),
 		(*C.uint32_t)(unsafe.Pointer(&quantization[0])), (*C.uint32_t)(unsafe.Pointer(&huffman[0])),
 		(*C.uint8_t)(unsafe.Pointer(&header[0])), C.size_t(len(header)), mode, &jpeg, &bytes, &message[0], 512)
-	defer C.free(unsafe.Pointer(jpeg))
+	defer func() { C.free(unsafe.Pointer(jpeg)) }()
 	if status < 0 {
 		return nil, fmt.Errorf("Vulkan JPEG: %s", C.GoString(&message[0]))
 	}
 	if jpeg == nil || bytes < 2 || bytes > 128<<20 {
 		return nil, fmt.Errorf("invalid Vulkan JPEG output size")
 	}
-	return C.GoBytes(unsafe.Pointer(jpeg), C.int(bytes)), nil
+	buffer := framebuf.NewMalloc(unsafe.Pointer(jpeg), int(bytes))
+	jpeg = nil
+	return buffer, nil
 }
 
 func (e *JPEGEncoder) Close() {

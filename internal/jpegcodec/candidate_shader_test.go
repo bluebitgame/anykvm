@@ -1,6 +1,7 @@
 package jpegcodec
 
 import (
+	"anykvm/internal/gpuconv"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,9 +26,9 @@ func TestJPEGCompareCandidateShader(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	source = gate + mapping + string(common)
+	source = gate + mapping + gpuconv.WithTileCompare(string(common), "compareTile")
 	source = regexp.MustCompile(`\[numthreads\([^\]]+\)\]`).ReplaceAllString(source, "")
-	source = strings.NewReplacer("groupshared uint groupDirty", "std::atomic<uint> groupDirty", " : SV_GroupID", "", " : SV_GroupIndex", "").Replace(source)
+	source = strings.NewReplacer("groupshared uint groupDirty", "std::atomic<uint> groupDirty", "groupshared uint groupColor", "uint groupColor", "groupshared BK_COMPARE_COLOR_TYPE groupColor", "BK_COMPARE_COLOR_TYPE groupColor", " : SV_GroupID", "", " : SV_GroupIndex", "").Replace(source)
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "candidate_shader.hpp"), []byte(source), 0600); err != nil {
 		t.Fatal(err)

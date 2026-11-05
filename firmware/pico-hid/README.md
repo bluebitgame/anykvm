@@ -10,11 +10,11 @@ Build with `python3 tools/build_firmware.py --targets pico pico2` and flash
 
 See the [shared guide](../pico-common/README.md) for all twelve connection
 combinations, six images, wiring, mode selection, transport ownership and
-validation scope. The USB CDC interface/PID and mouse report IDs changed from
+compatibility limits. The USB CDC interface/PID and mouse report IDs changed from
 the original UART-only firmware. Absolute/relative mode changes no longer
 re-enumerate USB, so self-control retains its CDC connection.
 
-## Validation
+## Compatibility
 
 Both chip targets build; physical acceptance of these updated images remains
-pending. See the [shared validation notes](../pico-common/README.md#validation).
+pending. See the [shared compatibility notes](../pico-common/README.md#compatibility).

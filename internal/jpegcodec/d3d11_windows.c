@@ -10,12 +10,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "../gpuconv/frame_analyzer_d3d.h"
 
-typedef struct {
-    ID3D11Buffer *buffer;
-    ID3D11UnorderedAccessView *view;
-    UINT bytes;
-} jpeg_buffer;
+typedef bk_d3d_buffer jpeg_buffer;
 
 struct bk_jpeg_gpu {
     ID3D11Device *device;
@@ -26,9 +23,8 @@ struct bk_jpeg_gpu {
     ID3D11ShaderResourceView *header_view, *source_view;
     ID3D11Texture2D *texture;
     IDXGIKeyedMutex *mutex;
-    jpeg_buffer coefficients, segments, segment_info, output, arguments, previous_pixels, dirty_tiles;
-    bk_jpeg_parameters cached_parameters;
-    int cache_valid;
+    jpeg_buffer coefficients, segments, segment_info, output, arguments;
+    bk_frame_analyzer analyzer;
     int debug;
     UINT compile_stage_index;
     uintptr_t handle;
@@ -38,11 +34,7 @@ struct bk_jpeg_gpu {
 #define DROP(type, value) do { if (value) { type##_Release(value); (value) = NULL; } } while (0)
 #define TRY(call) do { hr = (call); if (FAILED(hr)) goto done; } while (0)
 
-static void buffer_free(jpeg_buffer *buffer) {
-    DROP(ID3D11UnorderedAccessView, buffer->view);
-    DROP(ID3D11Buffer, buffer->buffer);
-    buffer->bytes = 0;
-}
+static void buffer_free(jpeg_buffer *buffer) {bk_d3d_buffer_free(buffer);}
 
 void bk_jpeg_gpu_close(bk_jpeg_gpu *e) {
     if (!e) return;
@@ -52,8 +44,7 @@ void bk_jpeg_gpu_close(bk_jpeg_gpu *e) {
     buffer_free(&e->segment_info);
     buffer_free(&e->output);
     buffer_free(&e->arguments);
-    buffer_free(&e->previous_pixels);
-    buffer_free(&e->dirty_tiles);
+    bk_frame_analyzer_free(e->device,&e->analyzer);
     DROP(ID3D11ShaderResourceView, e->header_view);
     DROP(ID3D11ShaderResourceView, e->source_view);
     DROP(IDXGIKeyedMutex, e->mutex);
@@ -360,34 +351,15 @@ done:
     return hr;
 }
 
-static HRESULT gpu_buffer_new(bk_jpeg_gpu *e, jpeg_buffer *buffer, UINT bytes, int raw, int indirect) {
-    if (buffer->bytes == bytes) return S_OK;
-    buffer_free(buffer);
-    HRESULT hr;
-    D3D11_BUFFER_DESC desc = {0};
-    desc.ByteWidth = bytes;
-    desc.Usage = D3D11_USAGE_DEFAULT;
-    desc.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
-    desc.MiscFlags = raw ? D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS : D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
-    if (indirect) desc.MiscFlags |= D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS;
-    desc.StructureByteStride = raw ? 0 : 4;
-    TRY(ID3D11Device_CreateBuffer(e->device, &desc, NULL, &buffer->buffer));
-    D3D11_UNORDERED_ACCESS_VIEW_DESC view = {0};
-    view.Format = raw ? DXGI_FORMAT_R32_TYPELESS : DXGI_FORMAT_UNKNOWN;
-    view.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
-    view.Buffer.NumElements = bytes / 4;
-    view.Buffer.Flags = raw ? D3D11_BUFFER_UAV_FLAG_RAW : 0;
-    TRY(ID3D11Device_CreateUnorderedAccessView(e->device, (ID3D11Resource *)buffer->buffer, &view, &buffer->view));
-    buffer->bytes = bytes;
-done:
-    return hr;
+static HRESULT gpu_buffer_new(bk_jpeg_gpu *e,jpeg_buffer *buffer,UINT bytes,int raw,int indirect) {
+    return bk_d3d_buffer_reserve(e->device,buffer,bytes,D3D11_BIND_UNORDERED_ACCESS,
+        (raw?D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS:D3D11_RESOURCE_MISC_BUFFER_STRUCTURED)|
+        (indirect?D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS:0),1);
 }
 
 static HRESULT prepare_frame(bk_jpeg_gpu *e, const bk_jpeg_parameters *parameters, const uint8_t *header) {
     HRESULT hr;
     UINT count = parameters->mcu_count;
-    TRY(gpu_buffer_new(e, &e->previous_pixels, parameters->output_width * parameters->output_height * 4, 1, 0));
-    TRY(gpu_buffer_new(e, &e->dirty_tiles, bk_jpeg_work_words(((parameters->output_width+63)/64)*((parameters->output_height+63)/64),count)*4, 0, 0));
     UINT output_capacity = (parameters->header_bytes + count * (BK_JPEG_SEGMENT_CAPACITY + (parameters->tile_state[2] ? BK_JPEG_REGION_HEADER_BYTES : 0)) + 2 + 3) & ~3u;
     TRY(gpu_buffer_new(e, &e->coefficients, count * BK_JPEG_MCU_WORDS * sizeof(uint32_t), 0, 0));
     TRY(gpu_buffer_new(e, &e->segments, count * BK_JPEG_SEGMENT_CAPACITY, 1, 0));
@@ -423,8 +395,8 @@ done:
 
 static void bind_frame(bk_jpeg_gpu *e) {
     ID3D11ShaderResourceView *sources[] = {e->source_view, e->header_view};
-    ID3D11UnorderedAccessView *outputs[] = {e->coefficients.view, e->segments.view, e->segment_info.view,
-                                           e->output.view, e->arguments.view, e->previous_pixels.view, e->dirty_tiles.view};
+    ID3D11UnorderedAccessView *outputs[] = {e->coefficients.uav, e->segments.uav, e->segment_info.uav,
+                                           e->output.uav, e->arguments.uav, e->analyzer.previous.uav, e->analyzer.flags.uav};
     ID3D11DeviceContext_CSSetConstantBuffers(e->context, 0, 1, &e->parameters);
     ID3D11DeviceContext_CSSetShaderResources(e->context, 0, 2, sources);
     ID3D11DeviceContext_CSSetUnorderedAccessViews(e->context, 0, 7, outputs, NULL);
@@ -434,7 +406,7 @@ static void encode_scan_work(bk_jpeg_gpu *e, UINT count, int compact) {
     if (compact) {
         ID3D11DeviceContext_CSSetShader(e->context, e->select_entropy, NULL, 0);
         ID3D11DeviceContext_DispatchIndirect(e->context, e->arguments.buffer, 32);
-        ID3D11UnorderedAccessView *arguments = e->arguments.view;
+        ID3D11UnorderedAccessView *arguments = e->arguments.uav;
         ID3D11DeviceContext_CSSetUnorderedAccessViews(e->context, 4, 1, &arguments, NULL);
         ID3D11DeviceContext_CSSetShader(e->context, e->prepare_entropy, NULL, 0);
         ID3D11DeviceContext_Dispatch(e->context, 1, 1, 1);
@@ -447,7 +419,7 @@ static void encode_scan_work(bk_jpeg_gpu *e, UINT count, int compact) {
     ID3D11DeviceContext_CSSetShader(e->context, e->index, NULL, 0);
     if (compact) ID3D11DeviceContext_DispatchIndirect(e->context, e->arguments.buffer, 44);
     else ID3D11DeviceContext_Dispatch(e->context, bk_jpeg_scan_groups(count), 1, 1);
-    ID3D11UnorderedAccessView *arguments = e->arguments.view;
+    ID3D11UnorderedAccessView *arguments = e->arguments.uav;
     ID3D11DeviceContext_CSSetUnorderedAccessViews(e->context, 4, 1, &arguments, NULL);
     ID3D11DeviceContext_CSSetShader(e->context, e->scan_groups, NULL, 0);
     ID3D11DeviceContext_Dispatch(e->context, 1, 1, 1);
@@ -537,7 +509,10 @@ int bk_jpeg_gpu_encode_damage(bk_jpeg_gpu *e, uintptr_t handle, int rotation, in
     };
     bk_jpeg_prepare_quantization(&parameters, quantization);
     memcpy(parameters.huffman, huffman, sizeof(parameters.huffman));
-    parameters.tile_state[0] = !e->cache_valid || (regions != 0) != e->cached_parameters.tile_state[2] || memcmp(&parameters, &e->cached_parameters, offsetof(bk_jpeg_parameters, tile_state)) != 0;
+    int reset=0;
+    if(bk_frame_analyzer_prepare(e->device,&e->analyzer,width,height,&parameters,offsetof(bk_jpeg_parameters,tile_state),
+        regions!=0,0,bk_jpeg_work_words(((width+63)/64)*((height+63)/64),parameters.mcu_count)*4,0,&reset,error,capacity)) {hr=E_FAIL;goto done;}
+    parameters.tile_state[0]=reset;
     parameters.tile_state[1] = 1;
     parameters.tile_state[2] = regions != 0;
     parameters.tile_state[3] = regions != 0;
@@ -549,19 +524,16 @@ int bk_jpeg_gpu_encode_damage(bk_jpeg_gpu *e, uintptr_t handle, int rotation, in
         if(damage->tiles[i]>=tile_count || (i && damage->tiles[i]<=damage->tiles[i-1])) {filtered=0;break;}
     }
     if(filtered) parameters.tile_state[3]|=2;
-    // Comparison advances resident pixels. Any later failure invalidates the
-    // encoding cache so the next attempt initializes every tile.
-    e->cache_valid = 0;
     TRY(prepare_frame(e, &parameters, header));
     hr = IDXGIKeyedMutex_AcquireSync(e->mutex, 0, 1000);
     if (hr != S_OK) { hr = E_FAIL; goto done; }
     locked = 1;
     const UINT zero[4] = {0};
-    if (regions) ID3D11DeviceContext_ClearUnorderedAccessViewUint(e->context, e->arguments.view, zero);
+    if (regions) ID3D11DeviceContext_ClearUnorderedAccessViewUint(e->context, e->arguments.uav, zero);
     if(filtered && damage->count) {
         UINT offset=bk_jpeg_candidate_offset(tile_count,parameters.mcu_count)*4;
         D3D11_BOX box={.left=offset,.right=offset+(UINT)damage->count*4,.bottom=1,.back=1};
-        ID3D11DeviceContext_UpdateSubresource(e->context,(ID3D11Resource *)e->dirty_tiles.buffer,0,&box,damage->tiles,0,0);
+        ID3D11DeviceContext_UpdateSubresource(e->context,(ID3D11Resource *)e->analyzer.flags.buffer,0,&box,damage->tiles,0,0);
     }
     bind_frame(e);
     ID3D11DeviceContext_CSSetShader(e->context, e->compare, NULL, 0);
@@ -582,15 +554,14 @@ int bk_jpeg_gpu_encode_damage(bk_jpeg_gpu *e, uintptr_t handle, int rotation, in
         encode_scan(e, parameters.mcu_count);
     }
     TRY(regions ? read_payload(e, parameters.mcu_count, jpeg, jpeg_bytes) : read_jpeg(e, jpeg, jpeg_bytes));
-    e->cached_parameters = parameters;
-    e->cache_valid = 1;
+    bk_frame_analyzer_ready(&e->analyzer);bk_frame_analyzer_commit(&e->analyzer);
 done:
     if (locked) {
         HRESULT release = IDXGIKeyedMutex_ReleaseSync(e->mutex, 0);
         if (SUCCEEDED(hr)) hr = release;
     }
     if (FAILED(hr)) {
-        if (e) e->cache_valid = 0;
+        if(e)bk_frame_analyzer_invalidate(&e->analyzer);
         if (jpeg) { free(*jpeg); *jpeg = NULL; }
         if (jpeg_bytes) *jpeg_bytes = 0;
         snprintf(error, capacity, "D3D11 JPEG encoding failed (0x%08lx)", (unsigned long)hr);

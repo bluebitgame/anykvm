@@ -8,7 +8,11 @@ package capture
 */
 import "C"
 
-import "runtime"
+import (
+	"runtime"
+
+	"anykvm/internal/threadqos"
+)
 
 // RunWithMainLoop runs a CLI server on a worker while the original OS main
 // thread processes AppKit and display notifications. The caller must pin the
@@ -16,6 +20,8 @@ import "runtime"
 func RunWithMainLoop(fn func()) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
+	restoreQoS := threadqos.UserInteractive()
+	defer restoreQoS()
 	if C.bk_mainloop_prepare() == 0 {
 		panic("macOS event loop requires the OS main thread")
 	}

@@ -3,6 +3,9 @@ package avmedia
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+
+	"anykvm/internal/tlsconfig"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -254,5 +257,40 @@ func TestURLMediaCloseInterruptsRead(t *testing.T) {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("blocked HLS read leaked")
+	}
+}
+
+func TestURLMediaTLS13SubresourcePolicy(t *testing.T) {
+	urlRuntime(t)
+	secure := httptest.NewUnstartedServer(http.FileServer(http.Dir("../testdata/url")))
+	secure.TLS = &tls.Config{MinVersion: tls.VersionTLS12, MaxVersion: tls.VersionTLS12}
+	secure.StartTLS()
+	defer secure.Close()
+	playlist, err := os.ReadFile("../testdata/url/movie.m3u8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	playlist = []byte(strings.ReplaceAll(string(playlist), "segment", secure.URL+"/segment"))
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(playlist) }))
+	defer plain.Close()
+	original := http.DefaultTransport
+	transport := secure.Client().Transport.(*http.Transport).Clone()
+	http.DefaultTransport = transport
+	defer func() {
+		http.DefaultTransport = original
+		transport.CloseIdleConnections()
+		tlsconfig.SetRequireTLS13(false)
+	}()
+	for _, forced := range []bool{false, true} {
+		tlsconfig.SetRequireTLS13(forced)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		source, err := OpenMedia(ctx, plain.URL+"/movie.m3u8")
+		if source != nil {
+			source.Close()
+		}
+		cancel()
+		if (err != nil) != forced {
+			t.Fatalf("forced=%t: unexpected HLS TLS subresource result: %v", forced, err)
+		}
 	}
 }

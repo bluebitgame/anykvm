@@ -3,6 +3,8 @@ package rdp
 import (
 	"errors"
 	"time"
+
+	"anykvm/internal/bridge"
 )
 
 // MS-RDPEGFX 2.2.2.11 packs UTC time of day into START_FRAME. This field
@@ -20,9 +22,37 @@ func graphicsStartFrame(id uint32, timestamp time.Time) []byte {
 	return gfxPDU(0xb, join(u32(graphicsTimestamp(timestamp)), u32(id)))
 }
 
+// Preserve the source/VideoToolbox PTS just as GameStream does. UTC packing is
+// only the protocol representation; source microseconds are never packed as UTC.
+func (c *client) pictureTimestamp(f bridge.Frame, now time.Time) (time.Time, error) {
+	return c.presentation.Timestamp(f.PresentationPTS, f.CapturedAt, now, captureFPS(f))
+}
+
+// A refinement is a new quality update on the current FIRST picture, rather
+// than a new capture. Measure its offset from FIRST on the monotonic clock and
+// add that offset to FIRST's source presentation time before UTC wire packing.
+type graphicsRefinementClock struct {
+	presentation, started time.Time
+}
+
+func (c *graphicsRefinementClock) begin(presentation, started time.Time) {
+	c.presentation, c.started = presentation, started
+}
+
+func (c *graphicsRefinementClock) timestamp(now time.Time) time.Time {
+	if c.presentation.IsZero() || c.started.IsZero() {
+		return time.Time{}
+	}
+	return c.presentation.Add(max(0, now.Sub(c.started)))
+}
+
 // The video worker reserves the ID before writing so an immediate client ACK
 // cannot race registration. A failed write ends the session.
 func (c *client) nextGraphicsFrame() uint32 {
+	return c.reserveGraphicsFrame(false)
+}
+
+func (c *client) reserveGraphicsFrame(refinement bool) uint32 {
 	c.ackMu.Lock()
 	defer c.ackMu.Unlock()
 	c.sent++
@@ -33,7 +63,7 @@ func (c *client) nextGraphicsFrame() uint32 {
 		if c.pendingFrames == nil {
 			c.pendingFrames = make(map[uint32]graphicsPendingFrame)
 		}
-		c.pendingFrames[c.sent] = graphicsPendingFrame{}
+		c.pendingFrames[c.sent] = graphicsPendingFrame{refinement: refinement}
 	}
 	return c.sent
 }
@@ -62,6 +92,7 @@ func (c *client) acknowledgeFrameAt(frame, queueDepth uint32, now time.Time) err
 		c.graphicsFlow.queueDepth = queueDepth
 	}
 	if tracked && !pending.ready.IsZero() && queueDepth != 0xffffffff {
+		c.stalls.observeACK(now.Sub(pending.ready), pending.refinement)
 		c.graphicsFlow.observeACK(now.Sub(pending.ready), pending.probe && fresh, now)
 	}
 	delete(c.pendingFrames, frame)

@@ -225,6 +225,15 @@ func TestWindowsCaptureModeValidation(t *testing.T) {
 	}
 }
 
+func TestWindowsDefaultVideoModeSelector(t *testing.T) {
+	// Enumeration may fail on a host without a camera, but the empty selector
+	// must reach Media Foundation instead of being rejected as a desktop.
+	if _, err := queryWindowsVideoModes(""); err != nil &&
+		!strings.HasPrefix(err.Error(), "Windows capture modes \"\":") {
+		t.Fatalf("default camera selector rejected before native enumeration: %v", err)
+	}
+}
+
 func TestWindowsCameraMJPEGPassthrough(t *testing.T) {
 	id := os.Getenv("ANYKVM_TEST_WINDOWS_CAMERA")
 	if id == "" {

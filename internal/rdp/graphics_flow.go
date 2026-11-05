@@ -13,9 +13,10 @@ const (
 )
 
 type graphicsPendingFrame struct {
-	ready time.Time
-	bytes uint64
-	probe bool // the flight was empty when this frame was written
+	ready      time.Time
+	bytes      uint64
+	probe      bool // the flight was empty when this frame was written
+	refinement bool // standalone quality update, for stall diagnostics
 }
 
 // All durations use the host monotonic clock, independently of START_FRAME's
@@ -282,8 +283,8 @@ func (c *client) setGraphicsFPS(fps int) {
 	c.ackMu.Unlock()
 }
 
-// Register bytes before each write, and start RTT sampling immediately before
-// the batch containing END_FRAME. An ACK can arrive before sendGFX returns.
+// Register bytes before sending, then start RTT sampling immediately before
+// the last END_FRAME fragment's write. An ACK can arrive before Write returns.
 func (c *client) recordGraphicsWrite(id uint32, size int, final bool, now time.Time) {
 	c.ackMu.Lock()
 	defer c.ackMu.Unlock()

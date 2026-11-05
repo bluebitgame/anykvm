@@ -584,7 +584,7 @@ void* avfoundation_start(const char *deviceName, int width, int height, double f
     GoKVMCaptureDelegate *delegate = [[GoKVMCaptureDelegate alloc] init];
     session.frameDelegate = delegate;
     [delegate release];
-    dispatch_queue_t queue = dispatch_queue_create("gokvm.capture", DISPATCH_QUEUE_SERIAL);
+    dispatch_queue_t queue = dispatch_queue_create("gokvm.capture", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
     [output setSampleBufferDelegate:delegate queue:queue];
     dispatch_release(queue);
 
@@ -607,7 +607,7 @@ void* avfoundation_start(const char *deviceName, int width, int height, double f
             AVCaptureConnection *connection=[audio connectionWithMediaType:AVMediaTypeAudio];
             if(connection) {
                 BKUSBAudio *tap=[[BKUSBAudio alloc] init];session.audioDelegate=tap;
-                dispatch_queue_t aq=dispatch_queue_create("anykvm.usb.audio",DISPATCH_QUEUE_SERIAL);
+                dispatch_queue_t aq=dispatch_queue_create("anykvm.usb.audio", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
                 [audio setSampleBufferDelegate:tap queue:aq];dispatch_release(aq);[tap release];
                 connection.enabled=YES;
                 fprintf(stderr,"capture: iOS USB audio output connected (48kHz stereo PCM)\n");

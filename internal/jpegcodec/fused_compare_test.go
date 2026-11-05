@@ -1,6 +1,7 @@
 package jpegcodec
 
 import (
+	"anykvm/internal/gpuconv"
 	"bytes"
 	"encoding/binary"
 	"math/rand"
@@ -24,11 +25,13 @@ func TestJPEGFusedCompareSkipsDCT(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	shader := string(raw)
+	shader := gpuconv.WithTileSolid(string(raw))
+	policy := gpuconv.WithTileCompare("// ANYKVM_FRAME_POLICY", "")
+	shader = strings.ReplaceAll(shader, "// ANYKVM_FRAME_POLICY", policy)
 	constants := shader[:strings.Index(shader, "#ifdef __spirv__")]
 	gate := shader[strings.Index(shader, "// MCU tile gate."):strings.Index(shader, "// Shared DCT workspace.")]
 	dct := shader[strings.Index(shader, "// Shared DCT workspace."):strings.Index(shader, "// One restart interval")]
-	begin, end := strings.Index(dct, "uint2 sourcePosition("), strings.Index(dct, "float lumaSample(")
+	begin, end := strings.Index(dct, "// Pixel sampling:"), strings.Index(dct, "float lumaSample(")
 	dct = dct[:begin] + dct[end:]
 	hooks := shader[strings.Index(shader, "// JPEG solid comparison hooks."):strings.Index(shader, "// ANYKVM_TILE_COMPARE")]
 	load := shader[strings.Index(shader, "int loadCoefficient("):strings.Index(shader, "bool encodeBlock(")]
@@ -39,7 +42,7 @@ func TestJPEGFusedCompareSkipsDCT(t *testing.T) {
 	}
 	appendWork := shader[strings.Index(shader, "void compareFlag("):strings.Index(shader, "// JPEG solid comparison hooks.")]
 	prepare := shader[strings.Index(shader, "// Comparison appends work"):strings.Index(shader, "float lumaSample(")]
-	source := constants + gate + appendWork + hooks + dct + load + store + prepare + string(common)
+	source := "#define TILE_SOLID_REF(T,name) T &name\n" + constants + gate + appendWork + hooks + dct + load + store + prepare + gpuconv.WithTileCompare(string(common), "compareTile")
 	source = regexp.MustCompile(`\[numthreads\([^\]]+\)\]`).ReplaceAllString(source, "")
 	source = strings.NewReplacer("groupshared ", "", "[unroll]", "", "void main(", "void transformMain(",
 		"inout JPEGCompareState state", "JPEGCompareState &state",

@@ -145,9 +145,21 @@ static void *bk_amf_open(const bk_vendor_options *o, char *error, size_t capacit
     int hevc = o->codec == 1;
     AMF_PROP(
         av1 ? AMF_VIDEO_ENCODER_AV1_USAGE : hevc ? AMF_VIDEO_ENCODER_HEVC_USAGE : AMF_VIDEO_ENCODER_USAGE,
-        bk_amf_int(av1 ? AMF_VIDEO_ENCODER_AV1_USAGE_ULTRA_LOW_LATENCY : hevc ? AMF_VIDEO_ENCODER_HEVC_USAGE_ULTRA_LOW_LATENCY : AMF_VIDEO_ENCODER_USAGE_ULTRA_LOW_LATENCY));
+        bk_amf_int(o->low_latency
+            ? (av1 ? AMF_VIDEO_ENCODER_AV1_USAGE_ULTRA_LOW_LATENCY : hevc ? AMF_VIDEO_ENCODER_HEVC_USAGE_ULTRA_LOW_LATENCY : AMF_VIDEO_ENCODER_USAGE_ULTRA_LOW_LATENCY)
+            : (av1 ? AMF_VIDEO_ENCODER_AV1_USAGE_TRANSCODING : hevc ? AMF_VIDEO_ENCODER_HEVC_USAGE_TRANSCODING : AMF_VIDEO_ENCODER_USAGE_TRANSCODING)));
     AMF_PROP(av1 ? AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET : hevc ? AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET : AMF_VIDEO_ENCODER_QUALITY_PRESET,
              bk_amf_int(av1 ? AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET_SPEED : hevc ? AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_SPEED : AMF_VIDEO_ENCODER_QUALITY_PRESET_SPEED));
+    // Transcoding usage may enable preprocessing that buffers future pictures.
+    // The synchronous stream still needs output for each submitted picture.
+    const wchar_t *analysis = av1 ? AMF_VIDEO_ENCODER_AV1_PRE_ANALYSIS_ENABLE
+                                 : hevc ? AMF_VIDEO_ENCODER_HEVC_PRE_ANALYSIS_ENABLE : AMF_VIDEO_ENCODER_PRE_ANALYSIS_ENABLE;
+    const wchar_t *preencode = av1 ? AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_PREENCODE
+                                  : hevc ? AMF_VIDEO_ENCODER_HEVC_PREENCODE_ENABLE : AMF_VIDEO_ENCODER_PREENCODE_ENABLE;
+    if (e->encoder->pVtbl->HasProperty(e->encoder, analysis))
+        AMF_PROP(analysis, bk_amf_bool(0));
+    if (e->encoder->pVtbl->HasProperty(e->encoder, preencode))
+        AMF_PROP(preencode, av1 || hevc ? bk_amf_bool(0) : bk_amf_int(AMF_VIDEO_ENCODER_PREENCODE_DISABLED));
     AMFVariantStruct dimensions = {0};
     dimensions.type = AMF_VARIANT_SIZE;
     dimensions.sizeValue.width = o->width;
@@ -163,8 +175,10 @@ static void *bk_amf_open(const bk_vendor_options *o, char *error, size_t capacit
         bk_amf_int(av1 ? AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD_CBR : hevc ? AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_CBR : AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_CBR));
     AMF_PROP(av1 ? AMF_VIDEO_ENCODER_AV1_TARGET_BITRATE : hevc ? AMF_VIDEO_ENCODER_HEVC_TARGET_BITRATE : AMF_VIDEO_ENCODER_TARGET_BITRATE,
              bk_amf_int((amf_int64)o->bitrate * 1000));
-    AMF_PROP(av1 ? AMF_VIDEO_ENCODER_AV1_VBV_BUFFER_SIZE : hevc ? AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE : AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE,
-             bk_amf_int(((amf_int64)o->bitrate * 1000 * o->den + o->num - 1) / o->num));
+    if (o->low_latency) {
+        AMF_PROP(av1 ? AMF_VIDEO_ENCODER_AV1_VBV_BUFFER_SIZE : hevc ? AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE : AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE,
+                 bk_amf_int(((amf_int64)o->bitrate * 1000 * o->den + o->num - 1) / o->num));
+    }
     AMF_PROP(av1 ? AMF_VIDEO_ENCODER_AV1_GOP_SIZE : hevc ? AMF_VIDEO_ENCODER_HEVC_GOP_SIZE : AMF_VIDEO_ENCODER_IDR_PERIOD,
              bk_amf_int(((amf_int64)o->num * 2 + o->den - 1) / o->den));
     if (av1) {

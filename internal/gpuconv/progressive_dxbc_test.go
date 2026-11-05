@@ -34,8 +34,8 @@ func TestProgressivePrecompiledShaders(t *testing.T) {
 		name, prefix, kind string
 		entries            []string
 	}{
-		{"progressive", "bk_progressive", "encoder", []string{"main", "encodeTiles", "indexSegments", "packSegments"}},
-		{"progressive_surface", "bk_progressive_surface", "surface", []string{"main"}},
+		{"progressive", "bk_progressive", "encoder", []string{"main", "encodeTiles", "indexSegments", "packSegments", "mainResident", "encodeIndependent", "encodeIndependentSparse", "prepareUpgrade", "encodeUpgrade", "encodeUpgradeSparse", "r0q1_encodeTiles", "r1q0_mainResident"}},
+		{"progressive_surface", "bk_progressive_surface", "surface", []string{"main", "framePlan", "idlePlan", "selectTiles", "exportTiles", "exportPlanarTiles", "float_direct_framePlan"}},
 	} {
 		var header strings.Builder
 		fmt.Fprintf(&header, "typedef struct { const char *entry; const unsigned char *bytes; size_t size; } %s_dxbc_stage;\n", stage.prefix)

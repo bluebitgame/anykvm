@@ -114,6 +114,26 @@ func (pf pixelFormat) convertFrame(bgra []byte) []byte {
 	return out
 }
 
+// convertRect reads original frame rows and allocates only the negotiated pixels.
+func (pf pixelFormat) convertRect(bgra []byte, width int, r rectangle) []byte {
+	if r.x == 0 && r.w == width {
+		return pf.convertFrame(bgra[r.y*width*4 : (r.y+r.h)*width*4])
+	}
+	out := make([]byte, r.w*r.h*pf.bpp)
+	for y := 0; y < r.h; y++ {
+		row := bgra[((r.y+y)*width+r.x)*4:][:r.w*4]
+		dst := out[y*r.w*pf.bpp:][:r.w*pf.bpp]
+		if pf.isNativeBGRA() {
+			copy(dst, row)
+			continue
+		}
+		for x := 0; x < r.w; x++ {
+			pf.putPixel(dst[x*pf.bpp:], row[x*4+2], row[x*4+1], row[x*4])
+		}
+	}
+	return out
+}
+
 func (pf pixelFormat) convertBGRAToPixel(bgra []byte, w, h int) []byte {
 	if w <= 0 || h <= 0 || len(bgra) < w*h*4 {
 		return nil

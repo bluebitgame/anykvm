@@ -1,6 +1,7 @@
 package jpegcodec
 
 import (
+	"anykvm/internal/gpuconv"
 	"bytes"
 	"encoding/binary"
 	"image"
@@ -26,11 +27,12 @@ func TestJPEGEncodeShaderCoefficients(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	source := string(shader)
+	source := gpuconv.WithTileCompare(string(shader), "compareTiles")
 	constants := source[:strings.Index(source, "#ifdef __spirv__")]
 	source = source[strings.Index(source, "// Shared DCT workspace."):strings.Index(source, "// One restart interval")]
-	begin, end := strings.Index(source, "uint2 sourcePosition("), strings.Index(source, "float lumaSample(")
-	gate := string(shader)[strings.Index(string(shader), "// MCU tile gate."):strings.Index(string(shader), "// Shared DCT workspace.")]
+	begin, end := strings.Index(source, "// Pixel sampling:"), strings.Index(source, "float lumaSample(")
+	gate := gpuconv.WithTileCompare(string(shader), "compareTiles")
+	gate = gate[strings.Index(gate, "// MCU tile gate."):strings.Index(gate, "// Shared DCT workspace.")]
 	source = constants + gate + source[:begin] + source[end:]
 	source = regexp.MustCompile(`\[numthreads\([^\]]+\)\]`).ReplaceAllString(source, "")
 	source = strings.NewReplacer("groupshared ", "", "[unroll]", "", "void main(", "void transformMain(",

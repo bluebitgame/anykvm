@@ -107,3 +107,24 @@ func progressiveICT(planes *[3][4096]int32, pixels []byte, w, h, x, y int, forma
 		}
 	}
 }
+
+// Capture candidates omit pixel comparisons, never pending coefficient work.
+// A missing baseline ignores hints and emits the complete initial picture.
+func dirtyProgressiveCandidateRects(pixels, previous []byte, w, h int, format progressivePixelFormat, ids []uint32) []bitmapRect {
+	if len(previous) != len(pixels) {
+		return dirtyProgressiveRectsFormat(pixels, previous, w, h, format)
+	}
+	cols, rows := (w+63)/64, (h+63)/64
+	var rects []bitmapRect
+	for _, id := range ids {
+		if int(id) >= cols*rows {
+			return dirtyProgressiveRectsFormat(pixels, previous, w, h, format)
+		}
+		x, y := int(id)%cols*64, int(id)/cols*64
+		r := bitmapRect{x, y, min(64, w-x), min(64, h-y)}
+		if progressiveRectDirty(pixels, previous, w, h, r, format) {
+			rects = append(rects, r)
+		}
+	}
+	return rects
+}

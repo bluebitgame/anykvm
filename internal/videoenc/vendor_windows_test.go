@@ -41,6 +41,9 @@ func TestWindowsVendorNative(t *testing.T) {
 				}
 				defer e.Close()
 				t.Log(e.Name())
+				if vendor == "qsv" && os.Getenv("ANYKVM_TEST_WINDOWS_QSV_LEGACY") != "" && e.Name() != "h264_qsv_legacy_native" && e.Name() != "h264_qsv_native_compat" {
+					t.Fatalf("expected legacy hardware backend, got %s", e.Name())
+				}
 				bad := o
 				ids := map[string]uint32{"nvenc": 0x10de, "amf": 0x1002, "qsv": 0x8086}
 				bad.WindowsAdapter = WindowsAdapter{Set: true, VendorID: ids[vendor], LUID: ^uint64(0)}

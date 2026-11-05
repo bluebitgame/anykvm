@@ -280,6 +280,38 @@ func TestLibraryFractionalRate(t *testing.T) {
 	}
 }
 
+func TestLibraryVideoEncoderLatencyModes(t *testing.T) {
+	if os.Getenv("ANYKVM_TEST_AVMEDIA") == "" {
+		t.Skip("set ANYKVM_TEST_AVMEDIA and ANYKVM_FFMPEG_LIBDIR")
+	}
+	for _, codec := range []string{"libx264", "libx265"} {
+		for _, disabled := range []bool{false, true} {
+			name := codec + "/low-latency"
+			if disabled {
+				name = codec + "/ordinary"
+			}
+			t.Run(name, func(t *testing.T) {
+				if !HasEncoder(codec) {
+					t.Skipf("%s unavailable", codec)
+				}
+				e, err := NewEncoder(VideoOptions{Width: 64, Height: 48, FPS: 30, Bitrate: 1000, Codec: codec, DisableLowLatencyRateControl: disabled})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer e.Close()
+				pixels := make([]byte, 64*48*3/2)
+				for frame := 0; frame < 5; frame++ {
+					pixels[0] = byte(frame * 31)
+					packet, err := e.Encode(pixels, 64, 48, "nv12", frame == 0 || frame == 3)
+					if err != nil || len(packet) == 0 {
+						t.Fatalf("frame %d: synchronous output missing: bytes=%d err=%v", frame, len(packet), err)
+					}
+				}
+			})
+		}
+	}
+}
+
 // Read the VUI timing fields from the baseline SPS produced by this test.
 func baselineH264Rate(t *testing.T, encoded []byte) framerate.Rate {
 	t.Helper()

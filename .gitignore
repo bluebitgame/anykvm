@@ -2,6 +2,12 @@
 .DS_Store
 ._*
 
+# Root-local hidden files and directories
+/.*
+
+# Root-local Markdown
+/*.md
+
 # Local future optimization plans and design notes
 /docs/plans/
 

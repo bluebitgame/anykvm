@@ -226,7 +226,7 @@ func (d *darwinDevice) capture(keepNative bool) (*Frame, error) {
 	if d.session == nil {
 		return nil, nil
 	}
-	if elapsed := time.Since(d.statsAt); elapsed >= 5*time.Second {
+	if elapsed := time.Since(d.statsAt); elapsed >= logging.StatsInterval {
 		frames := int(C.frame_buf_count())
 		logging.Debugf("capture: AVFoundation input %.1f fps (before host encoding)", float64(frames-d.statsFrames)/elapsed.Seconds())
 		d.statsFrames, d.statsAt = frames, time.Now()

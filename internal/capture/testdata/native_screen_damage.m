@@ -7,6 +7,9 @@ static NSMutableDictionary *info(double scale, double contentScale, NSArray *rec
         SCStreamFrameInfoContentRect: (NSDictionary *)[(id)CGRectCreateDictionaryRepresentation(CGRectMake(0, 0, 96, 64)) autorelease],
         SCStreamFrameInfoDirtyRects: rects} mutableCopy];
 }
+static id rect_dictionary(CGRect rect) {
+    return [(id)CGRectCreateDictionaryRepresentation(rect) autorelease];
+}
 static CMSampleBufferRef sample(CVPixelBufferRef pixel, NSDictionary *info) {
     CMVideoFormatDescriptionRef format = NULL;
     assert(CMVideoFormatDescriptionCreateForImageBuffer(NULL, pixel, &format) == noErr);
@@ -56,6 +59,31 @@ int main(void) {
     d = take(s,&lease); assert(d.valid && d.sequence == 4 && d.previous == 2 && d.count == 2);
     assert(d.rects[0].x0 == 0 && d.rects[0].x1 == 128);
     assert(d.rects[1].x0 == 128 && d.rects[1].y0 == 64); bk_screen_release(lease);
+    // Shipping SCK metadata uses CGRect dictionaries. Accept mixed representations
+    // and empty-rectangle sentinels without poisoning acquisition continuity.
+    metadata[SCStreamFrameInfoDirtyRects] = @[
+        rect_dictionary(CGRectZero), rect_dictionary(CGRectMake(63.5,1.2,1.1,2.2)), rects[1]];
+    deliver(s,pixel,metadata); d = take(s,&lease);
+    assert(d.valid && d.count == 2 && d.rects[0].x0 == 63 && d.rects[0].x1 == 65 && d.rects[0].y1 == 4);
+    bk_screen_release(lease);
+    for (NSArray *empty in @[@[rect_dictionary(CGRectZero)], @[[NSValue valueWithRect:CGRectZero]],
+                             @[rect_dictionary(CGRectMake(10,10,0,20))]]) {
+        assert(!bk_screen_has_dirty_rects(empty));
+        metadata[SCStreamFrameInfoDirtyRects] = empty;
+        deliver(s,pixel,metadata); d = take(s,&lease);
+        assert(d.valid && !d.count); bk_screen_release(lease);
+    }
+    for (NSArray *bad in @[@[@{}], @[@{@"X":@0,@"Y":@0,@"Width":@"invalid",@"Height":@1}],
+                           @[rect_dictionary(CGRectMake(0,0,-1,1))],
+                           @[rect_dictionary(CGRectMake(NAN,0,1,1))],
+                           @[rect_dictionary(CGRectMake(0,0,INFINITY,1))],
+                           @[rect_dictionary(CGRectMake(190,0,4,2))],
+                           @[[NSValue valueWithPoint:NSMakePoint(1,1)]]]) {
+        assert(bk_screen_has_dirty_rects(bad));
+        metadata[SCStreamFrameInfoDirtyRects] = bad;
+        deliver(s,pixel,metadata); d = take(s,&lease);
+        assert(!d.valid); bk_screen_release(lease);
+    }
     metadata[SCStreamFrameInfoDirtyRects] = @[];
     deliver(s,pixel,metadata); d = take(s,&lease);
     assert(d.valid && d.count == 0); bk_screen_release(lease);
@@ -87,12 +115,12 @@ int main(void) {
     metadata[SCStreamFrameInfoDirtyRects] = @[];
     deliver(s,pixel,metadata);
     d=take(s,&lease); assert(!d.valid); bk_screen_release(lease);
-    // Full coverage falls back and stays poisoned through further replacement.
+    // Full coverage remains valid through an unchanged successor.
     metadata[SCStreamFrameInfoDirtyRects] = @[[NSValue valueWithRect:CGRectMake(0,0,192,128)]];
     deliver(s,pixel,metadata);
     metadata[SCStreamFrameInfoDirtyRects] = @[];
     deliver(s,pixel,metadata);
-    d=take(s,&lease); assert(!d.valid); bk_screen_release(lease);
+    d=take(s,&lease); assert(d.valid && d.count == 2); bk_screen_release(lease);
     deliver(s,pixel,metadata); d=take(s,&lease); assert(d.valid); bk_screen_release(lease);
     // A geometry transition inside a replaced interval cannot be hidden.
     deliver(s,pixel,metadata);

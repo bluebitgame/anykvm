@@ -1,6 +1,7 @@
 package airplay
 
 import (
+	"anykvm/internal/tlsconfig"
 	"bufio"
 	"context"
 	"crypto/rand"
@@ -42,7 +43,7 @@ func (p *urlPlayer) initBrowser(request playRequest) error {
 	if request.Seconds != nil {
 		b.position, b.fraction = *request.Seconds, 0
 	}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport := tlsconfig.HTTPTransport()
 	transport.ResponseHeaderTimeout = 10 * time.Second
 	transport.MaxResponseHeaderBytes = 32 << 10
 	b.client = &http.Client{Transport: transport, CheckRedirect: func(q *http.Request, via []*http.Request) error {

@@ -3,6 +3,8 @@ package rdp
 import (
 	"anykvm/internal/capture"
 	"anykvm/internal/logging"
+	"anykvm/internal/threadqos"
+	"bytes"
 	"fmt"
 )
 
@@ -31,9 +33,11 @@ func (c *client) handleDisplayDVC(header byte, p []byte) error {
 		}
 		if int32(le.Uint32(p)) < 0 {
 			c.dispCreated = false
+			logging.Infof("rdp: %s: client rejected Display Control (HRESULT=%#08x); dynamic desktop updates unavailable", c.conn.RemoteAddr(), le.Uint32(p))
 			return nil
 		}
 		c.dispOpen = true
+		logging.Infof("rdp: %s: Display Control channel opened", c.conn.RemoteAddr())
 		// One monitor, at most 8192x8192 pixels. Header order is Type, Length.
 		return c.sendVC(join([]byte{0x30, dispChannel}, u32(5), u32(20), u32(1), u32(8192), u32(8192)))
 	case 2, 3, 6, 7:
@@ -111,6 +115,7 @@ func (c *client) handleDisplayLayout(p []byte) error {
 		}
 	}
 	if !c.ready {
+		c.relayDesktop.Store(&capture.RDPDesktopRequest{Size: size, CoreDisplay: c.data.coreDisplay, MonitorAttributes: c.data.monitorAttributes, Layout: bytes.Clone(p)})
 		c.pendingDesktop = &size
 		return nil
 	}
@@ -120,6 +125,8 @@ func (c *client) handleDisplayLayout(p []byte) error {
 	if !active {
 		return nil
 	}
+	c.relayDesktop.Store(&capture.RDPDesktopRequest{Size: size, CoreDisplay: c.data.coreDisplay, MonitorAttributes: c.data.monitorAttributes, Layout: bytes.Clone(p)})
+	logging.Infof("rdp: %s: desktop resize requested=%dx%d scale=%d%%", c.conn.RemoteAddr(), size.Width, size.Height, size.ScalePercent)
 	c.data.width, c.data.height = size.Width, size.Height
 	c.data.scalePercent = size.ScalePercent
 	c.setOutputSize(size.Width, size.Height)
@@ -137,6 +144,9 @@ func (c *client) handleDisplayLayout(p []byte) error {
 // input, frame acknowledgments and disconnects continue during capture startup
 // and resizing. Coalesce queued layouts while a previous switch is in progress.
 func (c *client) desktopLoop(initial capture.DesktopSize) {
+	restoreQoS := threadqos.UserInteractive()
+	defer restoreQoS()
+
 	c.lifeMu.Lock()
 	select {
 	case <-c.done:
@@ -144,13 +154,22 @@ func (c *client) desktopLoop(initial capture.DesktopSize) {
 		return
 	default:
 	}
-	c.sessionStarted = true
-	if c.s.cfg.OnSessionStart != nil {
-		c.s.cfg.OnSessionStart(c.codec.String(), initial)
-	} else if c.s.cfg.OnConnected != nil {
-		c.s.cfg.OnConnected(c.codec.String())
+	progressive, err := c.startSession(initial)
+	if err != nil {
+		c.lifeMu.Unlock()
+		logging.Infof("rdp: %s: capture startup: %v", c.conn.RemoteAddr(), err)
+		c.close()
+		return
 	}
 	c.input.activate(c.s.cfg.HID)
+	c.s.wg.Add(1)
+	go func() {
+		defer c.s.wg.Done()
+		if err := c.runVideo(progressive); err != nil {
+			logging.Infof("rdp: video: %v", err)
+			c.close()
+		}
+	}()
 	c.lifeMu.Unlock()
 	for {
 		select {

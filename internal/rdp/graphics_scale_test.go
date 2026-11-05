@@ -69,6 +69,38 @@ func TestClientScalingSourceSizeAndCeiling(t *testing.T) {
 	}
 }
 
+func TestVirtualDesktopUsesNativePixelsAndUnscaledMapping(t *testing.T) {
+	for _, scaled := range []bool{false, true} {
+		c := channelTestClient()
+		c.scaledMapping = scaled
+		conn := &surfaceTestConn{allowScaled: true, allowClipped: true}
+		c.conn = conn
+		c.setOutputSize(3840, 2160)
+		for _, size := range [][2]int{{1280, 720}, {2560, 1369}, {1600, 900}} {
+			w, h := size[0], (size[1]+1)&^1
+			f := bridge.Frame{VirtualDesktop: true, Format: capture.FormatH264, Width: w, Height: h,
+				SourceWidth: size[0], SourceHeight: size[1], ContentRect: image.Rect(0, 0, size[0], size[1]),
+				OutputMaxW: 640, OutputMaxH: 480}
+			vw, vh := c.videoOutputSize(f)
+			bw, bh := c.bitmapOutputSize(f, w, h)
+			if vw != w || vh != h || bw != w || bh != h {
+				t.Fatal("virtual pixels were rescaled to request or physical-source ceiling")
+			}
+			layout := c.frameLayout(f, w, h, 3840, 2160)
+			if err := c.ensureGraphicsLayout(layout); err != nil {
+				t.Fatal(err)
+			}
+			if conn.scaledMaps != 0 || conn.surfaceW != w || conn.surfaceH != h || conn.outputW != size[0] || conn.outputH != size[1] {
+				t.Fatalf("virtual display used client scaling or exposed encoder padding: %+v", layout)
+			}
+			c.frameGeometry(f, w, h)
+			if c.input.w != size[0] || c.input.h != size[1] || c.input.contentRect != f.ContentRect {
+				t.Fatal("virtual native pointer geometry was rescaled")
+			}
+		}
+	}
+}
+
 func TestClientScalingPointerGeometry(t *testing.T) {
 	for _, tc := range []struct {
 		name                 string

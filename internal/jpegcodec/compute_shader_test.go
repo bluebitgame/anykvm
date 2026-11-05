@@ -155,8 +155,8 @@ func TestJPEGDecodeShaderABI(t *testing.T) {
 		group    [3]uint32
 	}{
 		{"main", []uint32{0, 1, 2, 5}, [3]uint32{64, 1, 1}},
-		{"inverseDCT", []uint32{1, 2, 3}, [3]uint32{8, 8, 1}},
-		{"packNV12", []uint32{1, 3, 4}, [3]uint32{64, 1, 1}},
+		{"inverseDCT", []uint32{1, 2, 3, 5}, [3]uint32{8, 8, 1}},
+		{"packNV12", []uint32{1, 3, 4, 5}, [3]uint32{64, 1, 1}},
 	} {
 		t.Run(stage.entry, func(t *testing.T) {
 			checkJPEGShaderProgramABI(t, "jpeg_decode", string(source), stage.entry, stage.bindings, stage.group, false)

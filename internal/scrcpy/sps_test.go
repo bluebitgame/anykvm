@@ -173,3 +173,28 @@ func TestIsAndroidDevice(t *testing.T) {
 		t.Errorf("DeviceSerial = %q, want empty", got)
 	}
 }
+
+func TestRotationGeometryLimits(t *testing.T) {
+	// Metadata may exceed a local decoder's 8192-pixel limit.
+	if w, h, ok := parseSPSSize(annexbSPS(buildSPS(66, 600, 60, 0, 0, 0, 0))); !ok || w != 9600 || h != 960 {
+		t.Fatalf("H.264 geometry: %dx%d, valid=%v", w, h, ok)
+	}
+	for _, width := range []uint32{9600, 65535, 65536} {
+		b := bitWriter{}
+		b.bits(1, 8) // VPS, sublayer count and temporal nesting.
+		// General profile, compatibility, constraints and level.
+		for i := 0; i < 12; i++ {
+			b.bits(0, 8)
+		}
+		b.ue(0)
+		b.ue(1)
+		b.ue(width)
+		b.ue(720)
+		b.bit(0)
+		data := append([]byte{0, 0, 0, 1, 0x42, 1}, escapeRBSP(b.data)...)
+		w, h, ok := parseHEVCSPSSize(data)
+		if (width <= 65535) != ok || ok && (w != int(width) || h != 720) {
+			t.Fatalf("HEVC width %d: %dx%d, valid=%v", width, w, h, ok)
+		}
+	}
+}

@@ -14,6 +14,8 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
+#include <stdatomic.h>
+#include <pthread.h>
 
 #define FUNCTIONS(X)                                                                                                   \
     X(DestroyInstance)                                                                                                 \
@@ -32,7 +34,7 @@
                             X(AllocateCommandBuffers) X(ResetCommandPool) X(BeginCommandBuffer) X(EndCommandBuffer) X( \
                                 CmdPipelineBarrier) X(CmdBindPipeline) X(CmdBindDescriptorSets) X(CmdDispatch)         \
                                 X(CmdDispatchIndirect) X(CmdFillBuffer) X(CmdCopyBuffer) X(CmdCopyBufferToImage) X(CreateFence) X(DestroyFence) X(QueueSubmit) \
-                                    X(WaitForFences) X(QueueWaitIdle) X(DeviceWaitIdle)               \
+                                    X(WaitForFences) X(GetFenceStatus) X(QueueWaitIdle) X(DeviceWaitIdle)               \
                                         X(GetMemoryFdPropertiesKHR) X(GetFenceFdKHR)                                   \
                                             X(GetPhysicalDeviceVideoCapabilitiesKHR) X(                                \
                                                 GetPhysicalDeviceVideoFormatPropertiesKHR) X(CreateVideoSessionKHR)    \
@@ -49,7 +51,11 @@
                                                                                         X(CmdPipelineBarrier2)         \
                                                                                             X(CreateSemaphore)         \
                                                                                                 X(DestroySemaphore)
+typedef struct {atomic_uint references;} bk_vk_lifetime;
+static pthread_mutex_t bk_vk_queue_mutex=PTHREAD_MUTEX_INITIALIZER;
 struct bk_vk {
+    bk_vk_lifetime *lifetime;
+    struct bk_vk *parent;
     void *library;
     PFN_vkGetInstanceProcAddr get;
     VkInstance instance;
@@ -84,11 +90,17 @@ typedef struct {
     int coherent;
 } buffer;
 struct bk_vk_image {
+    atomic_uint references;
     bk_vk *context;
     buffer output, staging;
     uint32_t width, height, pitch;
     int nv12, readback_ready;
 };
+void bk_vk_retain(bk_vk *v){if(v&&v->lifetime)atomic_fetch_add_explicit(&v->lifetime->references,1,memory_order_relaxed);}
+static int vk_lifetime_init(bk_vk *v,bk_vk *parent){v->lifetime=malloc(sizeof(*v->lifetime));if(!v->lifetime)return -1;atomic_init(&v->lifetime->references,1);v->parent=parent;bk_vk_retain(parent);return 0;}
+static VkResult vk_queue_submit(bk_vk *v,VkQueue queue,uint32_t count,const VkSubmitInfo *info,VkFence fence){pthread_mutex_lock(&bk_vk_queue_mutex);VkResult r=v->QueueSubmit(queue,count,info,fence);pthread_mutex_unlock(&bk_vk_queue_mutex);return r;}
+static VkResult vk_queue_wait(bk_vk *v,VkQueue queue){pthread_mutex_lock(&bk_vk_queue_mutex);VkResult r=v->QueueWaitIdle(queue);pthread_mutex_unlock(&bk_vk_queue_mutex);return r;}
+static VkResult vk_device_wait(bk_vk *v){pthread_mutex_lock(&bk_vk_queue_mutex);VkResult r=v->DeviceWaitIdle(v->device);pthread_mutex_unlock(&bk_vk_queue_mutex);return r;}
 typedef struct {
     VkImage image;
     VkDeviceMemory memory;
@@ -175,6 +187,21 @@ failed:
     buffer_free(v, b);
     return -1;
 }
+// Shared by JPEG encode/decode and RemoteFX, including picture baselines.
+static int buffer_reserve(bk_vk *v,buffer *b,VkDeviceSize size,int host,VkBufferUsageFlags usage,char *error,size_t capacity) {
+    if(b->buffer&&b->size>=size)return 0;
+    buffer next={0};
+    if(buffer_new(v,&next,size,usage,host,error,capacity)<0)return -1;
+    buffer_free(v,b);*b=next;return 0;
+}
+#define BK_FRAME_BUFFER buffer
+#include "frame_analyzer.h"
+#undef BK_FRAME_BUFFER
+static int bk_frame_buffer_reserve(void *owner,buffer *b,size_t bytes,int kind,char *error,size_t capacity) {
+    VkBufferUsageFlags usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    (void)kind;return buffer_reserve(owner,b,bytes,0,usage,error,capacity);
+}
+static void bk_frame_buffer_free(void *owner,buffer *b) {buffer_free(owner,b);}
 static int begin(bk_vk *v, char *error, size_t capacity) {
     TRY(v->ResetCommandPool(v->device, v->commands, 0));
     VkCommandBufferBeginInfo info = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -204,7 +231,7 @@ static int submit(bk_vk *v, int dma_fd, char *error, size_t capacity) {
     TRY(v->CreateFence(v->device, &info, NULL, &fence));
     VkSubmitInfo job = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &v->command};
-    TRY(v->QueueSubmit(v->queue, 1, &job, fence));
+    TRY(vk_queue_submit(v,v->queue,1,&job,fence));
     if (dma_fd >= 0) {
         VkFenceGetFdInfoKHR fd_info = {.sType = VK_STRUCTURE_TYPE_FENCE_GET_FD_INFO_KHR,
                                        .fence = fence,
@@ -227,7 +254,7 @@ static int submit(bk_vk *v, int dma_fd, char *error, size_t capacity) {
     return 0;
 failed:
     // Destruction must never race submitted GPU work, including error paths.
-    v->QueueWaitIdle(v->queue);
+    vk_queue_wait(v,v->queue);
     if (sync_fd >= 0)
         close(sync_fd);
     if (fence)
@@ -237,10 +264,10 @@ failed:
 static void jpeg_buffers_free(bk_vk *v);
 
 void bk_vk_close(bk_vk *v) {
-    if (!v)
-        return;
+    if (!v)return;
+    if(v->lifetime&&atomic_fetch_sub_explicit(&v->lifetime->references,1,memory_order_acq_rel)!=1)return;
     if (v->device) {
-        v->DeviceWaitIdle(v->device);
+        vk_device_wait(v);
         jpeg_buffers_free(v);
         if (v->commands)
             v->DestroyCommandPool(v->device, v->commands, NULL);
@@ -269,7 +296,7 @@ void bk_vk_close(bk_vk *v) {
         v->DestroyInstance(v->instance, NULL);
     if (v->library)
         dlclose(v->library);
-    free(v);
+    bk_vk_close(v->parent);free(v->lifetime);free(v);
 }
 bk_vk *bk_vk_open(uint32_t major, uint32_t minor, const void *spirv, size_t size, int mode, char *error,
                   size_t capacity) {
@@ -284,6 +311,7 @@ bk_vk *bk_vk_open(uint32_t major, uint32_t minor, const void *spirv, size_t size
     bk_vk *v = calloc(1, sizeof(*v));
     if (!v)
         return NULL;
+    if(vk_lifetime_init(v,NULL)){free(v);return NULL;}
     v->video_codec = codec;
     VkShaderModule shader = VK_NULL_HANDLE;
     v->library = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
@@ -446,11 +474,11 @@ bk_vk *bk_vk_open(uint32_t major, uint32_t minor, const void *spirv, size_t size
                                      VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                                      VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                                      VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
-    uint32_t binding_count = decode ? 6 : jpeg ? 10 : 4;
-    VkDescriptorSetLayoutBinding bindings[10] = {0};
-    VkDescriptorPoolSize sizes[10] = {0};
+    uint32_t binding_count = mode==BK_VK_PROGRESSIVE?11:decode ? 6 : jpeg ? 10 : 4;
+    VkDescriptorSetLayoutBinding bindings[11] = {0};
+    VkDescriptorPoolSize sizes[11] = {0};
     for (uint32_t i = 0; i < binding_count; i++) {
-        VkDescriptorType type = decode ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : jpeg ? jpeg_types[i] : descriptor_types[i];
+        VkDescriptorType type = mode==BK_VK_PROGRESSIVE?(i==8?VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:i==9?VK_DESCRIPTOR_TYPE_SAMPLER:i==10?VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:VK_DESCRIPTOR_TYPE_STORAGE_BUFFER):decode ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : jpeg ? jpeg_types[i] : descriptor_types[i];
         bindings[i] = (VkDescriptorSetLayoutBinding){
             .binding = i, .descriptorType = type, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT};
         sizes[i] = (VkDescriptorPoolSize){type, 1};
@@ -642,6 +670,7 @@ static bk_vk_image *convert(bk_vk *v, const bk_vk_source *f, int width, int heig
     buffer parameters = {0};
     if (!out)
         return NULL;
+    atomic_init(&out->references,1);bk_vk_retain(v);
     out->context = v;
     out->width = width;
     out->height = height;
@@ -773,12 +802,13 @@ failed:
     return NULL;
 }
 
+void bk_vk_image_retain(bk_vk_image *i){if(i)atomic_fetch_add_explicit(&i->references,1,memory_order_relaxed);}
 void bk_vk_image_free(bk_vk_image *i) {
-    if (!i)
-        return;
+    if (!i)return;
+    if(atomic_fetch_sub_explicit(&i->references,1,memory_order_acq_rel)!=1)return;
     buffer_free(i->context, &i->staging);
     buffer_free(i->context, &i->output);
-    free(i);
+    bk_vk_close(i->context);free(i);
 }
 
 uint32_t bk_vk_image_pitch(bk_vk_image *i) {
@@ -829,3 +859,14 @@ bk_vk_image *bk_vk_convert(bk_vk *v, const bk_vk_source *f, int width, int heigh
 
 #include "jpeg_decode_linux.inc"
 #include "progressive_linux.inc"
+
+// Native raw input upload shares the same immutable image-handle contract as
+// DMA-BUF captures. The encoder retains both image and device until completion.
+bk_vk_image *bk_vk_image_upload(bk_vk *v,const uint8_t *pixels,size_t bytes,uint32_t w,uint32_t h,int nv12,char *error,size_t capacity){
+ size_t need=(size_t)w*h*(nv12?3:4)/(nv12?2:1);
+ if(!v||!pixels||!w||!h||w>8192||h>8192||bytes!=need||(nv12&&((w|h)&1))){snprintf(error,capacity,"invalid native Vulkan pixel upload");return NULL;}
+ bk_vk_image *i=calloc(1,sizeof(*i));if(!i)return NULL;atomic_init(&i->references,1);bk_vk_retain(v);i->context=v;i->width=w;i->height=h;i->pitch=w*(nv12?1:4);i->nv12=nv12;
+ if(buffer_new(v,&i->output,bytes,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT,1,error,capacity)){bk_vk_image_free(i);return NULL;}
+ memcpy(i->output.mapped,pixels,bytes);
+ if(!i->output.coherent){VkMappedMemoryRange range={.sType=VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,.memory=i->output.memory,.size=VK_WHOLE_SIZE};VkResult status=v->FlushMappedMemoryRanges(v->device,1,&range);if(status!=VK_SUCCESS){vk_error(error,capacity,"native upload flush",status);bk_vk_image_free(i);return NULL;}}return i;
+}

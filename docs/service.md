@@ -26,6 +26,14 @@ grant capture/input permissions to the executable.
 
 Logs: `~/Library/Logs/AnyKVM/`.
 
+macOS builds automatically request `USER_INTERACTIVE` QoS for the shared
+capture/audio workers and the VNC, RDP, Web and GameStream input/media output
+workers, including RDP parallel encoding and native capture/encoding dispatch
+queues. This also applies to console runs and needs no sudo or configuration.
+Go workers stay on an OS thread and restore its previous QoS before releasing
+it. System-managed codec/GPU scheduling remains under macOS control; this
+reduces CPU scheduling contention but does not guarantee frames under overload.
+
 ## Linux
 
 Install as the desktop user on systemd. The user service follows

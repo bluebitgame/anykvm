@@ -83,13 +83,13 @@ static void codec_error(tjhandle handle, char *error, size_t size) {
 
 enum { BGRA = 8, SUBSAMPLE_420 = 2 }; // TJPF_BGRA, TJSAMP_420 from turbojpeg.h.
 
-int bk_tj_encode(const unsigned char *pixels, int width, int height, int quality,
+int bk_tj_encode(const unsigned char *pixels, int width, int height, int stride, int quality,
                  unsigned char **data, unsigned long *size, char *error, size_t error_size) {
     tjhandle handle = init_compress();
     if (!handle) { codec_error(NULL, error, error_size); return 0; }
     // Consume BGRA directly; no full-frame RGBA scratch buffer. Use accurate
     // DCT and 4:2:0, matching Go JPEG's chroma subsampling and quality scale.
-    int ok = compress(handle, pixels, width, width * 4, height, BGRA,
+    int ok = compress(handle, pixels, width, stride, height, BGRA,
                        data, size, SUBSAMPLE_420, quality, 0) == 0;
     if (!ok) codec_error(handle, error, error_size);
     destroy(handle);

@@ -1,6 +1,7 @@
 package coredevice
 
 import (
+	"anykvm/internal/rtp"
 	"context"
 	"errors"
 	"fmt"
@@ -432,9 +433,9 @@ func (s *session) mediaLoop(decoder *avmedia.Session) {
 			decoder.Close()
 		}
 	}()
-	assembler := hevcAssembler{waiting: true}
+	assembler := newDisplayAssembler()
 	var lastHEVCInfo hevcInfo
-	reorder := rtpReorder{}
+	reorder := rtp.Reorder{}
 	buffer := make([]byte, 65535)
 	lastPacket := time.Now()
 	lastFeedback := time.Time{}
@@ -454,19 +455,19 @@ func (s *session) mediaLoop(decoder *avmedia.Session) {
 	failures := 0
 	process := func(packets [][]byte, gap bool) error {
 		if gap {
-			assembler.loss()
+			assembler.Lost()
 		}
 		for _, p := range packets {
-			au, _, _, err := assembler.feed(p)
+			au, _, _, err := assembler.Feed(p)
 			if err != nil {
-				assembler.loss()
+				assembler.Lost()
 				continue
 			}
 			if len(au) == 0 {
 				continue
 			}
 			if s.passthrough {
-				info, err := parseSPS(assembler.sets[1])
+				info, err := parseSPS(assembler.SPS())
 				if err != nil {
 					return fmt.Errorf("HEVC passthrough parameters: %w", err)
 				}
@@ -481,7 +482,7 @@ func (s *session) mediaLoop(decoder *avmedia.Session) {
 			}
 			frame, err := decoder.Decode(au)
 			if err != nil {
-				assembler.loss()
+				assembler.Lost()
 				failures++
 				if failures >= 3 {
 					return fmt.Errorf("HEVC decoding failed: %w", err)
@@ -532,7 +533,7 @@ func (s *session) mediaLoop(decoder *avmedia.Session) {
 				s.stop(err)
 				return
 			}
-			if err = process(reorder.flush(now)); err != nil {
+			if err = process(reorder.Flush(now)); err != nil {
 				s.stop(err)
 				return
 			}
@@ -555,7 +556,7 @@ func (s *session) mediaLoop(decoder *avmedia.Session) {
 					}
 				}
 				s.highestSequence.Store(highest)
-				if err = process(reorder.push(p, now)); err != nil {
+				if err = process(reorder.Push(p, now)); err != nil {
 					s.stop(err)
 					return
 				}
@@ -567,7 +568,7 @@ func (s *session) mediaLoop(decoder *avmedia.Session) {
 			return
 		}
 		if now.Sub(lastFeedback) >= time.Second {
-			_ = s.sendFeedback(peer, assembler.waiting)
+			_ = s.sendFeedback(peer, assembler.WaitingForKeyframe())
 			lastFeedback = now
 		}
 	}

@@ -30,7 +30,7 @@ struct bk_mf_encoder {
     HRESULT(WINAPI *create_type)(IMFMediaType **);
     HRESULT(WINAPI *create_sample)(IMFSample **);
     HRESULT(WINAPI *create_buffer)(DWORD, DWORD, IMFMediaBuffer **);
-    int width, height, rate_num, rate_den, bitrate, codec, hardware, stop;
+    int width, height, rate_num, rate_den, bitrate, codec, hardware, low_latency, stop;
     const uint8_t *input;
     IMFSample *borrowed_sample;
     int borrowed_rejected;
@@ -183,7 +183,7 @@ static HRESULT bk_configure(bk_mf_encoder *e, IMFActivate *activation) {
         IMFAttributes_GetUINT32(attributes, &MF_TRANSFORM_ASYNC, &asynchronous);
         if (asynchronous)
             TRY(IMFAttributes_SetUINT32(attributes, &MF_TRANSFORM_ASYNC_UNLOCK, TRUE));
-        IMFAttributes_SetUINT32(attributes, &bk_AVLowLatencyMode, TRUE);
+        IMFAttributes_SetUINT32(attributes, &bk_AVLowLatencyMode, e->low_latency);
     }
     e->asynchronous = asynchronous != 0;
     if (e->asynchronous)
@@ -195,7 +195,7 @@ static HRESULT bk_configure(bk_mf_encoder *e, IMFActivate *activation) {
         goto done;
     IMFTransform_QueryInterface(e->transform, &IID_ICodecAPI, (void **)&e->control);
     // Optional driver controls must not disqualify an otherwise usable MFT.
-    bk_property(e, &bk_AVLowLatencyMode, 1, 1);
+    bk_property(e, &bk_AVLowLatencyMode, e->low_latency, 1);
     bk_property(e, &bk_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_CBR, 0);
     bk_property(e, &bk_AVEncCommonMeanBitRate, e->bitrate * 1000, 0);
     bk_property(e, &bk_AVEncMPVDefaultBPictureCount, 0, 0);
@@ -536,7 +536,7 @@ static DWORD WINAPI bk_worker(void *context) {
 }
 
 bk_mf_encoder *bk_mf_open(int width, int height, int num, int den, int bitrate, int codec,
-                          int hardware, char *error, size_t capacity) {
+                          int hardware, int low_latency, char *error, size_t capacity) {
     bk_mf_encoder *e = calloc(1, sizeof(*e));
     if (!e) {
         snprintf(error, capacity, "out of memory");
@@ -549,6 +549,7 @@ bk_mf_encoder *bk_mf_open(int width, int height, int num, int den, int bitrate, 
     e->bitrate = bitrate;
     e->codec = codec;
     e->hardware = hardware;
+    e->low_latency = low_latency;
     e->request = CreateEventW(NULL, FALSE, FALSE, NULL);
     e->done = CreateEventW(NULL, FALSE, FALSE, NULL);
     if (e->request && e->done)

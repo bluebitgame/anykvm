@@ -1,18 +1,22 @@
 package vnc
 
 import (
-	"bytes"
+	"anykvm/internal/threadqos"
+	"anykvm/internal/videopipe"
 	"encoding/binary"
 	"fmt"
 	"image"
 	"io"
 	"net"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"anykvm/internal/capture"
 	"anykvm/internal/framebuf"
+	"anykvm/internal/gpuconv"
 	"anykvm/internal/hid"
 	"anykvm/internal/jpegcodec"
 	"anykvm/internal/logging"
@@ -21,6 +25,8 @@ import (
 )
 
 type client struct {
+	// Owned by writeLoop. One immutable update may be written while the next is encoded.
+	frameSend   *videopipe.Flight[struct{}]
 	damageState jpegcodec.DesktopDamageState
 	rawCopySafe bool
 	codecs      *CodecOptions // immutable policy captured when accepted
@@ -77,8 +83,13 @@ type client struct {
 	prevH     int
 	needFull  bool // force a full (non-incremental) update next frame
 
-	jpegPrevious   *compressedJPEGState // writeLoop-owned, committed after a successful update
-	jpegCropLogged bool
+	preprocessor     gpuconv.FramePreparation // Owned by writeLoop after markReady.
+	gpuPreprocessing atomic.Bool
+	gpuMotion        jpegcodec.TileMotionState
+	cpuMotion        jpegcodec.TileMotionState
+	cpuAnalyzer      gpuconv.CPUFrameAnalyzer
+	jpegPrevious     *compressedJPEGState // writeLoop-owned, ordered submitted baseline; write failure closes the connection
+	jpegCropLogged   bool
 
 	pixelNeed    bool // whether this client currently needs raw pixels
 	pixelNeedSet bool // whether pixelNeed has been reported at least once
@@ -113,6 +124,7 @@ type client struct {
 }
 
 type frameData struct {
+	surface     *gpuconv.Surface
 	tightFills  map[rectangle]uint32 // exact BGR colors, prepared after dirty detection
 	copies      []copyRectangle
 	damage      *jpegcodec.DesktopDamage
@@ -474,6 +486,9 @@ func (c *client) sendServerInit() error {
 }
 
 func (c *client) readLoop() {
+	restoreQoS := threadqos.UserInteractive()
+	defer restoreQoS()
+
 	defer func() {
 		c.close()
 	}()
@@ -711,7 +726,7 @@ func (c *client) offerFrameWithStop(fd *frameData, stop <-chan struct{}) {
 	// Merge advisory damage for raw/GPU JPEG pictures and discard dropped moves.
 	// GPU snapshots retain their independent compressed baseline; H.264 stays ordered.
 	// Missing metadata poisons the accumulated interval.
-	if c.latest != nil && fd.format == c.latest.format && (fd.format == capture.FormatRaw || (fd.jpegRegions != nil && c.latest.jpegRegions != nil)) {
+	if c.latest != nil && fd.format == c.latest.format && (fd.format == capture.FormatRaw || fd.surface != nil || (fd.jpegRegions != nil && c.latest.jpegRegions != nil)) {
 		if fd.width == c.latest.width && fd.height == c.latest.height {
 			fd.damage = jpegcodec.MergeDesktopDamage(c.latest.damage, fd.damage)
 		} else if fd.damage != nil {
@@ -768,17 +783,43 @@ func (c *client) sendEndOfContinuousUpdates() {
 }
 
 func (c *client) writeLoop() {
+	defer c.cpuAnalyzer.Close()
+	restoreQoS := threadqos.UserInteractive()
+	defer restoreQoS()
+
+	c.frameSend = &videopipe.Flight[struct{}]{}
+	defer c.frameSend.Close()
+	defer c.waitFrameSend()
+	defer func() {
+		c.stateMu.Lock()
+		p := c.preprocessor
+		c.preprocessor = nil
+		c.gpuPreprocessing.Store(false)
+		c.stateMu.Unlock()
+		if p != nil {
+			p.Close()
+		}
+	}()
 	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-c.done:
 			return
+		case <-c.frameSend.Ready():
+			if !c.waitFrameSend() {
+				return
+			}
 		case <-c.wake:
 		case <-ticker.C:
 		}
 
 		for {
+			select {
+			case <-c.done:
+				return
+			default:
+			}
 			c.stateMu.Lock()
 			// Deliver when allowed to push: a pending request (request-driven),
 			// the client enabled continuous updates, or the server forces
@@ -805,6 +846,11 @@ func (c *client) writeLoop() {
 			}
 			c.sendFrame(frame)
 			frame.release()
+		}
+		// Finish an outstanding update before emitting a standalone cursor.
+		// Do not join here: new pixels can arrive and encode during this send.
+		if c.frameSend.Ready() != nil {
+			continue
 		}
 		// Cursor updates are independent of desktop pixels. Reserve a pending
 		// request before writing; a new request arriving during the write survives.
@@ -841,6 +887,9 @@ func (c *client) sendFrame(frame *frameData) {
 	// announce it via the DesktopSize pseudo-encoding on this same goroutine,
 	// so it is strictly ordered before the pixel data that follows.
 	if frame.width != c.width || frame.height != c.height {
+		if !c.waitFrameSend() {
+			return
+		}
 		if c.supportsDesktopSize() {
 			if !c.sendDesktopSize(frame.width, frame.height) {
 				return
@@ -880,6 +929,7 @@ func (c *client) sendFrame(frame *frameData) {
 		}
 		decoded := *frame
 		decoded.data, decoded.format = pixels, capture.FormatRaw
+		decoded.buffer = nil // Decoded pixels do not belong to the compressed frame owner.
 		decoded.damage = nil
 		frame = &decoded
 	}
@@ -887,6 +937,9 @@ func (c *client) sendFrame(frame *frameData) {
 	// Open H.264 forwards the capture-produced access unit directly as a single
 	// full-framebuffer rectangle, bypassing the dirty-rect machinery.
 	if enc == encH264 {
+		if !c.waitFrameSend() {
+			return
+		}
 		c.damageState.Commit(nil)
 		c.rawCopySafe = false
 		c.jpegPrevious = nil
@@ -911,12 +964,105 @@ func (c *client) sendFrame(frame *frameData) {
 	c.needFull = false
 	c.encMu.Unlock()
 
-	copies := c.planCopies(frame, full, enc)
+	var prepared *gpuconv.PreparedFrame
+	gpuPrepared := false
+	var preparedCopies []copyRectangle
+	if frame.surface != nil {
+		if c.preprocessor == nil {
+			c.close()
+			return
+		}
+		force := full || c.prevW != int(frame.width) || c.prevH != int(frame.height) || len(c.prevFrame) != int(frame.width)*int(frame.height)*4
+		var moves []gpuconv.SurfaceMove
+		if c.hasEncoding(encCopyRect) {
+			hints := c.gpuMotion.Candidates(frame.damage, int(frame.width), int(frame.height), force)
+			candidates := make([]copyRectangle, 0, len(hints))
+			for _, m := range hints {
+				candidates = append(candidates, copyRectangle{image.Rect(m.SourceX, m.SourceY, m.SourceX+64, m.SourceY+64), image.Rect(m.DestinationX, m.DestinationY, m.DestinationX+64, m.DestinationY+64)})
+			}
+			for _, m := range independentCopies(candidates) {
+				moves = append(moves, gpuconv.SurfaceMove{SourceX: m.source.Min.X, SourceY: m.source.Min.Y, DestinationX: m.destination.Min.X, DestinationY: m.destination.Min.Y, Width: 64, Height: 64})
+			}
+		}
+		task, err := c.preprocessor.Submit(frame.surface, int(frame.width), int(frame.height), force, moves, gpuconv.FramePreparationOptions{})
+		if err != nil {
+			c.logf("GPU preprocessing: %v", err)
+			c.close()
+			return
+		}
+		result, err := task.Wait()
+		if err != nil {
+			c.logf("GPU preprocessing completion: %v", err)
+			c.close()
+			return
+		}
+		defer result.Release()
+		pixels, err := result.Apply(c.prevFrame, moves)
+		if err != nil {
+			c.logf("GPU preprocessing pixels: %v", err)
+			c.close()
+			return
+		}
+		if result.Format != gpuconv.PixelBGRA {
+			c.logf("VNC requires BGRA capture")
+			c.close()
+			return
+		}
+		cols := (int(frame.width) + 63) / 64
+		for _, m := range moves {
+			if result.Decisions[m.DestinationY/64*cols+m.DestinationX/64].Action == gpuconv.TileCopy {
+				preparedCopies = append(preparedCopies, copyRectangle{image.Rect(m.SourceX, m.SourceY, m.SourceX+64, m.SourceY+64), image.Rect(m.DestinationX, m.DestinationY, m.DestinationX+64, m.DestinationY+64)})
+			}
+		}
+		c.gpuMotion.Commit(frame.damage)
+		local := *frame
+		local.format, local.data = capture.FormatRaw, pixels
+		frame = &local
+		prepared = &result
+		gpuPrepared = true
+	}
+	if prepared == nil && frame.format == capture.FormatRaw && len(frame.data) == int(frame.width)*int(frame.height)*4 {
+		force := full || c.prevW != int(frame.width) || c.prevH != int(frame.height) || len(c.prevFrame) != int(frame.width)*int(frame.height)*4
+		var moves []gpuconv.SurfaceMove
+		if c.hasEncoding(encCopyRect) {
+			hints := c.cpuMotion.Candidates(frame.damage, int(frame.width), int(frame.height), force)
+			candidates := make([]copyRectangle, 0, len(hints))
+			for _, m := range hints {
+				candidates = append(candidates, copyRectangle{image.Rect(m.SourceX, m.SourceY, m.SourceX+64, m.SourceY+64), image.Rect(m.DestinationX, m.DestinationY, m.DestinationX+64, m.DestinationY+64)})
+			}
+			for _, m := range independentCopies(candidates) {
+				moves = append(moves, gpuconv.SurfaceMove{SourceX: m.source.Min.X, SourceY: m.source.Min.Y, DestinationX: m.destination.Min.X, DestinationY: m.destination.Min.Y, Width: 64, Height: 64})
+			}
+		}
+		result, err := c.cpuAnalyzer.AnalyzeOwned(frame.data, frame.buffer, int(frame.width), int(frame.height), gpuconv.PixelBGRA, force, moves, gpuconv.FramePreparationOptions{MetadataOnly: true, PixelTolerance: c.pixelTol})
+		if err != nil {
+			c.logf("CPU tile analysis: %v", err)
+			c.close()
+			return
+		}
+		cols := (int(frame.width) + 63) / 64
+		for _, m := range moves {
+			if result.Decisions[m.DestinationY/64*cols+m.DestinationX/64].Action == gpuconv.TileCopy {
+				preparedCopies = append(preparedCopies, copyRectangle{image.Rect(m.SourceX, m.SourceY, m.SourceX+64, m.SourceY+64), image.Rect(m.DestinationX, m.DestinationY, m.DestinationX+64, m.DestinationY+64)})
+			}
+		}
+		if len(preparedCopies) == 0 && frame.damage != nil && frame.damage.TileMotion == nil {
+			// Retain existing arbitrary-rectangle DXGI CopyRect support. A
+			// partial Tile copy is a protocol cut, not a whole-Tile operation.
+			preparedCopies = c.planCopies(frame, force, enc)
+		}
+		prepared = &result
+		c.cpuMotion.Commit(frame.damage)
+	}
+	copies := preparedCopies
+	if prepared == nil {
+		copies = c.planCopies(frame, full, enc)
+	}
 	preparedFrame := *frame
 	preparedFrame.copies = copies
 	frame = &preparedFrame
 	comparison := c.prevFrame
-	if len(copies) > 0 && frame.format == capture.FormatRaw {
+	if len(copies) > 0 && frame.format == capture.FormatRaw && !gpuPrepared {
 		comparison = copyPixelBaseline(c.prevFrame, int(frame.width), copies)
 	}
 	var rects []rectangle
@@ -930,7 +1076,13 @@ func (c *client) sendFrame(frame *frameData) {
 		frame = &prepared
 	}
 	fullRect := []rectangle{{0, 0, int(frame.width), int(frame.height)}}
-	if compressed {
+	if prepared != nil {
+		dirty := make([]bool, len(prepared.Decisions))
+		for i, d := range prepared.Decisions {
+			dirty[i] = d.Action == gpuconv.TileEncode || d.Action == gpuconv.TileSolidFill
+		}
+		rects = mergeDirtyGrid(dirty, int(frame.width), int(frame.height))
+	} else if compressed {
 		// Rectangles and standalone JPEG payloads are already prepared.
 	} else if effTile <= 0 {
 		// Dirty-region detection disabled for this encoding: send full frame.
@@ -946,10 +1098,13 @@ func (c *client) sendFrame(frame *frameData) {
 		rects = computeDirtyRectsCandidates(comparison, frame.data,
 			int(frame.width), int(frame.height), c.pixelTol, candidates, filtered)
 	}
-	if !compressed && len(copies) > 0 {
+	if !compressed && len(copies) > 0 && !gpuPrepared {
 		rects = omitCopyDestinations(rects, copies)
 	}
 	if len(rects) == 0 && len(copies) == 0 {
+		if !c.waitFrameSend() {
+			return
+		}
 		c.damageState.Commit(frame.damage)
 		// Keep the last transmitted baseline and outstanding request. Cursor
 		// updates remain independent and may satisfy the request in writeLoop.
@@ -959,7 +1114,21 @@ func (c *client) sendFrame(frame *frameData) {
 		return
 	}
 
-	if enc == encTight && frame.format == capture.FormatRaw {
+	if prepared != nil && enc == encTight {
+		cols := (int(frame.width) + 63) / 64
+		rects, frame.tightFills = prepareTightRegions(rects, func(r rectangle) (uint32, bool) {
+			if r.x%64 == 0 && r.y%64 == 0 && r.w == min(64, int(frame.width)-r.x) && r.h == min(64, int(frame.height)-r.y) {
+				i := r.y/64*cols + r.x/64
+				if prepared.Decisions[i].Action == gpuconv.TileSolidFill {
+					return prepared.Colors[i], true
+				}
+				if prepared.Decisions[i].Action == gpuconv.TileEncode {
+					return 0, false
+				}
+			}
+			return solidBGRRect(frame.data, int(frame.width), r)
+		})
+	} else if enc == encTight && frame.format == capture.FormatRaw {
 		rects, frame.tightFills = prepareTightRects(frame.data, int(frame.width), rects)
 	} else if enc == encTight && compressed {
 		rects = c.prepareCompressedTight(frame, jpegNext, rects)
@@ -994,7 +1163,11 @@ func (c *client) sendFrame(frame *frameData) {
 	if compressed {
 		c.rawCopySafe = false
 	}
-	if effTile > 0 {
+	if gpuPrepared {
+		// Apply already reconstructed the complete immutable sent baseline.
+		c.prevFrame = frame.data
+		c.prevW, c.prevH = int(frame.width), int(frame.height)
+	} else if effTile > 0 {
 		// Update the baseline only for the rectangles we actually transmitted.
 		// Unchanged tiles retain their previous baseline so that tolerance
 		// drift is measured cumulatively against the last sent pixels.
@@ -1098,7 +1271,7 @@ func (c *client) refreshPixelNeed() {
 	qualityLocked := c.jpegLock > 0
 	c.encMu.Unlock()
 
-	need := !jpegOnly || qualityLocked
+	need := !jpegOnly || qualityLocked || c.gpuPreprocessing.Load()
 
 	c.stateMu.Lock()
 	changed := !c.pixelNeedSet || c.pixelNeed != need
@@ -1138,7 +1311,26 @@ func (c *client) markReady() {
 			return
 		default:
 		}
-		go c.server.clientReady(c)
+		go func() {
+			if gpuconv.CPUPreprocessingEnabled() && (!gpuconv.JPEGEncodingEnabled() || runtime.GOOS == "darwin") && !c.supportsOpenH264() {
+				p, err := gpuconv.NewFramePreprocessor()
+				if err != nil {
+					c.logf("GPU preprocessing unavailable, using CPU input: %v", err)
+				} else {
+					c.stateMu.Lock()
+					if c.closing {
+						c.stateMu.Unlock()
+						p.Close()
+						return
+					}
+					c.preprocessor = p
+					c.gpuPreprocessing.Store(true)
+					c.stateMu.Unlock()
+					c.server.notifyPixelNeed(true)
+				}
+			}
+			c.server.clientReady(c)
+		}()
 	})
 }
 
@@ -1166,40 +1358,8 @@ func (c *client) jpegQualityLocked() bool {
 	return false
 }
 
-// sendRects encodes the given rectangles with the chosen encoding and writes a
-// single FramebufferUpdate message. Returns false on encoding or write error.
-func (c *client) sendRects(enc int32, frame *frameData, pf pixelFormat, rects []rectangle) bool {
-	var buf bytes.Buffer
-
-	var hdr [4]byte
-	hdr[0] = msgFramebufferUpdate
-	hdr[1] = 0
-	binary.BigEndian.PutUint16(hdr[2:], uint16(len(rects)))
-	buf.Write(hdr[:])
-
-	for _, r := range rects {
-		if err := c.encodeRect(&buf, enc, frame, pf, r); err != nil {
-			c.logf("encode rectangle: %v", err)
-			c.close()
-			return false
-		}
-	}
-
-	var started time.Time
-	if frame.timing.Trace != nil {
-		started = time.Now()
-	}
-	if err := c.writeFull(buf.Bytes()); err != nil {
-		c.logf("sendRects write: %v", err)
-		c.close()
-		return false
-	}
-	frame.timing.Sent("vnc", started)
-	return true
-}
-
 // encodeRect appends one rectangle (header + encoded body) to buf.
-func (c *client) encodeRect(buf *bytes.Buffer, enc int32, frame *frameData, pf pixelFormat, r rectangle) error {
+func (c *client) encodeRect(buf pixelWriter, enc int32, frame *frameData, pf pixelFormat, r rectangle) error {
 	var rhdr [12]byte
 	binary.BigEndian.PutUint16(rhdr[0:], uint16(r.x))
 	binary.BigEndian.PutUint16(rhdr[2:], uint16(r.y))
@@ -1458,7 +1618,9 @@ func (c *client) sendFrameUpdate(pixelEnc, curEnc int32, curData []byte, curW, c
 		total++
 	}
 
-	var buf bytes.Buffer
+	writer := c.newUpdateWriter(frame.timing)
+	defer writer.abort()
+	buf := writer.chunks
 	// RFB limits each update to 65,535 rectangles. Keep cursor, copies, and
 	// pixels in order across updates so CopyRect sources remain valid.
 	remaining := total
@@ -1482,63 +1644,71 @@ func (c *client) sendFrameUpdate(pixelEnc, curEnc int32, curData []byte, curW, c
 	startUpdate()
 	if hasCursor {
 		nextRectangle()
-		c.writeCursorRectHeader(&buf, curEnc, curW, curH, curHotX, curHotY)
+		c.writeCursorRectHeader(buf, curEnc, curW, curH, curHotX, curHotY)
 		buf.Write(curData)
 	}
 	for _, move := range frame.copies {
 		nextRectangle()
-		writeCopyRectangle(&buf, move)
+		writeCopyRectangle(buf, move)
 	}
 	for _, r := range rects {
 		nextRectangle()
-		if err := c.encodeRect(&buf, pixelEnc, frame, pf, r); err != nil {
+		if err := c.encodeRect(buf, pixelEnc, frame, pf, r); err != nil {
 			c.logf("encode rectangle: %v", err)
+			c.close()
+			return false
+		}
+		if err := buf.Err(); err != nil {
+			c.close()
+			return false
+		}
+		// Publish completed rectangles before computing the next one.
+		if err := buf.Flush(); err != nil {
 			c.close()
 			return false
 		}
 	}
 
-	var started time.Time
-	if frame.timing.Trace != nil {
-		started = time.Now()
-	}
-	if err := c.writeFull(buf.Bytes()); err != nil {
-		c.logf("sendFrameUpdate write: %v", err)
-		c.close()
-		return false
-	}
-	frame.timing.Sent("vnc", started)
-	return true
+	return writer.finish()
 }
 
 // encodeRawBody appends Raw-encoded pixels for rect r (converted to the
 // negotiated pixel format).
-func (c *client) encodeRawBody(buf *bytes.Buffer, frame *frameData, pf pixelFormat, r rectangle) {
-	sub := cropBGRA(frame.data, int(frame.width), r)
-	buf.Write(pf.convertFrame(sub))
+func (c *client) encodeRawBody(buf pixelWriter, frame *frameData, pf pixelFormat, r rectangle) {
+	stride := int(frame.width) * 4
+	for y := r.y; y < r.y+r.h; y++ {
+		row := frame.data[y*stride+r.x*4 : y*stride+(r.x+r.w)*4]
+		if _, err := buf.Write(pf.convertFrame(row)); err != nil {
+			return
+		}
+	}
 }
 
 // jpegForRect preserves device MJPEG bytes, or encodes just the requested
 // rectangle from raw BGRA at the client's negotiated (or locked) quality.
-func (c *client) jpegForRect(frame *frameData, r rectangle) ([]byte, error) {
+func (c *client) jpegForRect(frame *frameData, r rectangle) (*framebuf.Buffer, error) {
 	if frame.format == capture.FormatJPEG {
 		if frame.jpegRects != nil {
 			data, ok := frame.jpegRects[r]
 			if !ok {
 				return nil, fmt.Errorf("missing prepared JPEG rectangle")
 			}
-			return data, nil
+			return framebuf.New(data, nil), nil
 		}
 		if frame.jpegRegions != nil {
-			return frame.jpegRegions.Crop(image.Rect(r.x, r.y, r.x+r.w, r.y+r.h))
+			data, err := frame.jpegRegions.Crop(image.Rect(r.x, r.y, r.x+r.w, r.y+r.h))
+			if err != nil {
+				return nil, err
+			}
+			return framebuf.New(data, nil), nil
 		}
-		return frame.data, nil
+		return framebuf.New(frame.data, nil), nil
 	}
-	return encodeJPEG(cropBGRA(frame.data, int(frame.width), r), r.w, r.h, c.jpegQualityValue())
+	return jpegcodec.EncodeBGRARegionOwned(frame.data, int(frame.width), int(frame.height), image.Rect(r.x, r.y, r.x+r.w, r.y+r.h), c.jpegQualityValue())
 }
 
 // encodeTightBody appends either an exact Fill or a JPEG rectangle body.
-func (c *client) encodeTightBody(buf *bytes.Buffer, frame *frameData, pf pixelFormat, r rectangle) error {
+func (c *client) encodeTightBody(buf pixelWriter, frame *frameData, pf pixelFormat, r rectangle) error {
 	if color, ok := frame.tightFills[r]; ok {
 		buf.WriteByte(tightFill)
 		red, green, blue := byte(color>>16), byte(color>>8), byte(color)
@@ -1553,10 +1723,12 @@ func (c *client) encodeTightBody(buf *bytes.Buffer, frame *frameData, pf pixelFo
 		}
 		return nil
 	}
-	jpegData, err := c.jpegForRect(frame, r)
+	jpegBuffer, err := c.jpegForRect(frame, r)
 	if err != nil {
 		return err
 	}
+	defer jpegBuffer.Release()
+	jpegData := jpegBuffer.Bytes()
 	if len(jpegData) > 0x3fffff {
 		return fmt.Errorf("Tight JPEG exceeds compact length limit: %d", len(jpegData))
 	}
@@ -1569,25 +1741,26 @@ func (c *client) encodeTightBody(buf *bytes.Buffer, frame *frameData, pf pixelFo
 }
 
 // encodeJPEGBody appends a standalone JPEG (21) rectangle body for rect r.
-func (c *client) encodeJPEGBody(buf *bytes.Buffer, frame *frameData, r rectangle) error {
-	jpegData, err := c.jpegForRect(frame, r)
+func (c *client) encodeJPEGBody(buf pixelWriter, frame *frameData, r rectangle) error {
+	jpegBuffer, err := c.jpegForRect(frame, r)
 	if err != nil {
 		return err
 	}
-	buf.Write(jpegData)
+	defer jpegBuffer.Release()
+	buf.Write(jpegBuffer.Bytes())
 	return nil
 }
 
 // encodeHextileBody appends a Hextile rectangle body for rect r.
-func (c *client) encodeHextileBody(buf *bytes.Buffer, frame *frameData, pf pixelFormat, r rectangle) {
-	sub := pf.convertFrame(cropBGRA(frame.data, int(frame.width), r))
+func (c *client) encodeHextileBody(buf pixelWriter, frame *frameData, pf pixelFormat, r rectangle) {
+	sub := pf.convertRect(frame.data, int(frame.width), r)
 	buf.Write(encodeHextile(sub, r.w, r.h, pf.bpp))
 }
 
 // encodeZlibBody appends a zlib rectangle body for rect r using the persistent
 // per-connection zlib stream.
-func (c *client) encodeZlibBody(buf *bytes.Buffer, frame *frameData, pf pixelFormat, r rectangle) {
-	sub := pf.convertFrame(cropBGRA(frame.data, int(frame.width), r))
+func (c *client) encodeZlibBody(buf pixelWriter, frame *frameData, pf pixelFormat, r rectangle) {
+	sub := pf.convertRect(frame.data, int(frame.width), r)
 	if c.zlibStream == nil {
 		c.zlibStream = newZlibStream()
 	}
@@ -1600,9 +1773,8 @@ func (c *client) encodeZlibBody(buf *bytes.Buffer, frame *frameData, pf pixelFor
 
 // encodeZRLEBody appends a ZRLE rectangle body for rect r using the persistent
 // per-connection zlib stream.
-func (c *client) encodeZRLEBody(buf *bytes.Buffer, frame *frameData, pf pixelFormat, r rectangle) {
-	sub := cropBGRA(frame.data, int(frame.width), r)
-	tiles := buildZRLETiles(sub, r.w, r.h, pf)
+func (c *client) encodeZRLEBody(buf pixelWriter, frame *frameData, pf pixelFormat, r rectangle) {
+	tiles := buildZRLERegion(frame.data, int(frame.width), r, pf)
 	if c.zrleStream == nil {
 		c.zrleStream = newZlibStream()
 	}
@@ -1616,7 +1788,9 @@ func (c *client) encodeZRLEBody(buf *bytes.Buffer, frame *frameData, pf pixelFor
 // sendH264Update writes a single FramebufferUpdate carrying one full-frame
 // Open H.264 rectangle: [length][flags][data]. Returns false on write error.
 func (c *client) sendH264Update(w, h int, data []byte, flags uint32) bool {
-	var buf bytes.Buffer
+	writer := c.newUpdateWriter(videotiming.Delivery{})
+	defer writer.abort()
+	buf := writer.chunks
 
 	var hdr [4]byte
 	hdr[0] = msgFramebufferUpdate
@@ -1638,12 +1812,7 @@ func (c *client) sendH264Update(w, h int, data []byte, flags uint32) bool {
 	buf.Write(body[:])
 	buf.Write(data)
 
-	if err := c.writeFull(buf.Bytes()); err != nil {
-		c.logf("h264 update write: %v", err)
-		c.close()
-		return false
-	}
-	return true
+	return writer.finish()
 }
 
 func (c *client) handleKeyEvent(down bool, keysym uint32) {

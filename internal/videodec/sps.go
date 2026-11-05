@@ -3,9 +3,10 @@ package videodec
 import (
 	"fmt"
 	"io"
+	"math"
 )
 
-// Bounded SPS reader shared in behavior with the CoreDevice video path.
+// Bounded bit reader shared by the H.264 and HEVC SPS parsers.
 type bitReader struct {
 	data []byte
 	bit  int
@@ -36,7 +37,7 @@ func (r *bitReader) ue() uint64 {
 	return (1 << uint(n)) - 1 + r.read(n)
 }
 
-type H264Info struct{ Width, Height, Profile, Level int }
+type H264Info struct{ Width, Height, Profile, Level, Chroma, DepthLuma, DepthChroma int }
 
 func h264Signed(r *bitReader) int64 {
 	v := r.ue()
@@ -49,25 +50,25 @@ func h264Signed(r *bitReader) int64 {
 // Read enough SPS syntax to get the visible dimensions; honor crop units,
 // interlaced frames and High-profile scaling lists, with bounded network reads.
 func ParseSPS(nal []byte) (H264Info, error) {
-	var info H264Info
+	return parseH264SPS(nal, 8192)
+}
+
+// H264SPSSize reads visible geometry for source metadata, without imposing the
+// decoder's 8192-pixel coded-size limit.
+func H264SPSSize(nal []byte) (int, int, bool) {
+	info, err := parseH264SPS(nal, math.MaxInt)
+	if err != nil {
+		return 0, 0, false
+	}
+	return info.Width, info.Height, true
+}
+
+func parseH264SPS(nal []byte, maxDimension uint64) (H264Info, error) {
+	info := H264Info{Chroma: 1, DepthLuma: 8, DepthChroma: 8}
 	if len(nal) < 4 || nal[0]&128 != 0 || nal[0]&31 != 7 {
 		return info, fmt.Errorf("video: missing H.264 SPS")
 	}
-	rbsp := make([]byte, 0, len(nal))
-	zeros := 0
-	for _, b := range nal[1:] {
-		if zeros == 2 && b == 3 {
-			zeros = 0
-			continue
-		}
-		rbsp = append(rbsp, b)
-		if b == 0 {
-			zeros++
-		} else {
-			zeros = 0
-		}
-	}
-	r := bitReader{data: rbsp}
+	r := bitReader{data: unescapeSPS(nal[1:])}
 	info.Profile = int(r.read(8))
 	r.read(8)
 	info.Level = int(r.read(8))
@@ -78,13 +79,15 @@ func ParseSPS(nal []byte) (H264Info, error) {
 	switch info.Profile {
 	case 100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135:
 		chroma = r.ue()
+		info.Chroma = int(chroma)
 		if chroma > 3 {
 			return info, fmt.Errorf("video: invalid H.264 chroma format")
 		}
 		if chroma == 3 {
 			separate = r.read(1) != 0
 		}
-		if r.ue() > 6 || r.ue() > 6 {
+		info.DepthLuma, info.DepthChroma = 8+int(r.ue()), 8+int(r.ue())
+		if info.DepthLuma > 14 || info.DepthChroma > 14 {
 			return info, fmt.Errorf("video: invalid H.264 bit depth")
 		}
 		r.read(1)
@@ -144,7 +147,7 @@ func ParseSPS(nal []byte) (H264Info, error) {
 	r.ue()
 	r.read(1)
 	mbW, mbH := r.ue()+1, r.ue()+1
-	if mbW > 512 || mbH > 512 {
+	if mbW > maxDimension/16 || mbH > maxDimension/16 {
 		return info, fmt.Errorf("video: H.264 dimensions exceed limit")
 	}
 	frameOnly := r.read(1)
@@ -173,9 +176,27 @@ func ParseSPS(nal []byte) (H264Info, error) {
 	}
 	width, height := mbW*16, (2-frameOnly)*mbH*16
 	cropW, cropH := (l+rr)*x, (t+b)*y*(2-frameOnly)
-	if cropW >= width || cropH >= height || height > 8192 {
+	if cropW >= width || cropH >= height || height > maxDimension {
 		return info, fmt.Errorf("video: invalid H.264 crop/dimensions")
 	}
 	info.Width, info.Height = int(width-cropW), int(height-cropH)
 	return info, nil
+}
+
+func unescapeSPS(data []byte) []byte {
+	rbsp := make([]byte, 0, len(data))
+	zeros := 0
+	for _, b := range data {
+		if zeros == 2 && b == 3 {
+			zeros = 0
+			continue
+		}
+		rbsp = append(rbsp, b)
+		if b == 0 {
+			zeros++
+		} else {
+			zeros = 0
+		}
+	}
+	return rbsp
 }

@@ -61,7 +61,8 @@ int bk_vendor_adapter_index(UINT vendor, uint64_t luid) {
     return found;
 }
 
-HRESULT bk_vendor_device(UINT vendor, const bk_vendor_options *options, ID3D11Device **device, ID3D11DeviceContext **context) {
+static HRESULT bk_vendor_device_levels(UINT vendor, const bk_vendor_options *options,
+    ID3D11Device **device, ID3D11DeviceContext **context, int compatibility, UINT *ordinal, UINT *device_id) {
     HRESULT hr = E_FAIL;
     IDXGIFactory1 *factory = NULL;
     IDXGIAdapter1 *adapter = NULL;
@@ -75,10 +76,18 @@ HRESULT bk_vendor_device(UINT vendor, const bk_vendor_options *options, ID3D11De
         if (SUCCEEDED(hr) && desc.VendorId == vendor &&
             (!options->adapter_set || luid == options->luid) &&
             !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
-            const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0};
+            const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1};
+            UINT flags = D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+            if (compatibility) flags |= D3D11_CREATE_DEVICE_BGRA_SUPPORT;
             hr = D3D11CreateDevice((IDXGIAdapter *)adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL,
-                                   D3D11_CREATE_DEVICE_VIDEO_SUPPORT, levels, 1, D3D11_SDK_VERSION,
+                                   flags, levels, compatibility ? 2 : 1, D3D11_SDK_VERSION,
                                    device, NULL, context);
+            // System-memory encoding does not require the optional D3D11 video
+            // interfaces. Older display drivers may reject VIDEO_SUPPORT.
+            if (FAILED(hr) && compatibility)
+                hr = D3D11CreateDevice((IDXGIAdapter *)adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL,
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, 2, D3D11_SDK_VERSION,
+                    device, NULL, context);
             IDXGIAdapter1_Release(adapter);
             adapter = NULL;
             if (SUCCEEDED(hr)) {
@@ -89,6 +98,8 @@ HRESULT bk_vendor_device(UINT vendor, const bk_vendor_options *options, ID3D11De
                 if (SUCCEEDED(hr)) {
                     ID3D10Multithread_SetMultithreadProtected(multithread, TRUE);
                     ID3D10Multithread_Release(multithread);
+                    if (ordinal) *ordinal = i;
+                    if (device_id) *device_id = desc.DeviceId;
                     break;
                 }
                 ID3D11DeviceContext_Release(*context);
@@ -96,6 +107,7 @@ HRESULT bk_vendor_device(UINT vendor, const bk_vendor_options *options, ID3D11De
                 ID3D11Device_Release(*device);
                 *device = NULL;
             }
+            if (options->adapter_set) break;
         } else {
             hr = DXGI_ERROR_NOT_FOUND;
             IDXGIAdapter1_Release(adapter);
@@ -108,6 +120,15 @@ done:
     if (factory)
         IDXGIFactory1_Release(factory);
     return hr;
+}
+
+HRESULT bk_vendor_device(UINT vendor, const bk_vendor_options *options, ID3D11Device **device, ID3D11DeviceContext **context) {
+    return bk_vendor_device_levels(vendor, options, device, context, 0, NULL, NULL);
+}
+
+HRESULT bk_vendor_device_compat(UINT vendor, const bk_vendor_options *options, ID3D11Device **device,
+    ID3D11DeviceContext **context, UINT *ordinal, UINT *device_id) {
+    return bk_vendor_device_levels(vendor, options, device, context, 1, ordinal, device_id);
 }
 
 int bk_vendor_copy(const void *data, size_t size, uint8_t **output, size_t *length, char *error,
@@ -129,7 +150,7 @@ int bk_vendor_copy(const void *data, size_t size, uint8_t **output, size_t *leng
 
 // Capability queries never initialize an encoder or submit pictures.
 int bk_vendor_supports(int vendor, int codec) {
-    if (vendor < 0 || vendor > 2 || (codec != 1 && codec != 2))
+    if (vendor < 0 || vendor > 2 || (codec != 1 && codec != 2 && !(vendor == 0 && (codec == 3 || codec == 4))))
         return 0;
     HRESULT com = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     if (FAILED(com) && com != RPC_E_CHANGED_MODE)
@@ -141,28 +162,50 @@ int bk_vendor_supports(int vendor, int codec) {
     return supported;
 }
 
-// Encoding, D3D11 and COM releases stay on the owning MTA thread.
+static int bk_vendor_initialize(bk_vendor_encoder *e) {
+    e->backend = e->api->open(&e->options, e->error, sizeof(e->error));
+    if (!e->backend) return -1;
+    if (e->options.codec != 0) return 0;
+    if (e->api == &bk_qsv_compat_api)
+        return bk_qsv_compat_probe(e->backend, &e->output, &e->output_size, e->error, sizeof(e->error));
+    size_t size = (size_t)e->options.width * e->options.height * 3 / 2;
+    uint8_t *frame = malloc(size);
+    if (!frame) {
+        snprintf(e->error, sizeof(e->error), "out of memory");
+        return -1;
+    }
+    memset(frame, 16, size * 2 / 3);
+    memset(frame + size * 2 / 3, 128, size / 3);
+    int result = e->api->encode(e->backend, frame, 1, &e->output, &e->output_size, e->error, sizeof(e->error));
+    free(frame);
+    return result;
+}
+
+// Encoding, Direct3D and COM releases stay on the owning MTA thread.
 static DWORD WINAPI bk_vendor_worker(void *opaque) {
     bk_vendor_encoder *e = opaque;
     HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     e->result = -1;
     if (SUCCEEDED(hr)) {
-        e->backend = e->api->open(&e->options, e->error, sizeof(e->error));
-        if (e->backend) {
-            e->result = 0;
-            if (e->options.codec == 0) {
-                e->result = -1;
-                size_t size = (size_t)e->options.width * e->options.height * 3 / 2;
-                uint8_t *frame = malloc(size);
-                if (frame) {
-                    memset(frame, 16, size * 2 / 3);
-                    memset(frame + size * 2 / 3, 128, size / 3);
-                    e->result =
-                        e->api->encode(e->backend, frame, 1, &e->output, &e->output_size, e->error, sizeof(e->error));
-                    free(frame);
-                } else
-                    snprintf(e->error, sizeof(e->error), "out of memory");
+        e->result = bk_vendor_initialize(e);
+        if (e->result != 0 && e->api == &bk_qsv_api && e->options.codec == 0) {
+            char failures[sizeof(e->error)];
+            snprintf(failures, sizeof(failures), "modern QSV: %.150s", e->error);
+            const bk_vendor_api *fallbacks[] = {&bk_qsv_compat_api, &bk_qsv_legacy_api};
+            for (unsigned n = 0; n < sizeof(fallbacks) / sizeof(*fallbacks); ++n) {
+                if (e->backend) e->api->close(e->backend);
+                e->backend = NULL;
+                free(e->output);
+                e->output = NULL;
+                e->output_size = 0;
+                e->api = fallbacks[n];
+                e->result = bk_vendor_initialize(e);
+                if (e->result == 0) break;
+                size_t used = strlen(failures);
+                snprintf(failures + used, sizeof(failures) - used, "; %s: %.150s",
+                    n ? "system-memory QSV" : "D3D11 GPU QSV", e->error);
             }
+            if (e->result != 0) snprintf(e->error, sizeof(e->error), "%s", failures);
         }
     } else
         snprintf(e->error, sizeof(e->error), "COM initialization failed: 0x%08lx", (unsigned long)hr);
@@ -193,10 +236,10 @@ static DWORD WINAPI bk_vendor_worker(void *opaque) {
 }
 
 bk_vendor_encoder *bk_vendor_open(int vendor, int width, int height, int num, int den, int bitrate,
-                                  int codec, int adapter_set, uint64_t luid, int timing, char *error, size_t capacity) {
+                                  int codec, int adapter_set, uint64_t luid, int timing, int low_latency, char *error, size_t capacity) {
     if (vendor < 0 || vendor > 2 || width < 2 || height < 2 || width > 8192 || height > 8192 ||
         width % 2 || height % 2 || num <= 0 || den <= 0 || bitrate <= 0 || bitrate > 1000000 ||
-        (codec != 0 && codec != 1 && codec != 2)) {
+        (codec != 0 && codec != 1 && codec != 2 && !((codec == 3 || codec == 4) && vendor == 0))) {
         snprintf(error, capacity, "invalid native encoder options");
         return NULL;
     }
@@ -208,7 +251,7 @@ bk_vendor_encoder *bk_vendor_open(int vendor, int width, int height, int num, in
     const bk_vendor_api *apis[] = {&bk_nvenc_api, &bk_amf_api, &bk_qsv_api};
     e->api = apis[vendor];
     e->options = (bk_vendor_options){.width=width, .height=height, .num=num, .den=den,
-        .bitrate=bitrate, .codec=codec, .adapter_set=adapter_set, .luid=luid};
+        .bitrate=bitrate, .codec=codec, .adapter_set=adapter_set, .luid=luid, .low_latency=low_latency};
     e->options.phase = &e->phase;
     bk_vendor_phase(&e->options, "opening encoder");
     if (timing) e->options.timing = &e->timing;
@@ -233,7 +276,9 @@ bk_vendor_encoder *bk_vendor_open(int vendor, int width, int height, int num, in
 
 int bk_vendor_encode(bk_vendor_encoder *e, const uint8_t *input, size_t size, int force,
                      uint8_t **output, size_t *length, char *error, size_t capacity) {
-    if (!input || size != (size_t)e->options.width * e->options.height * 3 / 2) {
+    size_t expected = (size_t)e->options.width * e->options.height;
+    expected = e->options.codec >= 3 ? expected * 4 : expected * 3 / 2;
+    if (!input || size != expected) {
         snprintf(error, capacity, "invalid native NV12 input size");
         return -1;
     }
@@ -288,6 +333,13 @@ int bk_vendor_encode_texture(bk_vendor_encoder *e, uintptr_t handle, int rotatio
 const uint8_t *bk_vendor_probe(bk_vendor_encoder *e, size_t *size) {
     *size = e->output_size;
     return e->output;
+}
+
+int bk_vendor_legacy_qsv(bk_vendor_encoder *e) {
+    return e && e->api == &bk_qsv_legacy_api;
+}
+int bk_vendor_compat_qsv(bk_vendor_encoder *e) {
+    return e && e->api == &bk_qsv_compat_api;
 }
 
 void bk_vendor_last_timing(bk_vendor_encoder *e, bk_vendor_timing *timing) {

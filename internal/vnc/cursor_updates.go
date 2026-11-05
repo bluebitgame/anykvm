@@ -72,7 +72,7 @@ func (c *client) captureCursorState() (*capture.CursorState, bool) {
 	return cs, true
 }
 
-func (c *client) writeCursorRectHeader(buf *bytes.Buffer, enc int32, w, h, hotX, hotY uint16) {
+func (c *client) writeCursorRectHeader(buf pixelWriter, enc int32, w, h, hotX, hotY uint16) {
 	var rhdr [12]byte
 	binary.BigEndian.PutUint16(rhdr[0:], hotX)
 	binary.BigEndian.PutUint16(rhdr[2:], hotY)

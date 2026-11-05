@@ -1,6 +1,7 @@
 package vnc
 
 import (
+	"anykvm/internal/tlsconfig"
 	"crypto/tls"
 	"fmt"
 	"net"
@@ -8,6 +9,7 @@ import (
 
 	"anykvm/internal/capture"
 	"anykvm/internal/framebuf"
+	"anykvm/internal/gpuconv"
 	"anykvm/internal/jpegcodec"
 	"anykvm/internal/logging"
 	"anykvm/internal/netstats"
@@ -52,6 +54,7 @@ type HIDSender interface {
 
 // Frame is one video frame: a single format tag + shared byte buffer (single-client model)
 type Frame struct {
+	Surface     *gpuconv.Surface
 	Damage      *jpegcodec.DesktopDamage // Immutable advisory source damage; nil requires full comparison.
 	JPEGRegions *jpegcodec.RestartJPEG
 	Timing      videotiming.Delivery
@@ -94,10 +97,7 @@ func NewServer(cfg Config) *Server {
 		if err != nil {
 			s.initErr = fmt.Errorf("vnc: TLS certificate: %w", err)
 		} else {
-			s.tlsConfig = &tls.Config{
-				Certificates: []tls.Certificate{cert},
-				MinVersion:   tls.VersionTLS12,
-			}
+			s.tlsConfig = tlsconfig.New(&tls.Config{Certificates: []tls.Certificate{cert}})
 		}
 	}
 	return s
@@ -131,6 +131,7 @@ func (s *Server) PushFrame(frame Frame) {
 // PushFrameWithStop cancels backpressure when a capture session ends.
 func (s *Server) PushFrameWithStop(frame Frame, stop <-chan struct{}) {
 	fd := &frameData{
+		surface:     frame.Surface,
 		jpegRegions: frame.JPEGRegions,
 		damage:      frame.Damage,
 		timing:      frame.Timing.Enqueue(),
@@ -339,4 +340,11 @@ func (s *Server) acceptLoop() {
 		c.h264QCond = sync.NewCond(&c.stateMu)
 		go c.run()
 	}
+}
+
+// GPUPreprocessing reports the negotiated client's initialized capability.
+func (s *Server) GPUPreprocessing() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cur != nil && s.cur.gpuPreprocessing.Load()
 }

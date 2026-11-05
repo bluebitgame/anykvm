@@ -2,7 +2,11 @@
 
 package avmedia
 
-import "runtime"
+import (
+	"runtime"
+
+	"anykvm/internal/threadqos"
+)
 
 // mediaThread owns thread-affine capture APIs such as DirectShow COM objects.
 // Session's operation mutex serializes call/close; interrupt remains out of band.
@@ -16,6 +20,8 @@ func newMediaThread() *mediaThread {
 	go func() {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
+		restoreQoS := threadqos.UserInteractive()
+		defer restoreQoS()
 		defer close(t.done)
 		for job := range t.jobs {
 			job()

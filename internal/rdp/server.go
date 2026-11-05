@@ -1,6 +1,9 @@
 package rdp
 
 import (
+	"anykvm/internal/gpuconv"
+	"anykvm/internal/threadqos"
+	"anykvm/internal/tlsconfig"
 	"bytes"
 	"crypto/tls"
 	"errors"
@@ -17,12 +20,8 @@ import (
 	"anykvm/internal/clipboard"
 	"anykvm/internal/logging"
 	"anykvm/internal/netstats"
+	"anykvm/internal/videoclock"
 )
-
-// ErrHEVCUnavailable prevents accepting an HEVC option without a compatible
-// RDP capability negotiation and wire format. Existing HEVC capture/encoder
-// support alone is insufficient to send HEVC to an RDP client.
-var ErrHEVCUnavailable = errors.New("RDP HEVC output is not implemented; set rdp.codecs.hevc=false")
 
 type Config struct {
 	DriveRedirection           DriveRedirectionOptions
@@ -31,19 +30,25 @@ type Config struct {
 	Bitrate                    int
 	Codec                      string
 	AllowedCodecs              *CodecOptions
-	EnableHEVC                 bool               // Reserved, default false; true returns ErrHEVCUnavailable.
 	DisableClipboard           bool               // default false; disables sharing even with a supplied backend.
 	ClipboardOptions           *clipboard.Options // nil defaults to bidirectional sharing for every supported type.
 	DisableAutoShortcutMapping bool               // default false; disables conversion for all client platforms.
 	ProgressiveQuantization    int                // 6..15, 0 defaults to 6; larger values are coarser.
-	ProgressiveRefinement      int                // 0=complete tiles, 1..4 coarse AC FIRST bits then UPGRADE between captures.
+	ProgressiveRefinement      int                // Internal codec policy: 0=complete tiles, nonzero=FIRST50/UPGRADE75/100.
 	HID                        bridge.HIDSender
 	CursorCapture              capture.CursorCapture
 	Clipboard                  capture.Clipboard // nil selects the host platform backend.
 	// Session startup and display updates run on one worker per client, outside
 	// the protocol reader. Disconnect cleanup waits for an in-flight callback.
-	OnConnected                func(codec string)
-	OnSessionStart             func(codec string, desktop capture.DesktopSize)
+	OnConnected    func(codec string)
+	OnSessionStart func(codec string, desktop capture.DesktopSize)
+	// Result callbacks enable codec fallback. The initial callback reserves one
+	// capture consumer even on failure; retries must retain that same consumer.
+	// gpuSurface carries the initialized encoder's capture preference; an
+	// explicit false must override any environment-based GPU request.
+	OnSessionStartResult       func(codec string, desktop capture.DesktopSize, gpuSurface ...bool) error
+	GraphicsPassthrough        func() bool // capture forwards graphics; no local encoder is required
+	OnCodecFallback            func(codec string, gpuSurface ...bool) error
 	OnDesktopResize            func(desktop capture.DesktopSize) error
 	OnDisconnected, OnKeyframe func()
 }
@@ -76,16 +81,24 @@ type Server struct {
 }
 
 type client struct {
+	cpuPreprocessor                       gpuconv.FramePreparation // Published under codecMu before capture starts.
 	s                                     *Server
 	conn                                  net.Conn
 	raw                                   net.Conn
+	tlsWire                               *tlsRecordBatch
 	tlsCertificate                        *tls.Certificate
 	lifeMu                                sync.Mutex
 	sessionStarted                        bool // protected by lifeMu
 	data                                  clientData
 	writeMu                               sync.Mutex
+	graphicsTransportMu                   sync.Mutex
+	graphicsTransport                     graphicsTransportStats
+	stalls                                rdpStallTrace
+	socket                                net.Conn // original connection for kernel TCP diagnostics
 	done                                  chan struct{}
 	closeOnce                             sync.Once
+	networkResponses                      chan networkResponse // reader -> network worker; bounded, never blocks input
+	networkReady                          chan struct{}        // closed by reader once graphics activation completes
 	frames                                chan bridge.Frame
 	frameSendMu                           sync.Mutex // serializes admission against shutdown
 	framePushMu                           sync.Mutex
@@ -103,6 +116,7 @@ type client struct {
 	frameIDsWrapped                       bool                            // guarded by ackMu
 	graphicsFlow                          graphicsFlowControl             // guarded by ackMu
 	input                                 inputState
+	inputQueue                            rdpInputQueue
 	vcBuf, dvcBuf                         []byte
 	vcTotal, dvcTotal                     int
 	clipboard                             clipboardState
@@ -122,31 +136,33 @@ type client struct {
 	desktopMu                             sync.Mutex
 	desktopUpdate                         *capture.DesktopSize
 	desktopWake                           chan struct{}
+	gfxVersion, gfxFlags                  uint32
+	relayOptions                          capture.RDPGFXOptions // immutable after capability negotiation
+	relayDesktop                          atomic.Pointer[capture.RDPDesktopRequest]
+	hevcFrameAttributes                   bool
 	codec                                 displayCodec
+	codecMu                               sync.RWMutex   // startup/fallback writes versus capture frame admission
+	codecFallbacks                        []displayCodec // allowed by the confirmed capability set, in priority order
 	cursorAlpha                           bool
 	cursorLimit                           int    // immutable after Confirm Active
 	logonUser, logonDomain                string // set only after credentials are validated
 	logonSessionID                        uint32
 	longCredentials, logonNotified        bool
 	// Initialized before videoLoop starts, then owned by that goroutine.
-	graphics      graphicsLayout
-	scaledMapping bool // negotiated before the frame loop starts
+	graphics        graphicsLayout
+	presentation    videoclock.UTCClock // video worker owns the source playback timeline
+	refinementClock graphicsRefinementClock
+	scaledMapping   bool // negotiated before the frame loop starts
 }
 
 func NewServer(cfg Config) (*Server, error) {
 	if err := cfg.DriveRedirection.Validate(); err != nil {
 		return nil, err
 	}
-	if cfg.EnableHEVC {
-		return nil, ErrHEVCUnavailable
-	}
 	if cfg.AllowedCodecs != nil {
 		options := *cfg.AllowedCodecs
 		if err := options.Validate(); err != nil {
 			return nil, err
-		}
-		if options.HEVC {
-			return nil, ErrHEVCUnavailable
 		}
 		cfg.AllowedCodecs = &options
 	}
@@ -159,8 +175,7 @@ func NewServer(cfg Config) (*Server, error) {
 	if cfg.TLSConfig == nil || len(cfg.TLSConfig.Certificates) == 0 {
 		return nil, errors.New("RDP requires a TLS certificate")
 	}
-	cfg.TLSConfig = cfg.TLSConfig.Clone()
-	cfg.TLSConfig.MinVersion = tls.VersionTLS12
+	cfg.TLSConfig = tlsconfig.New(cfg.TLSConfig)
 	if cfg.Bitrate < 0 || cfg.Bitrate > 1000000 {
 		return nil, errors.New("invalid RDP bitrate")
 	}
@@ -177,9 +192,9 @@ func NewServer(cfg Config) (*Server, error) {
 		cfg.Codec = "auto"
 	}
 	switch cfg.Codec {
-	case "auto", "h264", "clearcodec", "planar", "progressive":
+	case "auto", "hevc444", "hevc", "h264", "clearcodec", "planar", "progressive":
 	default:
-		return nil, errors.New("RDP codec must be auto, h264, clearcodec, planar, or progressive")
+		return nil, errors.New("RDP codec must be auto, hevc444, hevc, h264, clearcodec, planar, or progressive")
 	}
 	options := clipboard.DefaultOptions()
 	if cfg.ClipboardOptions != nil {
@@ -285,8 +300,10 @@ func (s *Server) accept(l net.Listener) {
 			return
 		}
 		c := &client{s: s, raw: conn, done: make(chan struct{}), frames: make(chan bridge.Frame, 1), ack: make(chan struct{}, 1)}
-		c.raw = netstats.WrapConn(conn)
-		c.conn = tls.Server(c.raw, nlaTLSConfig(s.cfg.TLSConfig, &c.tlsCertificate))
+		c.socket = conn
+		c.raw = &rdpTraceConn{Conn: netstats.WrapConn(conn), trace: &c.stalls}
+		c.tlsWire = &tlsRecordBatch{Conn: c.raw}
+		c.conn = tls.Server(c.tlsWire, nlaTLSConfig(s.cfg.TLSConfig, &c.tlsCertificate))
 		s.mu.Lock()
 		if s.closed || len(s.clients) >= 8 {
 			s.mu.Unlock()
@@ -299,6 +316,8 @@ func (s *Server) accept(l net.Listener) {
 		go func() {
 			defer s.wg.Done()
 			defer c.close()
+			c.startInputWorker()
+			c.startStallTrace()
 			if err := c.run(); err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
 				select {
 				case <-c.done:
@@ -357,8 +376,17 @@ func (s *Server) PushFrameWithStop(f bridge.Frame, stop <-chan struct{}) {
 	s.mu.Lock()
 	c := s.active
 	s.mu.Unlock()
-	if c == nil || len(f.Data) > 64<<20 || (f.Surface != nil && (f.Buffer == nil || c.codec != codecProgressive)) {
+	if c == nil || len(f.Data) > 64<<20 {
 		return
+	}
+	if f.Surface != nil {
+		c.codecMu.RLock()
+		accept := f.Buffer != nil && (c.codec == codecProgressive ||
+			((c.codec == codecPlanar || c.codec == codecClear) && c.cpuPreprocessor != nil))
+		c.codecMu.RUnlock()
+		if !accept {
+			return
+		}
 	}
 	select {
 	case <-c.done:
@@ -428,7 +456,6 @@ func (c *client) close() {
 		c.conn.Close()
 		c.closeDrives()
 		c.frameSendMu.Lock()
-		defer c.frameSendMu.Unlock()
 		c.framePushMu.Lock()
 		if c.lastSource != nil {
 			c.lastSource.Release()
@@ -444,8 +471,12 @@ func (c *client) close() {
 		}
 	drained:
 		c.framePushMu.Unlock()
+		// Producers waiting for frameSendMu must be able to observe done and
+		// exit before a capture callback holding lifeMu waits for them to stop.
+		c.frameSendMu.Unlock()
 		c.lifeMu.Lock()
 		defer c.lifeMu.Unlock()
+		c.stopInputWorker()
 		c.input.release()
 		c.s.mu.Lock()
 		wasActive := c.s.active == c
@@ -463,6 +494,11 @@ func (c *client) close() {
 func (c *client) write(p []byte) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	return c.writeLocked(p)
+}
+
+// Caller holds writeMu, including when timestamping a network RTT probe.
+func (c *client) writeLocked(p []byte) error {
 	if err := c.conn.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		return err
 	}
@@ -480,16 +516,44 @@ func (c *client) write(p []byte) error {
 }
 
 func (c *client) sendMCS(ch uint16, p []byte) error {
-	if len(p) > 32767 {
-		return errors.New("MCS packet too large")
+	packet, err := mcsPacket(ch, p)
+	if err != nil {
+		return err
 	}
-	h := []byte{2, 0xf0, 0x80, 0x68, 0, 0, 0, 0, 0x70}
-	be.PutUint16(h[4:], serverChannel-1001)
-	be.PutUint16(h[6:], ch)
-	return c.write(tpkt(join(h, perLength(len(p)), p)))
+	return c.write(packet)
+}
+
+func mcsPacket(ch uint16, p []byte) ([]byte, error) {
+	return appendMCSPacket(nil, ch, p)
+}
+
+// Append complete TPKTs so several protocol packets can share one TLS write.
+func appendMCSPacket(dst []byte, ch uint16, p []byte) ([]byte, error) {
+	dst, err := appendMCSPacketHeader(dst, ch, len(p))
+	if err != nil {
+		return nil, err
+	}
+	return append(dst, p...), nil
+}
+
+// Append transport headers for a payload that the caller fills directly.
+func appendMCSPacketHeader(dst []byte, ch uint16, size int) ([]byte, error) {
+	if size < 0 || size > 32767 {
+		return nil, errors.New("MCS packet too large")
+	}
+	start := len(dst)
+	dst = append(dst, 3, 0, 0, 0, 2, 0xf0, 0x80, 0x68, 0, 0, 0, 0, 0x70)
+	be.PutUint16(dst[start+8:], serverChannel-1001)
+	be.PutUint16(dst[start+10:], ch)
+	dst = append(dst, perLength(size)...)
+	be.PutUint16(dst[start+2:], uint16(len(dst)-start+size))
+	return dst, nil
 }
 
 func (c *client) run() (err error) {
+	restoreQoS := threadqos.UserInteractive()
+	defer restoreQoS()
+
 	stage := "X.224 negotiation"
 	defer func() {
 		if err != nil {
@@ -538,6 +602,7 @@ func (c *client) run() (err error) {
 		return errors.New("TLS or NLA RDP security required")
 	}
 	le.PutUint32(response[11:], selected)
+	response[8] = 0x03 // EXTENDED_CLIENT_DATA_SUPPORTED | DYNVC_GFX_PROTOCOL_SUPPORTED.
 	if _, err := c.raw.Write(tpkt(response)); err != nil {
 		return err
 	}
@@ -598,20 +663,23 @@ func (c *client) run() (err error) {
 		default:
 			stage = "MCS channel setup"
 		}
+		c.stalls.reading()
 		p, fast, err = readPacket(c.conn)
 		if err != nil {
 			return err
 		}
 		if fast {
 			stage = "fast-path input"
+			c.stalls.handling(stage)
 			if !c.activated {
 				return errors.New("input before session activation")
 			}
-			if err := c.input.fast(p); err != nil {
+			if err := c.queueInput(p, true); err != nil {
 				return err
 			}
 			continue
 		}
+		c.stalls.handling("MCS dispatch")
 		if len(p) < 4 || p[0] != 2 || p[1] != 0xf0 || p[2] != 0x80 {
 			return errProtocol
 		}
@@ -636,7 +704,7 @@ func (c *client) run() (err error) {
 				return errProtocol
 			}
 			ch := be.Uint16(p[6:])
-			if ch != userChannel && ch != ioChannel && (ch < 1004 || int(ch-1004) >= len(c.data.channels)) {
+			if ch != userChannel && ch != ioChannel && (c.data.message == 0 || ch != c.data.message) && (ch < 1004 || int(ch-1004) >= len(c.data.channels)) {
 				return errProtocol
 			}
 			joined[ch] = true
@@ -676,32 +744,36 @@ func (c *client) run() (err error) {
 				c.logonSessionID = c.s.nextSessionID.Add(1)
 				authenticated = true
 				logging.Infof("rdp: %s: Client Info accepted (NLA=%t)", c.conn.RemoteAddr(), nlaAuthenticated)
-				stage = "licensing completion"
-				license := join([]byte{0x80, 0, 0, 0, 0xff, 3, 16, 0}, u32(7), u32(2), u16(4), u16(0))
-				if err := c.sendMCS(ioChannel, license); err != nil {
+				stage = "network detection/licensing completion"
+				if err := c.startNetworkDetection(joined[c.data.message]); err != nil {
 					return err
 				}
-				stage = "Demand Active"
-				if err := c.sendMCS(ioChannel, demandActive(c.data.width, c.data.height)); err != nil {
+			} else if c.data.message != 0 && ch == c.data.message {
+				stage = "network detection"
+				if err := c.handleNetworkResponse(payload); err != nil {
 					return err
 				}
 			} else if ch == ioChannel {
 				stage = "share-control/activation"
+				c.stalls.handling(stage)
 				if err := c.handleShare(payload); err != nil {
 					return err
 				}
 			} else if ch == c.data.clipboard && c.s.cfg.Clipboard != nil {
 				stage = "CLIPRDR"
+				c.stalls.handling(stage)
 				if err := c.handleClipboardVC(payload); err != nil {
 					return err
 				}
 			} else if ch == c.data.drives && c.s.cfg.DriveRedirection.Permissions != 0 {
 				stage = "RDPDR"
+				c.stalls.handling(stage)
 				if err := c.handleDriveVC(payload); err != nil {
 					return err
 				}
 			} else if ch == c.data.audio {
 				stage = "RDPSND"
+				c.stalls.handling(stage)
 				if err := c.handleAudioVC(payload); err != nil {
 					if !errors.Is(err, errProtocol) {
 						return err
@@ -711,6 +783,7 @@ func (c *client) run() (err error) {
 				}
 			} else if ch == c.data.dvc {
 				stage = "DRDYNVC/RDPGFX"
+				c.stalls.handling(stage)
 				created, opened := c.gfxCreated, c.gfxOpen
 				if err := c.handleVC(payload); err != nil {
 					return err
@@ -802,7 +875,7 @@ func (c *client) handleShare(p []byte) error {
 				}
 			case 28:
 				if c.ready {
-					if err := c.input.slow(body); err != nil {
+					if err := c.queueInput(body, false); err != nil {
 						return err
 					}
 				}
@@ -852,6 +925,9 @@ func (c *client) activate() error {
 	if c.pendingDesktop != nil {
 		size = *c.pendingDesktop
 	}
+	if c.relayDesktop.Load() == nil {
+		c.relayDesktop.Store(&capture.RDPDesktopRequest{Size: size, CoreDisplay: c.data.coreDisplay, MonitorAttributes: c.data.monitorAttributes})
+	}
 	c.data.width, c.data.height, c.data.scalePercent = size.Width, size.Height, size.ScalePercent
 	c.setOutputSize(size.Width, size.Height)
 	c.pendingDesktop = nil
@@ -866,6 +942,9 @@ func (c *client) activate() error {
 	}
 	c.desktopWake = make(chan struct{}, 1)
 	c.ready = true
+	if c.networkReady != nil {
+		close(c.networkReady)
+	}
 	if err := c.startClipboard(); err != nil {
 		return err
 	}
@@ -878,14 +957,6 @@ func (c *client) activate() error {
 	go func() {
 		defer c.s.wg.Done()
 		c.desktopLoop(size)
-	}()
-	c.s.wg.Add(1)
-	go func() {
-		defer c.s.wg.Done()
-		if err := c.videoLoop(); err != nil {
-			logging.Infof("rdp: video: %v", err)
-			c.close()
-		}
 	}()
 	if c.s.cfg.CursorCapture != nil {
 		c.s.wg.Add(1)

@@ -1,6 +1,7 @@
 package gamestream
 
 import (
+	"anykvm/internal/threadqos"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -84,7 +85,7 @@ func (q *inputQueue) enqueue(p []byte) error {
 	return nil
 }
 func (q *inputQueue) run(ctx context.Context, handle func([]byte) error) {
-	restorePriority := prioritizeInputThread()
+	restorePriority := threadqos.UserInteractive()
 	defer restorePriority()
 	var maxWait, maxDispatch time.Duration
 	for {

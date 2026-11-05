@@ -24,6 +24,7 @@ import (
 )
 
 type streamOptions struct {
+	Chroma444                         bool
 	Codec                             string
 	Width, Height, FPS, Bitrate       int
 	PacketSize, MinFEC, AudioDuration int
@@ -64,6 +65,9 @@ type streamSession struct {
 func (x *streamSession) logVideoEncoder(codec, encoder string) {
 	if codec == "" {
 		codec = "h264"
+	}
+	if x.options.Chroma444 {
+		codec += "444"
 	}
 	if codec != x.loggedVideoCodec || encoder != x.loggedVideoEncoder {
 		logging.Infof("gamestream: video codec=%s encoder=%q", codec, encoder)
@@ -255,7 +259,7 @@ func (x *streamSession) play() error {
 	x.input.mu.Lock()
 	x.input.active = true
 	x.input.mu.Unlock()
-	if err := x.server.cfg.OnStreamStart(x.machine, capture.VideoStreamOptions{H264Profile: x.server.cfg.H264Profile, DisableLowLatencyRateControl: x.server.cfg.DisableLowLatencyRateControl, Codec: x.options.Codec, Width: x.options.Width, Height: x.options.Height, FPS: x.options.FPS, Bitrate: x.options.Bitrate}); err != nil {
+	if err := x.server.cfg.OnStreamStart(x.machine, capture.VideoStreamOptions{Chroma444: x.options.Chroma444, H264Profile: x.server.cfg.H264Profile, DisableLowLatencyRateControl: x.server.cfg.DisableLowLatencyRateControl, Codec: x.options.Codec, Width: x.options.Width, Height: x.options.Height, FPS: x.options.FPS, Bitrate: x.options.Bitrate}); err != nil {
 		x.stop("capture start failed")
 		return err
 	}

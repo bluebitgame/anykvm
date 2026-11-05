@@ -309,10 +309,25 @@ func TestJPEGRequestSurvivesUnchangedFrame(t *testing.T) {
 	unchanged.buffer = owned
 	c.offerFrame(&unchanged)
 	owned.Release()
+	// Processing now retains this immutable frame as the next comparison
+	// baseline. Observe the restored request instead of waiting for its release.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		c.stateMu.Lock()
+		idle := !c.hasLatest && c.pendingReq
+		c.stateMu.Unlock()
+		if idle {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("unchanged frame was not processed")
+		}
+		time.Sleep(time.Millisecond)
+	}
 	select {
 	case <-processed:
-	case <-time.After(2 * time.Second):
-		t.Fatal("unchanged frame was not processed")
+		t.Fatal("comparison baseline was released early")
+	default:
 	}
 	// No further request: the earlier incremental request must still be armed.
 	changed := *frame
@@ -321,5 +336,10 @@ func TestJPEGRequestSurvivesUnchangedFrame(t *testing.T) {
 	c.offerFrame(&changed)
 	if got := readRect(); got != (rectangle{64, 0, 64, 64}) {
 		t.Fatalf("update after idle: %+v", got)
+	}
+	select {
+	case <-processed:
+	case <-time.After(time.Second):
+		t.Fatal("replaced baseline was not released")
 	}
 }

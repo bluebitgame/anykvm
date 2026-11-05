@@ -192,6 +192,9 @@ groupshared float rows[64];
 groupshared float transformed[64];
 [numthreads(8,8,1)]
 void inverseDCT(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
+    // Entropy validation stays on the GPU. This uniform test precedes every
+    // shared-memory barrier, so an invalid stream cannot expose stale blocks.
+    if (decodeStatus.Load(0) != 0) return;
     uint block = group.x + group.y * (meta(6)*meta(8));
     uint within = group.x % meta(8), component = 0;
     if (meta(14) == 3) {
@@ -246,6 +249,7 @@ uint quantize(float value) { return uint(clamp(floor(value+0.5),0.0,255.0)); }
 // Each thread owns a complete 32-bit word; no adjacent-byte UAV write races.
 [numthreads(64,1,1)]
 void packNV12(uint3 thread : SV_DispatchThreadID) {
+    if (decodeStatus.Load(0) != 0) return;
     uint width=meta(2),height=meta(3),bytes=width*height*3/2, offset=(thread.x+thread.y*16384)*4;
     if (offset >= bytes) return;
     uint packed = 0, lumaBytes = width * height;

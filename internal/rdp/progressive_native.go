@@ -1,9 +1,11 @@
-//go:build cgo && (darwin || linux || windows)
+//go:build cgo
 
 package rdp
 
 /*
 #cgo CFLAGS: -O3
+#cgo !windows CFLAGS: -pthread
+#cgo !windows LDFLAGS: -pthread
 #cgo amd64 CFLAGS: -march=x86-64
 #include "progressive_native.h"
 */
@@ -28,7 +30,7 @@ type cProgressive struct {
 
 func newNativeProgressive(mode string, quantization int) (nativeProgressiveCodec, error) {
 	codec, err := newSerialNativeProgressive(mode, quantization)
-	if err != nil || mode == "native-scalar" {
+	if err != nil || progressiveCPUModes[mode] == progressiveScalar {
 		return codec, err
 	}
 	quantization, _ = normalizeProgressiveQuantization(quantization)
@@ -46,7 +48,11 @@ func newSerialNativeProgressive(mode string, quantization int) (nativeProgressiv
 	if err != nil {
 		return nil, err
 	}
-	if (mode == "native-sse2" || mode == "native-avx2") && runtime.GOARCH != "amd64" {
+	selection, ok := progressiveCPUModes[mode]
+	if !ok {
+		return nil, fmt.Errorf("invalid native Progressive backend %q", mode)
+	}
+	if selection.requiresAMD64() && runtime.GOARCH != "amd64" {
 		return nil, fmt.Errorf("%w: %s requires AMD64", errProgressiveSIMDUnavailable, mode)
 	}
 	var message [512]C.char
@@ -59,13 +65,21 @@ func newSerialNativeProgressive(mode string, quantization int) (nativeProgressiv
 		return nil, fmt.Errorf("native Progressive: invalid quantization %d", quantization)
 	}
 	forced := C.int(-1)
-	switch mode {
-	case "native-scalar":
+	switch selection {
+	case progressiveScalar:
 		forced = C.ANYKVM_RFX_SIMD_SCALAR
-	case "native-sse2":
+	case progressiveSSE2:
 		forced = C.ANYKVM_RFX_SIMD_BASELINE
-	case "native-avx2":
+	case progressiveSSSE3:
+		forced = C.ANYKVM_RFX_SIMD_SSSE3
+	case progressiveSSE41:
+		forced = C.ANYKVM_RFX_SIMD_SSE41
+	case progressiveAVX:
+		forced = C.ANYKVM_RFX_SIMD_SSE42
+	case progressiveAVX2:
 		forced = C.ANYKVM_RFX_SIMD_AVX2
+	case progressiveAVX512:
+		forced = C.ANYKVM_RFX_SIMD_AVX512
 	}
 	if forced >= 0 && C.bk_rfx_set_simd(ptr, forced) == 0 {
 		C.bk_rfx_close(ptr)
@@ -87,15 +101,19 @@ func (e *cProgressive) encode(pixels []byte, w, h int, rects []bitmapRect, frame
 	return e.encodePass(pixels, w, h, rects, frame, first, format, 0, false, nil)
 }
 
-func (e *cProgressive) encodePass(pixels []byte, w, h int, rects []bitmapRect, frame uint32, first bool, format progressivePixelFormat, extraBits int, upgrade bool, cache []int32) ([]byte, error) {
+func (e *cProgressive) encodePass(pixels []byte, w, h int, rects []bitmapRect, frame uint32, first bool, format progressivePixelFormat, extraBits int, upgrade bool, cache []int16) ([]byte, error) {
 	return e.run(pixels, w, h, rects, frame, first, format, extraBits, upgrade, cache, false)
 }
 
-func (e *cProgressive) encodeTiles(pixels []byte, w, h int, rects []bitmapRect, format progressivePixelFormat, extraBits int, upgrade bool, cache []int32) ([]byte, error) {
+func (e *cProgressive) encodeTiles(pixels []byte, w, h int, rects []bitmapRect, format progressivePixelFormat, extraBits int, upgrade bool, cache []int16) ([]byte, error) {
 	return e.run(pixels, w, h, rects, 0, false, format, extraBits, upgrade, cache, true)
 }
 
-func (e *cProgressive) run(pixels []byte, w, h int, rects []bitmapRect, frame uint32, first bool, format progressivePixelFormat, extraBits int, upgrade bool, cache []int32, tilesOnly bool) ([]byte, error) {
+func (*cProgressive) frameTiles() {}
+
+func (*cProgressive) frameTileBatchSize() int { return progressiveBatchTiles }
+
+func (e *cProgressive) run(pixels []byte, w, h int, rects []bitmapRect, frame uint32, first bool, format progressivePixelFormat, extraBits int, upgrade bool, cache []int16, tilesOnly bool) ([]byte, error) {
 	for i, r := range rects {
 		e.rects[i] = C.anykvm_rfx_rect{x: C.uint16_t(r.x), y: C.uint16_t(r.y), width: C.uint16_t(r.w), height: C.uint16_t(r.h)}
 	}
@@ -106,14 +124,14 @@ func (e *cProgressive) run(pixels []byte, w, h int, rects []bitmapRect, frame ui
 	// Input is consumed synchronously; C retains no Go pointers. Output belongs
 	// to this context and must be copied before another encode or close.
 	var input *C.uint8_t
-	var coefficients *C.int32_t
+	var coefficients *C.int16_t
 	pass := C.int(C.ANYKVM_RFX_SIMPLE)
 	if len(pixels) != 0 {
 		input = (*C.uint8_t)(unsafe.Pointer(&pixels[0]))
 	}
 	if extraBits != 0 {
 		pass = C.ANYKVM_RFX_FIRST
-		coefficients = (*C.int32_t)(unsafe.Pointer(&cache[0]))
+		coefficients = (*C.int16_t)(unsafe.Pointer(&cache[0]))
 	}
 	if upgrade {
 		pass = C.ANYKVM_RFX_UPGRADE
@@ -160,11 +178,11 @@ func (e *cProgressive) encodePackets(work progressiveTileWork) {
 		}
 		e.ends[i] = C.size_t(count)
 	}
-	var coefficients *C.int32_t
+	var coefficients *C.int16_t
 	pass := C.int(C.ANYKVM_RFX_SIMPLE)
 	if work.bits != 0 {
 		pass = C.ANYKVM_RFX_FIRST
-		coefficients = (*C.int32_t)(unsafe.Pointer(&work.cache[0]))
+		coefficients = (*C.int16_t)(unsafe.Pointer(&work.cache[0]))
 	}
 	initial := C.int(0)
 	if work.first {

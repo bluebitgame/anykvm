@@ -6,6 +6,7 @@ import (
 	"os"
 	"time"
 
+	"anykvm/internal/gpuconv"
 	"anykvm/internal/logging"
 )
 
@@ -76,13 +77,14 @@ func normalizeProgressiveQuantization(value int) (int, error) {
 
 type progressiveEncoder struct {
 	native          nativeProgressiveCodec
+	planner         *gpuProgressiveCodec
 	required        bool
 	first           bool
 	w, h            int
 	closed          bool
 	quantization    int
 	refineBits      int
-	coefficients    []int32
+	coefficients    []int16
 	pending         []bool
 	stages          []uint8 // 1=FIRST 50%, 2=UPGRADE 75%; zero means complete/invalid
 	refineCursor    int
@@ -91,32 +93,135 @@ type progressiveEncoder struct {
 }
 
 func newProgressiveEncoder(quantization int) (*progressiveEncoder, error) {
+	e, err := openProgressiveEncoderPolicy(quantization, os.Getenv("ANYKVM_RDP_PROGRESSIVE_BACKEND"), gpuconv.ProgressiveEncodingEnabled(), newGPUProgressive, newNativeProgressive)
+	if err == nil {
+		if _, gpu := e.native.(*gpuProgressiveCodec); !gpu {
+			codec := e.native
+			if codec == nil {
+				codec = &goProgressiveTileCodec{quantization: e.quantization}
+			}
+			var stream progressiveCPUStream
+			var planErr error
+			if os.Getenv("ANYKVM_RDP_CPU_STREAM") != "0" {
+				stream, planErr = newProgressiveCPUStream(codec, e.quantization)
+			}
+			if planErr != nil {
+				logging.Infof("rdp: native CPU stream unavailable: %v", planErr)
+			}
+			planned, planErr := newCPUPreparedProgressiveMode(codec, e.quantization, stream == nil)
+			if planErr == nil {
+				e.planner = planned.(*gpuProgressiveCodec)
+				compute := e.planner.compute.(*cpuPreparedCompute)
+				compute.stream = stream
+				if stream != nil {
+					logging.Infof("rdp: native CPU stream enabled")
+					if gpuconv.CPUPreprocessingEnabled() {
+						compute.nativePreprocessor, planErr = newNativeGPUPreprocessor(stream, e.quantization)
+						if planErr != nil {
+							logging.Infof("rdp: native GPU preprocessing unavailable: %v", planErr)
+						}
+					}
+				}
+
+			} else {
+				logging.Infof("rdp: shared CPU tile planner unavailable: %v", planErr)
+			}
+		}
+	}
+	return e, err
+}
+
+// progressiveCPU identifies a CPU selection independently of the native C ABI.
+type progressiveCPU uint8
+
+const (
+	progressiveAuto progressiveCPU = iota
+	progressiveNative
+	progressiveScalar
+	progressiveSSE2
+	progressiveSSSE3
+	progressiveSSE41
+	progressiveAVX
+	progressiveAVX2
+	progressiveAVX512
+)
+
+var progressiveCPUModes = map[string]progressiveCPU{
+	"": progressiveAuto, "auto": progressiveAuto, "native": progressiveNative,
+	"native-scalar": progressiveScalar, "native-sse2": progressiveSSE2,
+	"native-ssse3": progressiveSSSE3, "native-sse41": progressiveSSE41,
+	"native-sse42": progressiveAVX, "native-avx": progressiveAVX,
+	"native-avx2": progressiveAVX2, "native-avx512": progressiveAVX512,
+}
+
+func (m progressiveCPU) requiresAMD64() bool {
+	return m != progressiveAuto && m != progressiveNative && m != progressiveScalar
+}
+
+type progressiveFactory func(string, int) (nativeProgressiveCodec, error)
+
+func openProgressiveEncoder(quantization int, mode string, gpu, cpu progressiveFactory) (*progressiveEncoder, error) {
+	return openProgressiveEncoderPolicy(quantization, mode, true, gpu, cpu)
+}
+
+func openProgressiveEncoderPolicy(quantization int, mode string, allowGPU bool, gpu, cpu progressiveFactory) (*progressiveEncoder, error) {
 	quantization, err := normalizeProgressiveQuantization(quantization)
 	if err != nil {
 		return nil, err
 	}
 	e := &progressiveEncoder{first: true, quantization: quantization}
-	mode := os.Getenv("ANYKVM_RDP_PROGRESSIVE_BACKEND")
-	if mode == "gpu" || mode == "vulkan" || mode == "d3d11" {
-		e.required = true
-		e.native, err = newGPUProgressive(mode, quantization)
-		return e, err
+	if mode == "gpu" || mode == "vulkan" || mode == "d3d11" || mode == "metal" {
+		if !allowGPU {
+			// An explicit configuration disable takes precedence over the
+			// diagnostic environment override, retaining automatic CPU fallback.
+			mode = "auto"
+		} else {
+			e.required = true
+			e.native, err = gpu(mode, quantization)
+			return e, err
+		}
 	}
 	if mode == "go" {
 		return e, nil
 	}
-	if mode != "" && mode != "auto" && mode != "native" && mode != "native-scalar" && mode != "native-sse2" && mode != "native-avx2" {
+	selection, ok := progressiveCPUModes[mode]
+	if !ok {
 		return nil, fmt.Errorf("invalid ANYKVM_RDP_PROGRESSIVE_BACKEND %q", mode)
 	}
-	e.required = mode == "native" || mode == "native-scalar" || mode == "native-sse2" || mode == "native-avx2"
-	e.native, err = newNativeProgressive(mode, quantization)
+	if allowGPU && selection == progressiveAuto {
+		e.native, err = gpu("gpu", quantization)
+		if err == nil {
+			// Fallback happens before capture starts. Once GPU pixels and
+			// FIRST coefficients are resident, a CPU retry cannot read them.
+			e.required = true
+			return e, nil
+		}
+		logging.Infof("rdp: Progressive GPU initialization unavailable, using CPU: %v", err)
+	}
+	e.required = selection != progressiveAuto
+	e.native, err = cpu(mode, quantization)
 	if err != nil && e.required {
 		return nil, err
 	}
 	return e, nil
 }
 
+func (e *progressiveEncoder) gpuSurface() bool {
+	if e == nil {
+		return false
+	}
+	if e.planner != nil {
+		capable, _ := e.planner.compute.(interface{ SupportsSurface() bool })
+		return capable != nil && capable.SupportsSurface()
+	}
+	_, gpu := e.native.(*gpuProgressiveCodec)
+	return gpu
+}
+
 func (e *progressiveEncoder) backend() string {
+	if e.planner != nil {
+		return e.planner.name()
+	}
 	if e.native != nil {
 		return e.native.name()
 	}
@@ -124,6 +229,11 @@ func (e *progressiveEncoder) backend() string {
 }
 
 func (e *progressiveEncoder) close() {
+	if e.planner != nil {
+		e.planner.close()
+		e.planner = nil
+		e.native = nil
+	}
 	if e.native != nil {
 		e.native.close()
 		e.native = nil
@@ -207,18 +317,46 @@ func (e *progressiveEncoder) encodePrepared(pixels []byte, w, h int, rects []bit
 // commits after all workers have finished writing their disjoint cache entries.
 // A failed, unsent window can be recomputed without changing FIRST ordering.
 func (e *progressiveEncoder) encodeWindow(pixels []byte, w, h int, rects []bitmapRect, frame uint32, format progressivePixelFormat) ([][]byte, error) {
+	return e.encodeWindowPrepared(pixels, w, h, rects, frame, format, false)
+}
+
+func (e *progressiveEncoder) encodeSurfaceWindow(w, h int, rects []bitmapRect, frame uint32) ([][]byte, error) {
+	g, ok := e.native.(*gpuProgressiveCodec)
+	if !ok || !g.surfaceActive || g.surfaceW != w || g.surfaceH != h {
+		return nil, errors.New("no prepared Progressive GPU surface")
+	}
+	return e.encodeWindowPrepared(nil, w, h, rects, frame, progressiveBGRA, true)
+}
+
+func (e *progressiveEncoder) encodeWindowPrepared(pixels []byte, w, h int, rects []bitmapRect, frame uint32, format progressivePixelFormat, surface bool) ([][]byte, error) {
 	if e.closed {
 		return nil, errors.New("Progressive encoder closed")
 	}
 	if len(rects) == 0 {
 		return nil, nil
 	}
-	if len(rects) > progressiveWindowTiles {
+	if len(rects) > progressiveWindowTiles && !e.gpuTileCompute() {
 		return nil, errors.New("Progressive window exceeds rectangle limit")
 	}
-	if pool, ok := e.native.(*parallelProgressive); ok {
-		if w < 1 || h < 1 || w > 8192 || h > 8192 {
+	if g, ok := e.native.(*gpuProgressiveCodec); ok && !surface {
+		g.surfaceActive = false
+	}
+	var pool interface {
+		encodeBatches([]byte, int, int, []bitmapRect, uint32, bool, progressivePixelFormat, int, []int16) ([][]byte, error)
+	}
+	if native, ok := e.native.(*parallelProgressive); ok {
+		pool = native
+	} else if g, ok := e.native.(*gpuProgressiveCodec); ok {
+		pool = g
+	}
+	if pool != nil {
+		if w < 1 || h < 1 || w > 8192 || h > 8192 || (!surface && len(pixels) != progressivePixelBytes(w, h, format)) {
 			return nil, errors.New("invalid Progressive frame")
+		}
+		for _, r := range rects {
+			if r.x < 0 || r.y < 0 || r.w < 1 || r.h < 1 || r.x%64 != 0 || r.y%64 != 0 || r.w > 128 || r.h > 128 || r.x+r.w > w || r.y+r.h > h {
+				return nil, errors.New("invalid Progressive rectangle")
+			}
 		}
 		if w != e.w || h != e.h {
 			e.first, e.w, e.h = true, w, h
@@ -247,13 +385,19 @@ func (e *progressiveEncoder) encodeWindow(pixels []byte, w, h int, rects []bitma
 			return nil, err
 		}
 		logging.Infof("rdp: Progressive window failed, switching to Go: %v", err)
-		pool.close()
+		e.native.close()
 		e.native = nil
 	}
 	var output [][]byte
 	for i := 0; i < len(rects); {
 		end := progressiveBatchEnd(rects, i)
-		data, err := e.encodeFormat(pixels, w, h, rects[i:end], frame, format)
+		var data []byte
+		var err error
+		if surface {
+			data, err = e.encodeSurface(w, h, rects[i:end], frame)
+		} else {
+			data, err = e.encodeFormat(pixels, w, h, rects[i:end], frame, format)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -261,4 +405,9 @@ func (e *progressiveEncoder) encodeWindow(pixels []byte, w, h int, rects []bitma
 		i = end
 	}
 	return output, nil
+}
+
+func (e *progressiveEncoder) gpuTileCompute() bool {
+	_, ok := e.native.(*gpuProgressiveCodec)
+	return ok
 }

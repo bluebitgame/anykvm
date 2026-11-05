@@ -153,11 +153,23 @@ func (d *DMABUFEncoder) Repeat() (*Frame, error) {
 		if !ok {
 			return nil, fmt.Errorf("video encoder has no cached GPU input")
 		}
-		data, err := e.EncodeLast(true)
+		var buffer *framebuf.Buffer
+		var err error
+		if owned, ok := d.encoder.(interface {
+			EncodeLastOwned(bool) (*framebuf.Buffer, error)
+		}); ok {
+			buffer, err = owned.EncodeLastOwned(true)
+		} else {
+			var data []byte
+			data, err = e.EncodeLast(true)
+			if err == nil {
+				buffer = framebuf.New(data, nil)
+			}
+		}
 		if err != nil {
 			return nil, err
 		}
-		out.Buffer = framebuf.New(data, nil)
+		out.Buffer = buffer
 		out.Data = out.Buffer.Bytes()
 	default:
 		out.Buffer = out.Buffer.Retain()

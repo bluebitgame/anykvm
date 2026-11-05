@@ -14,6 +14,7 @@ import (
 
 type inputState struct {
 	mu                     sync.Mutex
+	geometryMu             sync.RWMutex // geometry updates must not wait for OS input injection
 	hid                    bridge.HIDSender
 	keys                   [256]bool
 	buttons                [4]bool
@@ -45,8 +46,8 @@ func (i *inputState) geometry(w, h, sw, sh int) {
 }
 
 func (i *inputState) frameGeometry(f bridge.Frame, w, h int) {
-	i.mu.Lock()
-	defer i.mu.Unlock()
+	i.geometryMu.Lock()
+	defer i.geometryMu.Unlock()
 	oldW, oldH, oldSourceW, oldSourceH, oldRect := i.w, i.h, i.sourceW, i.sourceH, i.contentRect
 	i.w, i.h = w, h
 	sw, sh := f.SourceWidth, f.SourceHeight
@@ -247,7 +248,10 @@ func (i *inputState) tapHIDKey(code uint8, shift bool) error {
 func (i *inputState) mouse(flags, x, y uint16, extended bool) error {
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	if i.hid == nil || i.w < 2 || i.h < 2 {
+	i.geometryMu.RLock()
+	w, h, sw, sh, rect := i.w, i.h, i.sourceW, i.sourceH, i.contentRect
+	i.geometryMu.RUnlock()
+	if i.hid == nil || w < 2 || h < 2 {
 		return nil
 	}
 	if extended {
@@ -256,12 +260,12 @@ func (i *inputState) mouse(flags, x, y uint16, extended bool) error {
 	// Button events carry a position even without PTRFLAGS_MOVE. Wheel
 	// events have no usable coordinates (MS-RDPBCGR 2.2.8.1.1.3.1.1.3).
 	if flags&0x7800 != 0 && flags&0x600 == 0 {
-		px, py := float64(x)/float64(i.w-1), float64(y)/float64(i.h-1)
-		if !i.contentRect.Empty() {
-			px = float64(int(x)-i.contentRect.Min.X) / float64(i.contentRect.Dx()-1)
-			py = float64(int(y)-i.contentRect.Min.Y) / float64(i.contentRect.Dy()-1)
+		px, py := float64(x)/float64(w-1), float64(y)/float64(h-1)
+		if !rect.Empty() {
+			px = float64(int(x)-rect.Min.X) / float64(rect.Dx()-1)
+			py = float64(int(y)-rect.Min.Y) / float64(rect.Dy()-1)
 		} else {
-			src, output := float64(i.sourceW)/float64(i.sourceH), float64(i.w)/float64(i.h)
+			src, output := float64(sw)/float64(sh), float64(w)/float64(h)
 			if src > output {
 				ratio := output / src
 				py = (py - (1-ratio)/2) / ratio

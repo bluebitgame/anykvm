@@ -69,11 +69,25 @@ func NewEncoder(o VideoOptions) (*Session, error) {
 	if o.Width < 2 || o.Height < 2 || o.Width > 8192 || o.Height > 8192 || o.Width%2 != 0 || o.Height%2 != 0 || !o.Rate.Valid() || o.Rate.Num < o.Rate.Den || int64(o.Rate.Num) > 240*int64(o.Rate.Den) || o.Bitrate < 0 || o.Bitrate > 1000000 {
 		return nil, fmt.Errorf("invalid video encoder options")
 	}
+	if o.Chroma444 && o.Codec != "libx265" && o.Codec != "hevc_nvenc" {
+		return nil, fmt.Errorf("4:4:4 requires libx265 or hevc_nvenc")
+	}
 	name, device := C.CString(o.Codec), C.CString(o.Device)
 	defer C.free(unsafe.Pointer(name))
 	defer C.free(unsafe.Pointer(device))
 	var msg [512]C.char
-	p := C.bm_encoder(name, device, C.int(o.Width), C.int(o.Height), C.int(o.Rate.Num), C.int(o.Rate.Den), C.int(o.Bitrate), 0, &msg[0], 512)
+	chroma, full := C.int(0), C.int(0)
+	if o.Chroma444 {
+		chroma = 1
+	}
+	if o.FullRange {
+		full = 1
+	}
+	low := C.int(1)
+	if o.DisableLowLatencyRateControl {
+		low = 0
+	}
+	p := C.bm_video_encoder(name, device, C.int(o.Width), C.int(o.Height), C.int(o.Rate.Num), C.int(o.Rate.Den), C.int(o.Bitrate), chroma, full, low, &msg[0], 512)
 	return resultSession(p, &msg[0])
 }
 

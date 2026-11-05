@@ -36,11 +36,25 @@ static void valid(int length, size_t chunk, size_t parameter_count) {
  OSStatus status = -99;
  NSData *output = [bk_annexb_block(source, length, parameters, parameter_count, &status) retain];
  assert(status == noErr && [output isEqualToData:expected]);
+ NSData *metadata = nil;
+ NSData *indexed = [bk_annexb_block_info(source, length, parameters, parameter_count, &metadata, &status) retain];
+ assert(status == noErr && [indexed isEqualToData:output]);
+ assert(metadata.length == (parameter_count + 2) * sizeof(bk_h26x_nal));
+ const bk_h26x_nal *table = metadata.bytes;
+ size_t covered = 0;
+ for (size_t i = 0; i < parameter_count + 2; i++) {
+  assert(table[i].offset == covered && table[i].size >= 5);
+  assert(!memcmp((const uint8_t *)indexed.bytes + covered, start, 4));
+  covered += table[i].size;
+ }
+ assert(covered == indexed.length);
  uint8_t original[16];
  assert(CMBlockBufferCopyDataBytes(source, 0, size, original) == noErr);
  assert(memcmp(original, avcc, size) == 0); // Never mutate borrowed VT storage.
  CFRelease(source);
  assert([output isEqualToData:expected]); // Output survives the native sample.
+ assert([indexed isEqualToData:expected] && table[parameter_count].size == 4 + sizeof(nal1));
+ [indexed release];
  [output release];
 }
 

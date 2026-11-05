@@ -4,6 +4,7 @@ package jpegcodec
 
 import (
 	"anykvm/internal/dmabuf"
+	"anykvm/internal/framebuf"
 	"anykvm/internal/gpuconv"
 	_ "embed"
 	"fmt"
@@ -57,7 +58,17 @@ func NewVulkanEncoder(major, minor uint32) (*VulkanEncoder, error) {
 	return &VulkanEncoder{encoder: encoder}, nil
 }
 
+// EncodeSource keeps the legacy Go-owned byte API available.
 func (e *VulkanEncoder) EncodeSource(source dmabuf.Frame, width, height, quality int) ([]byte, error) {
+	buffer, err := e.EncodeSourceOwned(source, width, height, quality)
+	if err != nil {
+		return nil, err
+	}
+	defer buffer.Release()
+	return append([]byte(nil), buffer.Bytes()...), nil
+}
+
+func (e *VulkanEncoder) EncodeSourceOwned(source dmabuf.Frame, width, height, quality int) (*framebuf.Buffer, error) {
 	if e == nil || e.encoder == nil {
 		return nil, fmt.Errorf("Vulkan JPEG encoder closed")
 	}
@@ -65,7 +76,7 @@ func (e *VulkanEncoder) EncodeSource(source dmabuf.Frame, width, height, quality
 		return nil, err
 	}
 	e.regions = nil
-	return e.encoder.EncodeSource(source, width, height, &e.parameters.quantization, &jpegPackedEntropyCodes, e.parameters.header)
+	return e.encoder.EncodeSourceOwned(source, width, height, &e.parameters.quantization, &jpegPackedEntropyCodes, e.parameters.header)
 }
 
 // EncodeRegions reads only changed compressed MCU records, retaining an immutable
@@ -77,11 +88,12 @@ func (e *VulkanEncoder) EncodeRegions(source dmabuf.Frame, width, height, qualit
 	if err := e.parameters.prepare(width, height, quality); err != nil {
 		return nil, err
 	}
-	packet, err := e.encoder.EncodeRegions(source, width, height, &e.parameters.quantization, &jpegPackedEntropyCodes, e.parameters.header)
+	packet, err := e.encoder.EncodeRegionsOwned(source, width, height, &e.parameters.quantization, &jpegPackedEntropyCodes, e.parameters.header)
 	if err != nil {
 		return nil, err
 	}
-	next, err := updateGPURegions(e.regions, e.parameters.header, packet, width, height)
+	defer packet.Release()
+	next, err := updateGPURegions(e.regions, e.parameters.header, packet.Bytes(), width, height)
 	if err == nil {
 		e.regions = next
 	}

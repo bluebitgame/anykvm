@@ -123,3 +123,47 @@ func TestNativeWindowsAV1PacketFormat(t *testing.T) {
 		t.Fatalf("predicted native AV1 frame: %x error=%v", data, err)
 	}
 }
+
+func TestNativeVideoNormalizationDoesNotBorrowInput(t *testing.T) {
+	for _, tc := range []struct {
+		codec string
+		input []byte
+	}{
+		{"h264", []byte{0, 0, 1, 0x41, 0x88}},
+		{"hevc", []byte{0, 0, 1, 2, 1, 0x80}},
+	} {
+		output, err := mediaFoundationPacket(tc.input, nil, tc.codec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expected := bytes.Clone(output)
+		clear(tc.input)
+		if !bytes.Equal(output, expected) {
+			t.Fatalf("%s normalization retained released native input", tc.codec)
+		}
+	}
+}
+
+func TestNativeVideoPacketViewRetainsCanonicalInput(t *testing.T) {
+	for _, tc := range []struct {
+		codec string
+		unit  []byte
+	}{
+		{"h264", []byte{0x41, 0x88}}, {"hevc", []byte{2, 1, 0x80}},
+	} {
+		canonical := append(bytes.Clone(mfStartCode), tc.unit...)
+		borrowed, err := mediaFoundationPacketView(canonical, nil, tc.codec)
+		if err != nil || len(borrowed) != len(canonical) || &borrowed[0] != &canonical[0] {
+			t.Fatalf("%s canonical packet was copied: %v", tc.codec, err)
+		}
+		short := append([]byte{0, 0, 1}, tc.unit...)
+		rewritten, err := mediaFoundationPacketView(short, nil, tc.codec)
+		if err != nil || !bytes.Equal(rewritten, canonical) {
+			t.Fatal("NAL normalization changed", err)
+		}
+		clear(short)
+		if !bytes.Equal(rewritten, canonical) {
+			t.Fatal("rewritten packet retained native input")
+		}
+	}
+}

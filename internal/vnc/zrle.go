@@ -31,15 +31,13 @@ func newZlibStream() *zlibStream {
 }
 
 // compress feeds data through the persistent stream, performs a sync flush and
-// returns a copy of the compressed bytes generated for this call. The first
+// returns borrowed compressed bytes, valid until the next compress call. The first
 // call also emits the 2-byte zlib header.
 func (z *zlibStream) compress(data []byte) []byte {
 	z.buf.Reset()
 	z.w.Write(data)
 	z.w.Flush()
-	out := make([]byte, z.buf.Len())
-	copy(out, z.buf.Bytes())
-	return out
+	return z.buf.Bytes()
 }
 
 // buildZRLETiles encodes BGRA pixel data into the uncompressed ZRLE tile stream
@@ -47,19 +45,24 @@ func (z *zlibStream) compress(data []byte) []byte {
 // pixel format. The result must then be passed through the connection's
 // persistent zlib stream before transmission.
 func buildZRLETiles(pixels []byte, width, height int, pf pixelFormat) []byte {
+	return buildZRLERegion(pixels, width, rectangle{0, 0, width, height}, pf)
+}
+
+// Compare and encode tiles in the original image without cropping BGRA first.
+func buildZRLERegion(pixels []byte, width int, r rectangle, pf pixelFormat) []byte {
 	var tiles bytes.Buffer
 	stride := width * 4
 	cpixelBuf := make([]byte, 4)
 
-	for ty := 0; ty < height; ty += zrleTileSize {
+	for ty := r.y; ty < r.y+r.h; ty += zrleTileSize {
 		th := zrleTileSize
-		if ty+th > height {
-			th = height - ty
+		if ty+th > r.y+r.h {
+			th = r.y + r.h - ty
 		}
-		for tx := 0; tx < width; tx += zrleTileSize {
+		for tx := r.x; tx < r.x+r.w; tx += zrleTileSize {
 			tw := zrleTileSize
-			if tx+tw > width {
-				tw = width - tx
+			if tx+tw > r.x+r.w {
+				tw = r.x + r.w - tx
 			}
 			encodeZRLETile(&tiles, pixels, stride, tx, ty, tw, th, pf, cpixelBuf)
 		}
@@ -87,29 +90,28 @@ func encodeZRLETile(w *bytes.Buffer, pixels []byte, stride, tx, ty, tw, th int, 
 	}
 
 	cb := pf.cpixelBytes()
-	rleBuf := encodeRLETile(pixels, stride, tx, ty, tw, th, pf, cpixelBuf)
 	rawSize := tw * th * cb
-
-	if len(rleBuf) < rawSize {
-		w.WriteByte(zrleSubRLE)
-		w.Write(rleBuf)
-	} else {
-		w.WriteByte(zrleSubRaw)
-		if pf.isNativeBGRA() && cb == 3 {
-			w.Grow(rawSize)
-			out := w.AvailableBuffer()[:rawSize]
-			for y := 0; y < th; y++ {
-				rowOff := (ty+y)*stride + tx*4
-				pixelops.PackBGR(out[y*tw*3:(y+1)*tw*3], pixels[rowOff:rowOff+tw*4])
-			}
-			w.Write(out)
-			return
-		}
+	start := w.Len()
+	w.WriteByte(zrleSubRLE)
+	if encodeRLETile(w, pixels, stride, tx, ty, tw, th, pf, cpixelBuf, rawSize) {
+		return
+	}
+	w.Truncate(start)
+	w.WriteByte(zrleSubRaw)
+	if pf.isNativeBGRA() && cb == 3 {
+		w.Grow(rawSize)
+		out := w.AvailableBuffer()[:rawSize]
 		for y := 0; y < th; y++ {
 			rowOff := (ty+y)*stride + tx*4
-			for x := 0; x < tw; x++ {
-				writeCPIXEL(w, pixels[rowOff+x*4:], pf, cpixelBuf)
-			}
+			pixelops.PackBGR(out[y*tw*3:(y+1)*tw*3], pixels[rowOff:rowOff+tw*4])
+		}
+		w.Write(out)
+		return
+	}
+	for y := 0; y < th; y++ {
+		rowOff := (ty+y)*stride + tx*4
+		for x := 0; x < tw; x++ {
+			writeCPIXEL(w, pixels[rowOff+x*4:], pf, cpixelBuf)
 		}
 	}
 }
@@ -117,8 +119,8 @@ func encodeZRLETile(w *bytes.Buffer, pixels []byte, stride, tx, ty, tw, th int, 
 // encodeRLETile encodes a tile as ZRLE plain RLE (subencoding 128). Each run is
 // a CPIXEL followed by the run length, where the length is (runLength-1)
 // expressed as zero or more 255 bytes plus a final byte < 255.
-func encodeRLETile(pixels []byte, stride, tx, ty, tw, th int, pf pixelFormat, cpixelBuf []byte) []byte {
-	var buf bytes.Buffer
+func encodeRLETile(buf *bytes.Buffer, pixels []byte, stride, tx, ty, tw, th int, pf pixelFormat, cpixelBuf []byte, limit int) bool {
+	start := buf.Len()
 	totalPixels := tw * th
 
 	for i := 0; i < totalPixels; {
@@ -147,7 +149,7 @@ func encodeRLETile(pixels []byte, stride, tx, ty, tw, th int, pf pixelFormat, cp
 		if pf.isNativeBGRA() && pf.cpixelBytes() == 3 {
 			buf.Write(curPixel[:3])
 		} else {
-			writeCPIXEL(&buf, curPixel, pf, cpixelBuf)
+			writeCPIXEL(buf, curPixel, pf, cpixelBuf)
 		}
 		rl := run - 1
 		for rl >= 255 {
@@ -156,9 +158,11 @@ func encodeRLETile(pixels []byte, stride, tx, ty, tw, th int, pf pixelFormat, cp
 		}
 		buf.WriteByte(byte(rl))
 		i += run
+		if buf.Len()-start >= limit {
+			return false
+		}
 	}
-
-	return buf.Bytes()
+	return true
 }
 
 // writeCPIXEL writes a CPIXEL for the negotiated pixel format. Input is native

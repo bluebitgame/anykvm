@@ -36,6 +36,8 @@ func replaySurfaceCopies(t *testing.T, wire []byte, pixels []byte, w, h int) []b
 		switch kind {
 		case 9:
 			surfaces[int(le.Uint16(p))] = make([]byte, w*h*4)
+		case 0xa:
+			delete(surfaces, int(le.Uint16(p)))
 		case 5:
 			src, dst := int(le.Uint16(p)), int(le.Uint16(p[2:]))
 			x0, y0, x1, y1 := int(le.Uint16(p[4:])), int(le.Uint16(p[6:])), int(le.Uint16(p[8:])), int(le.Uint16(p[10:]))
@@ -358,11 +360,28 @@ func TestProgressiveMovePriorityRefinement(t *testing.T) {
 			next[0] ^= 128 // Source tile is replaced after its old UPGRADE.
 			sourceRects := []bitmapRect{{0, 0, 64, 64}, {64, 0, 64, 64}, {0, 64, 64, 64}, {64, 64, 64, 64}}
 			oracle := &progressiveEncoder{first: true, quantization: 6, refineBits: 2}
+			if gpu {
+				oracle.native = &gpuProgressiveCodec{compute: startShader(t, shaderExecutable(t)), quantization: 6}
+				oracle.required = true
+			}
 			defer oracle.close()
 			if _, err := oracle.encode(old, w, h, dirtyProgressiveRectsFormat(old, nil, w, h, progressiveBGRA), 1); err != nil {
 				t.Fatal(err)
 			}
-			wantUpgrade, err := oracle.finishUpgrades(sourceRects, 2)
+			wantUpgrade, err := func() ([][]byte, error) {
+				if !gpu {
+					return oracle.finishUpgrades(sourceRects, 2)
+				}
+				var packets [][]byte
+				for pass := 0; pass < 2; pass++ {
+					packet, err := oracle.upgrade(sourceRects, 2)
+					if err != nil {
+						return nil, err
+					}
+					packets = append(packets, packet)
+				}
+				return packets, nil
+			}()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -419,18 +438,26 @@ func TestProgressiveMovePriorityRefinement(t *testing.T) {
 			case <-time.After(10 * time.Second):
 				t.Fatal("priority refinement stalled")
 			}
-			if len(events) < 5 || len(events) > 6 || !reflect.DeepEqual(events[:5], []uint16{2, 2, 5, 5, 2}) || len(events) == 6 && events[5] != 2 {
+			wantEvents := make([]uint16, len(wantUpgrade))
+			for i := range wantEvents {
+				wantEvents[i] = 2
+			}
+			wantEvents = append(wantEvents, 5, 5, 2)
+			n := len(wantEvents)
+			if len(events) < n || len(events) > n+1 || !reflect.DeepEqual(events[:n], wantEvents) || len(events) == n+1 && events[n] != 2 {
 				t.Fatalf("UPGRADE/snapshot/copy/FIRST order: %v", events)
 			}
-			if len(events) == 6 {
-				for _, tile := range progressiveCaptureTiles(t, payloads[3]) {
+			if len(events) == n+1 {
+				for _, tile := range progressiveCaptureTiles(t, payloads[len(wantUpgrade)+1]) {
 					if tile.kind != 0xccc7 || tile.x != 2 {
 						t.Fatal("optional refinement touched the changed source or copied destination")
 					}
 				}
 			}
-			if !bytes.Equal(payloads[0], wantUpgrade[0]) || !bytes.Equal(payloads[1], wantUpgrade[1]) {
-				t.Fatal("source UPGRADE did not use the old coefficients or tiles were not deduplicated")
+			for i, want := range wantUpgrade {
+				if !bytes.Equal(payloads[i], want) {
+					t.Fatal("source UPGRADE did not use the old coefficients or tiles were not deduplicated")
+				}
 			}
 			if fixture != nil && (fixture.resident.Load() != 2 || fixture.uploads.Load() != 0) {
 				t.Fatal("move re-encoded destination or uploaded GPU pixels")

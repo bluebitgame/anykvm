@@ -5,29 +5,6 @@ AnyKVM v1 serial HID protocol. USB-C carries CDC serial to AnyKVM;
 USB-A carries PIO USB keyboard and mouse reports to the controlled computer
 (D+ GP12, D- GP13). Keep the board's device-mode pull-up installed.
 
-## Source layout
-
-Application sources:
-
-- `main.c`: USB descriptors, keyboard/mouse reports, and the control loop.
-- `usb_reset.c` and `usb_reset.h`: deferred software BOOTSEL and reboot requests.
-- `rp2350_reboot.c`: RP2350 ROM reboot sleep-state workaround.
-- `pio_control.c`: PIO USB control transfer length correction.
-- `boot_diagnostic.c` and `boot_diagnostic.h`: optional boot diagnostics, disabled
-  in release builds.
-- `CMakeLists.txt`: the only application build definition.
-- `verify_reconnect.py`: hardware reconnect verification.
-
-The binary protocol and shared input state live in
-[`firmware/AnyKVMProtocol/src/`](../AnyKVMProtocol/src/).
-The builder restores the Waveshare PIO USB library
-from its official source archive and verifies its SHA-256 checksum.
-
-`pio_control.c` bounds the reference PIO stack's control-IN replies to the
-host's SETUP `wLength`, including macOS's initial 8-byte device descriptor
-and 2-byte string descriptor probes. The USB-A configuration does not advertise
-remote wakeup, which the reference device stack does not implement.
-
 ## Build
 
 From the repository root, use the [shared builder](../README.md#build):
@@ -91,30 +68,5 @@ Set the target's `hid.device` to `hid:cu.usbmodemXXXX` on macOS,
 `hid:ttyACM0` on Linux, or `hid:COM5` on Windows. Set `hid.mouse_mode` to
 `absolute` or `relative`. No additional protocol selector is needed.
 
-## Protocol
-
-All maintained boards use the [AnyKVM v1 protocol](../README.md).
-Update the host application and firmware together. Requests and replies have the
-same eight-byte envelope and CRC; keys are native USB HID usages and absolute
-coordinates are unsigned 0..32767. Device discovery queries version and capabilities.
-The USB-C control channel stays online while changing the PIO USB-A mouse mode.
-Mouse mode is saved in watchdog scratch state; the keyboard stays enabled.
-
-Both mouse descriptors request a 1 ms USB polling interval. Local testing on an
-RP2350 A2 board with a Mac/USB hub measured about 996 mouse reports per second.
-This measures firmware throughput; visual cursor latency requires a separate test.
-The same setup passed software BOOTSEL/CDC reset checks, mouse-mode switching,
-protocol checks, pointer positioning, relative motion and modifier release.
-
-Maintainer hardware acceptance for RP2350-USB-A is complete, including flashing,
-USB-C/USB-A reconnect, keyboard/mouse input, mouse modes and host integration.
-This is separate from the untested
-[Pico 1/2 GPIO UART path](../pico-hid/README.md#validation).
-
-After firmware changes, repeat the target-side checks: typing with held modifiers,
-positioning at all four corners, scrolling, clearing held buttons, and switching
-mouse modes.
-
-## References
-
-- [Waveshare RP2350-USB-A](https://www.waveshare.com/wiki/RP2350-USB-A)
+Update the host application and firmware together. The USB-C control channel
+stays connected while changing the USB-A mouse mode.

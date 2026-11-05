@@ -106,10 +106,10 @@ func TestDisplayOfferAndTrailer(t *testing.T) {
 	if !bytes.Contains(blob, []byte("Viceroy 1.7.0")) || bytes.Contains(blob, []byte("VRAE:0")) {
 		t.Fatal("wrong codec profile")
 	}
-	a := hevcAssembler{waiting: true}
-	installSets(&a)
+	a := newDisplayAssembler()
+	installSets(a)
 	nal := append([]byte{38, 1, 42}, displayTrailer...)
-	au, _, _, err := a.feed(rtpPacket(1, 1, true, nal))
+	au, _, _, err := a.Feed(rtpPacket(1, 1, true, nal))
 	if err != nil || bytes.Contains(au, displayTrailer) || !bytes.HasSuffix(au, []byte{0, 0, 0, 1, 38, 1, 42}) {
 		t.Fatal("display trailer corrupted NAL", err)
 	}

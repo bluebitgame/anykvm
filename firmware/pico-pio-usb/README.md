@@ -9,7 +9,7 @@ Flash the corresponding `build/firmware/releases/<target>/anykvm-pio-usb.uf2`.
 
 See the [shared wiring and usage guide](../pico-common/README.md), particularly
 [external USB circuitry](../pico-common/README.md#external-pio-usb-device-wiring)
-and [validation scope](../pico-common/README.md#validation). These generic Pico
+and [compatibility limits](../pico-common/README.md#compatibility). These generic Pico
 images require their own hardware acceptance; the separate Waveshare USB-A board
 has different circuitry and its existing validation does not transfer.
 

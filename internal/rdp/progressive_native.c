@@ -1,13 +1,24 @@
-//go:build cgo && (darwin || linux || windows)
+//go:build cgo
 
 // SIMPLE and layered Progressive encoder. The algorithm follows
 // MS-RDPEGFX 2.2.4.2 / 3.2.8.1 and MS-RDPRFX 3.1.8.1, matching progressive.go.
 #include "progressive_native.h"
 #include "progressive_simd.h"
 #include "progressive_quality.h"
+#include "progressive_sse41.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+// A feature-specific core has one known SIMD algorithm. Constant selection
+// removes repeated runtime dispatch and lets its helpers specialize together.
+#if defined(ANYKVM_RFX_CORE_VARIANT)
+#define RFX_SIMD(e) ANYKVM_RFX_CORE_SIMD
+#define RFX_VECTOR_ENABLED(simd) 1
+#else
+#define RFX_SIMD(e) ((e)->simd)
+#define RFX_VECTOR_ENABLED(simd) (simd)
+#endif
 
 #if defined(__SSE2__) && (defined(__x86_64__) || defined(_M_X64))
 #include <emmintrin.h>
@@ -20,20 +31,36 @@
 #if defined(ANYKVM_RFX_AVX2)
 #include <cpuid.h>
 
-// Baseline-only feature probe. Never execute XGETBV before OSXSAVE is set,
-// and never enter an AVX2 kernel before the OS enables both XMM and YMM state.
-static int avx2_available(void) {
-    unsigned eax, ebx, ecx, edx;
-    if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) return 0;
-    const unsigned required = (1u << 26) | (1u << 27) | (1u << 28);
-    if ((ecx & required) != required) return 0;
-    uint32_t xcr0, upper;
-    __asm__ volatile("xgetbv" : "=a"(xcr0), "=d"(upper) : "c"(0));
-    (void)upper;
-    if ((xcr0 & 6) != 6) return 0;
-    if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) return 0;
-    return (ebx & (1u << 5)) != 0;
+#include "progressive_cpu_features.h"
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
+static unsigned supported_tiers(void) {
+    unsigned a, b, c, d, leaf1 = 0, leaf7 = 0;
+    uint64_t xcr0 = 0;
+    if (__get_cpuid(1, &a, &b, &c, &d)) leaf1 = c;
+    if (__get_cpuid_count(7, 0, &a, &b, &c, &d)) leaf7 = b;
+    const unsigned avx = (1u << 26) | (1u << 27) | (1u << 28);
+    if ((leaf1 & avx) == avx) {
+        uint32_t lower, upper;
+        __asm__ volatile("xgetbv" : "=a"(lower), "=d"(upper) : "c"(0));
+        xcr0 = ((uint64_t)upper << 32) | lower;
+    }
+    int zmm = (xcr0 & 0xe6) == 0xe6;
+#if defined(__APPLE__)
+    // Darwin enables ZMM state lazily; retain the existing kernel safety floor.
+    int enabled = 0; size_t size = sizeof(enabled);
+    char release[128]; size_t length = sizeof(release);
+    unsigned major = 0, minor = 0;
+    zmm = !sysctlbyname("hw.optional.avx512f", &enabled, &size, NULL, 0) && enabled &&
+          !sysctlbyname("kern.osrelease", release, &length, NULL, 0);
+    release[sizeof(release) - 1] = 0;
+    if (zmm) zmm = sscanf(release, "%u.%u", &major, &minor) == 2 &&
+                   (major > 21 || (major == 21 && minor >= 3));
+#endif
+    return bk_rfx_cpu_tiers(leaf1, leaf7, xcr0, zmm);
 }
+
 #endif
 
 // Four signed fixed-point values. Both architectures provide arithmetic shifts
@@ -58,6 +85,28 @@ static inline rfx_vec vnext(rfx_vec v, int32_t next) {
 static inline rfx_vec vprevious(rfx_vec v, int32_t previous) {
     return _mm_or_si128(_mm_slli_si128(v, 4), _mm_cvtsi32_si128(previous));
 }
+typedef __m128i rfx_short;
+static inline rfx_short vpack16(rfx_vec a, rfx_vec b) { return _mm_packs_epi32(a, b); }
+static inline void vstore16(int16_t *p, rfx_short v) { _mm_storeu_si128((__m128i *)p, v); }
+static inline rfx_short vshift16(rfx_short v, unsigned bits) { return _mm_sra_epi16(v, _mm_cvtsi32_si128((int)bits)); }
+static inline rfx_short vtruncate16(rfx_short v, unsigned bits) {
+#if defined(ANYKVM_RFX_CORE_VARIANT)
+    return _mm_sign_epi16(vshift16(_mm_abs_epi16(v), bits), v);
+#else
+    // Retain SSE2 arithmetic for the standalone scalar/reference translation unit.
+    rfx_short sign = _mm_srai_epi16(v, 15);
+    rfx_short magnitude = _mm_sub_epi16(_mm_xor_si128(v, sign), sign);
+    rfx_short coarse = vshift16(magnitude, bits);
+    return _mm_sub_epi16(_mm_xor_si128(coarse, sign), sign);
+#endif
+}
+static inline rfx_vec vwide_low(rfx_short v) { return _mm_unpacklo_epi16(v, _mm_srai_epi16(v, 15)); }
+static inline rfx_vec vwide_high(rfx_short v) { return _mm_unpackhi_epi16(v, _mm_srai_epi16(v, 15)); }
+static inline void veven_odd16(const int16_t *p, rfx_vec *even, rfx_vec *odd) {
+    rfx_short packed = _mm_loadu_si128((const __m128i *)p);
+    *even = _mm_srai_epi32(_mm_slli_epi32(packed,16),16);
+    *odd = _mm_srai_epi32(packed,16);
+}
 #elif defined(RFX_NEON)
 typedef int32x4_t rfx_vec;
 static inline rfx_vec vload(const int32_t *p) { return vld1q_s32(p); }
@@ -73,12 +122,27 @@ static inline void veven_odd(const int32_t *p, rfx_vec *even, rfx_vec *odd) {
 }
 static inline rfx_vec vnext(rfx_vec v, int32_t next) { return vextq_s32(v, vdupq_n_s32(next), 1); }
 static inline rfx_vec vprevious(rfx_vec v, int32_t previous) { return vextq_s32(vdupq_n_s32(previous), v, 3); }
+typedef int16x8_t rfx_short;
+static inline rfx_short vpack16(rfx_vec a, rfx_vec b) { return vcombine_s16(vmovn_s32(a), vmovn_s32(b)); }
+static inline void vstore16(int16_t *p, rfx_short v) { vst1q_s16(p, v); }
+static inline rfx_short vshift16(rfx_short v, unsigned bits) { return vshlq_s16(v, vdupq_n_s16(-(int16_t)bits)); }
+static inline rfx_short vtruncate16(rfx_short v, unsigned bits) {
+    rfx_short coarse = vshift16(vabsq_s16(v), bits);
+    return vbslq_s16(vcltq_s16(v, vdupq_n_s16(0)), vnegq_s16(coarse), coarse);
+}
+static inline rfx_vec vwide_low(rfx_short v) { return vmovl_s16(vget_low_s16(v)); }
+static inline rfx_vec vwide_high(rfx_short v) { return vmovl_s16(vget_high_s16(v)); }
+static inline void veven_odd16(const int16_t *p, rfx_vec *even, rfx_vec *odd) {
+    int16x4x2_t values = vld2_s16(p);
+    *even = vmovl_s16(values.val[0]); *odd = vmovl_s16(values.val[1]);
+}
 #endif
 
 #define MAX_OUTPUT (256u * 1024u)
 typedef struct {
-    int32_t planes[3][4096];
-    int32_t vertical[4096], bands[4096], coeffs[4096];
+    int16_t planes[3][4096];
+    bk_rfx_dwt_scratch vertical;
+    int32_t bands[4096], coeffs[4096];
     uint8_t *output;
     size_t length, capacity, output_limit;
     uint64_t pending;
@@ -178,11 +242,13 @@ static size_t zero_run(rfx_encoder *e, size_t start, size_t end) {
     size_t i = start;
     if (i == end || e->coeffs[i] != 0) return 0;
 #if defined(ANYKVM_RFX_AVX2)
-    if (e->simd == ANYKVM_RFX_SIMD_AVX2)
+    if (RFX_SIMD(e) == ANYKVM_RFX_SIMD_AVX512)
+        return bk_rfx_zero_run_avx512(e->coeffs + i, end - i);
+    if (RFX_SIMD(e) == ANYKVM_RFX_SIMD_AVX2)
         return bk_rfx_zero_run_avx2(e->coeffs + i, end - i);
 #endif
 #if defined(RFX_SSE2) || defined(RFX_NEON)
-    if (e->simd) for (; i + 4 <= end; i += 4) {
+    if (RFX_SIMD(e)) for (; i + 4 <= end; i += 4) {
 #if defined(RFX_SSE2)
         __m128i equal = _mm_cmpeq_epi32(vload(e->coeffs + i), _mm_setzero_si128());
         unsigned mask = (unsigned)_mm_movemask_ps(_mm_castsi128_ps(equal));
@@ -216,54 +282,142 @@ static inline void rice(rfx_encoder *e, uint32_t value, unsigned *krp) {
     if (quotient == 0) *krp = *krp > 2 ? *krp - 2 : 0;
     else if (quotient > 1) *krp = clamp80(*krp + quotient);
 }
+// RLGR-only writer. Keep common state local; synchronize the encoder on growth.
+typedef struct {
+    rfx_encoder *encoder;
+    uint8_t *cursor, *end;
+    uint64_t pending;
+    unsigned used;
+    int failed;
+} rfx_writer;
+static inline int writer_room(rfx_writer *w, size_t bytes) {
+    if ((size_t)(w->end - w->cursor) >= bytes)
+        return 1;
+    rfx_encoder *e = w->encoder;
+    e->length = (size_t)(w->cursor - e->output);
+    if (!reserve_output(e, bytes)) {
+        w->failed = 1;
+        return 0;
+    }
+    w->cursor = e->output + e->length;
+    size_t limit = e->output_limit ? e->output_limit : MAX_OUTPUT;
+    w->end = e->output + (e->capacity < limit ? e->capacity : limit);
+    return 1;
+}
+static inline void writer_word(rfx_writer *w, uint64_t value) {
+    if (!writer_room(w, 8))
+        return;
+#if !defined(__BYTE_ORDER__) || __BYTE_ORDER__ != __ORDER_BIG_ENDIAN__
+    value = __builtin_bswap64(value);
+#endif
+    memcpy(w->cursor, &value, 8);
+    w->cursor += 8;
+}
+static inline void writer_bits(rfx_writer *w, uint64_t value, unsigned count) {
+    if (!count || w->failed)
+        return;
+    if (count < 64)
+        value &= (UINT64_C(1) << count) - 1;
+    unsigned total = w->used + count;
+    if (total < 64) {
+        w->pending = (w->pending << count) | value;
+        w->used = total;
+        return;
+    }
+    unsigned remaining = total - 64;
+    uint64_t word = w->used ? ((w->pending << (64 - w->used)) | (value >> remaining)) : value;
+    writer_word(w, word);
+    w->pending = value;
+    w->used = remaining;
+}
+static inline void writer_ones(rfx_writer *w, unsigned n) {
+    while (n >= 64 && !w->failed) {
+        writer_bits(w, UINT64_MAX, 64);
+        n -= 64;
+    }
+    if (n)
+        writer_bits(w, UINT64_MAX, n);
+}
+static inline void writer_rice(rfx_writer *w, uint32_t value, unsigned *krp, uint64_t prefix,
+                               unsigned prefix_bits) {
+    unsigned kr = *krp >> 3, quotient = value >> kr, count = quotient + 1 + kr;
+    if (count + prefix_bits <= 64) {
+        uint64_t code = (UINT64_MAX << (kr + 1)) | (value & ((1u << kr) - 1));
+        if (count < 64)
+            code &= (UINT64_C(1) << count) - 1;
+        writer_bits(w, prefix_bits ? (prefix << count) | code : code, count + prefix_bits);
+    } else {
+        writer_bits(w, prefix, prefix_bits);
+        writer_ones(w, quotient);
+        writer_bits(w, 0, 1);
+        writer_bits(w, value, kr);
+    }
+    if (!quotient)
+        *krp = *krp > 2 ? *krp - 2 : 0;
+    else if (quotient > 1)
+        *krp = clamp80(*krp + quotient);
+}
 static void rlgr(rfx_encoder *e) {
+    size_t limit = e->output_limit ? e->output_limit : MAX_OUTPUT;
+    rfx_writer w = {
+        e, e->output + e->length, e->output + (e->capacity < limit ? e->capacity : limit), 0, 0, e->failed};
     unsigned kp = 8, krp = 8;
-    e->pending = 0; e->used = 0;
-    for (size_t i = 0; i < 4096 && !e->failed; ++i) {
+    for (size_t i = 0; i < 4096 && !w.failed; i++) {
         unsigned k = kp >> 3;
         if (k) {
-            unsigned run = (unsigned)zero_run(e, i, 4096);
+            unsigned run = (unsigned)zero_run(e, i, 4096), zeros = 0;
             i += run;
             while (run >= (1u << k)) {
-                bits(e, 0, 1);
                 run -= 1u << k;
                 kp = clamp80(kp + 4);
                 k = kp >> 3;
+                zeros++;
             }
-            bits(e, 1, 1);
-            bits(e, run, k);
-            if (i == 4096) break;
+            uint64_t prefix = (UINT64_C(1) << k) | run;
+            if (i == 4096) {
+                writer_bits(&w, prefix, zeros + 1 + k);
+                break;
+            }
             int32_t value = e->coeffs[i];
-            bits(e, value < 0, 1);
-            uint32_t magnitude = (uint32_t)(value < 0 ? -value : value);
-            rice(e, magnitude - 1, &krp);
+            prefix = (prefix << 1) | (value < 0);
+            uint32_t magnitude = value < 0 ? -value : value;
+            writer_rice(&w, magnitude - 1, &krp, prefix, zeros + k + 2);
             kp = kp > 6 ? kp - 6 : 0;
         } else {
             int32_t value = e->coeffs[i];
-            uint32_t code = (uint32_t)(value < 0 ? -2 * value - 1 : 2 * value);
-            rice(e, code, &krp);
-            if (code == 0) kp = clamp80(kp + 3);
-            else kp = kp > 3 ? kp - 3 : 0;
+            uint32_t code = value < 0 ? -2 * value - 1 : 2 * value;
+            writer_rice(&w, code, &krp, 0, 0);
+            kp = code ? kp > 3 ? kp - 3 : 0 : clamp80(kp + 3);
         }
     }
-    finish_bits(e);
+    if (!w.failed && w.used) {
+        unsigned bytes = (w.used + 7) / 8;
+        uint64_t value = w.pending << (64 - w.used);
+#if !defined(__BYTE_ORDER__) || __BYTE_ORDER__ != __ORDER_BIG_ENDIAN__
+        value = __builtin_bswap64(value);
+#endif
+        if (writer_room(&w, bytes)) {
+            memcpy(w.cursor, &value, bytes);
+            w.cursor += bytes;
+        }
+    }
+    e->length = (size_t)(w.cursor - e->output);
+    e->pending = 0;
+    e->used = 0;
 }
+
 
 static void dwt_line(const int32_t *restrict input, int32_t *restrict low, int32_t *restrict high, unsigned size, int simd) {
     unsigned n = size / 2;
 #if defined(RFX_SSE2) || defined(RFX_NEON)
-    if (simd) {
+    if (RFX_VECTOR_ENABLED(simd)) {
         for (unsigned i = 0; i < n; i += 4) {
             rfx_vec even, odd;
             veven_odd(input + 2 * i, &even, &odd);
             unsigned right = 2 * i + 8 < size ? 2 * i + 8 : size - 2;
             rfx_vec value = vsub(vsub(vadd(odd, odd), even), vnext(even, input[right]));
-            vstore(high + i, vshift(vadd(value, vconstant(2)), 2));
-        }
-        for (unsigned i = 0; i < n; i += 4) {
-            rfx_vec even, odd;
-            veven_odd(input + 2 * i, &even, &odd);
-            rfx_vec current = vload(high + i);
+            rfx_vec current = vshift(vadd(value, vconstant(2)), 2);
+            vstore(high + i, current);
             rfx_vec sum = vadd(vprevious(current, high[i ? i - 1 : 0]), current);
             vstore(low + i, vadd(even, vshift(vadd(sum, vconstant(1)), 1)));
         }
@@ -276,8 +430,6 @@ static void dwt_line(const int32_t *restrict input, int32_t *restrict low, int32
         unsigned right = 2 * i + 2;
         if (right >= size) right = size - 2;
         high[i] = shift(2 * input[2 * i + 1] - input[2 * i] - input[right] + 2, 2);
-    }
-    for (unsigned i = 0; i < n; ++i) {
         low[i] = input[2 * i] + shift(high[i ? i - 1 : 0] + high[i] + 1, 1);
     }
 }
@@ -300,57 +452,100 @@ static void dwt_line(const int32_t *restrict input, int32_t *restrict low, int32
 #else
 #define ANYKVM_REDUCE_LANES 0
 #endif
+#define ANYKVM_FIRST_VERTICAL first_vertical
+#define ANYKVM_FIRST_LINE first_line
+#if defined(RFX_SSE2) || defined(RFX_NEON)
+#define ANYKVM_FIRST_LANES 8
+#define ANYKVM_FIRST_VEC rfx_short
+#define ANYKVM_FIRST_LOAD32(p) ANYKVM_FIRST_LOAD(p)
+#define ANYKVM_FIRST_EVEN_ODD veven_odd16
+#if defined(RFX_SSE2)
+#define ANYKVM_FIRST_LOAD(p) _mm_loadu_si128((const __m128i *)(p))
+#define ANYKVM_FIRST_STORE(p,v) _mm_storeu_si128((__m128i *)(p),(v))
+#define ANYKVM_FIRST_CONST _mm_set1_epi16
+#define ANYKVM_FIRST_ADD _mm_add_epi16
+#define ANYKVM_FIRST_SUB _mm_sub_epi16
+#define ANYKVM_FIRST_SHIFT _mm_srai_epi16
+#else
+#define ANYKVM_FIRST_LOAD vld1q_s16
+#define ANYKVM_FIRST_STORE vst1q_s16
+#define ANYKVM_FIRST_CONST vdupq_n_s16
+#define ANYKVM_FIRST_ADD vaddq_s16
+#define ANYKVM_FIRST_SUB vsubq_s16
+#define ANYKVM_FIRST_SHIFT vshrq_n_s16
+#endif
+#else
+#define ANYKVM_FIRST_LANES 0
+#endif
+#if defined(ANYKVM_RFX_CORE_VARIANT)
+#define ANYKVM_FIRST_SIMD 1
+#endif
+#include "progressive_first.h"
+#define ANYKVM_REDUCE_FIRST_VERTICAL first_vertical
+#define ANYKVM_REDUCE_FIRST_LINE first_line
+#if defined(ANYKVM_RFX_CORE_VARIANT)
+#define ANYKVM_REDUCE_SIMD 1
+#endif
 #include "progressive_reduce.h"
 
-static void dwt(rfx_encoder *e, const int32_t *input) {
+static void dwt(rfx_encoder *e, const int16_t *first_input) {
 #if defined(ANYKVM_RFX_AVX2)
-    if (e->simd == ANYKVM_RFX_SIMD_AVX2) {
-        bk_rfx_dwt_avx2(input, e->vertical, e->bands, e->coeffs, e->quantization);
+    if (RFX_SIMD(e) == ANYKVM_RFX_SIMD_AVX512) {
+        bk_rfx_dwt_avx512(first_input, &e->vertical, e->bands, e->coeffs, e->quantization);
+        return;
+    }
+    if (RFX_SIMD(e) == ANYKVM_RFX_SIMD_AVX2) {
+        bk_rfx_dwt_avx2(first_input, &e->vertical, e->bands, e->coeffs, e->quantization);
         return;
     }
 #endif
+    const int32_t *input = NULL;
     int32_t low[32], high[32];
     size_t offset = 0;
     for (unsigned size = 64; size >= 16; size /= 2) {
         unsigned n = size / 2;
-        // Apply the column filter across contiguous rows. This preserves the
-        // lifting equations while avoiding strided gathers into a temporary
-        // column. Each SIMD lane operates on one adjacent column.
-        for (unsigned y = 0; y < n; ++y) {
-            unsigned right = 2 * y + 2 < size ? 2 * y + 2 : size - 2;
-            unsigned x = 0;
+        if (size == 64) first_vertical(first_input, e->vertical.narrow, 0, RFX_SIMD(e));
+        else {
+            // Apply the column filter across contiguous rows. This preserves the
+            // lifting equations while avoiding strided gathers into a temporary
+            // column. Each SIMD lane operates on one adjacent column.
+            for (unsigned y = 0; y < n; ++y) {
+                unsigned right = 2 * y + 2 < size ? 2 * y + 2 : size - 2;
+                unsigned x = 0;
 #if defined(RFX_SSE2) || defined(RFX_NEON)
-            if (e->simd) for (; x < size; x += 4) {
-                rfx_vec even = vload(input + 2 * y * size + x);
-                rfx_vec odd = vload(input + (2 * y + 1) * size + x);
-                rfx_vec next = vload(input + right * size + x);
-                rfx_vec value = vsub(vsub(vadd(odd, odd), even), next);
-                vstore(e->vertical + (n + y) * size + x, vshift(vadd(value, vconstant(2)), 2));
-            }
+                if (RFX_SIMD(e)) for (; x < size; x += 4) {
+                    rfx_vec even = vload(input + 2 * y * size + x);
+                    rfx_vec odd = vload(input + (2 * y + 1) * size + x);
+                    rfx_vec next = vload(input + right * size + x);
+                    rfx_vec value = vsub(vsub(vadd(odd, odd), even), next);
+                    vstore(e->vertical.wide + (n + y) * size + x, vshift(vadd(value, vconstant(2)), 2));
+                }
 #endif
-            for (; x < size; ++x) {
-                e->vertical[(n + y) * size + x] = shift(2 * input[(2 * y + 1) * size + x] -
-                    input[2 * y * size + x] - input[right * size + x] + 2, 2);
+                for (; x < size; ++x) {
+                    e->vertical.wide[(n + y) * size + x] = shift(2 * input[(2 * y + 1) * size + x] -
+                        input[2 * y * size + x] - input[right * size + x] + 2, 2);
+                }
             }
-        }
-        for (unsigned y = 0; y < n; ++y) {
-            unsigned previous = y ? y - 1 : 0;
-            unsigned x = 0;
+            for (unsigned y = 0; y < n; ++y) {
+                unsigned previous = y ? y - 1 : 0;
+                unsigned x = 0;
 #if defined(RFX_SSE2) || defined(RFX_NEON)
-            if (e->simd) for (; x < size; x += 4) {
-                rfx_vec a = vload(e->vertical + (n + previous) * size + x);
-                rfx_vec b = vload(e->vertical + (n + y) * size + x);
-                rfx_vec even = vload(input + 2 * y * size + x);
-                vstore(e->vertical + y * size + x, vadd(even, vshift(vadd(vadd(a, b), vconstant(1)), 1)));
-            }
+                if (RFX_SIMD(e)) for (; x < size; x += 4) {
+                    rfx_vec a = vload(e->vertical.wide + (n + previous) * size + x);
+                    rfx_vec b = vload(e->vertical.wide + (n + y) * size + x);
+                    rfx_vec even = vload(input + 2 * y * size + x);
+                    vstore(e->vertical.wide + y * size + x, vadd(even, vshift(vadd(vadd(a, b), vconstant(1)), 1)));
+                }
 #endif
-            for (; x < size; ++x) {
-                e->vertical[y * size + x] = input[2 * y * size + x] + shift(
-                    e->vertical[(n + previous) * size + x] + e->vertical[(n + y) * size + x] + 1, 1);
+                for (; x < size; ++x) {
+                    e->vertical.wide[y * size + x] = input[2 * y * size + x] + shift(
+                        e->vertical.wide[(n + previous) * size + x] + e->vertical.wide[(n + y) * size + x] + 1, 1);
+                }
             }
         }
         for (unsigned y = 0; y < size; ++y) {
-            dwt_line(e->vertical + y * size, low, high, size, e->simd);
+            if (size == 64) first_line(e->vertical.narrow+y*64, low, high, 0, RFX_SIMD(e));
+            else dwt_line(e->vertical.wide + y * size, low, high, size, RFX_SIMD(e));
             unsigned low_band = y < n ? 3 : 1;
             unsigned high_band = y < n ? 0 : 2;
             memcpy(e->bands + low_band * n * n + (y % n) * n, low, n * sizeof(int32_t));
@@ -365,7 +560,7 @@ static void dwt(rfx_encoder *e, const int32_t *input) {
     unsigned quant_bits = e->quantization - 1;
     int32_t round = (int32_t)(1u << (quant_bits - 1));
 #if defined(RFX_SSE2) || defined(RFX_NEON)
-    if (e->simd) {
+    if (RFX_SIMD(e)) {
         for (size_t i = 0; i < 4096; i += 4) {
             vstore(e->coeffs + i, vquant_shift(vadd(vload(e->coeffs + i), vconstant(round)), quant_bits));
         }
@@ -395,11 +590,30 @@ static inline rfx_vec color4(int16x4_t b, int16x4_t g, int16x4_t r, int16_t wb, 
     return vmlal_n_s16(vmlal_n_s16(vmull_n_s16(b, wb), g, wg), r, wr);
 }
 #endif
+#if defined(RFX_SSE2) || defined(RFX_NEON)
+static inline void ict_store4(int16_t *p, rfx_vec value) {
+#if defined(RFX_SSE2)
+    _mm_storel_epi64((__m128i *)p,_mm_packs_epi32(value,value));
+#else
+    vst1_s16(p,vmovn_s32(value));
+#endif
+}
+#endif
 static void ict(rfx_encoder *e, const uint8_t *pixels, unsigned width, unsigned height, unsigned x, unsigned y) {
 #if defined(ANYKVM_RFX_AVX2)
-    if (e->simd == ANYKVM_RFX_SIMD_AVX2) {
+    if (RFX_SIMD(e) == ANYKVM_RFX_SIMD_AVX512) {
+        bk_rfx_ict_avx512(e->planes, pixels, width, height, x, y);
+        return;
+    }
+    if (RFX_SIMD(e) == ANYKVM_RFX_SIMD_AVX2) {
         bk_rfx_ict_avx2(e->planes, pixels, width, height, x, y);
         return;
+    }
+#endif
+#if defined(ANYKVM_RFX_SSSE3)
+    if (RFX_SIMD(e) == ANYKVM_RFX_SIMD_SSSE3 ||
+        (RFX_SIMD(e) == ANYKVM_RFX_SIMD_SSE41 || RFX_SIMD(e) == ANYKVM_RFX_SIMD_SSE42)) {
+        bk_rfx_ict_ssse3(e->planes,pixels,width,height,x,y);return;
     }
 #endif
     unsigned columns = width - x < 64 ? width - x : 64;
@@ -409,19 +623,19 @@ static void ict(rfx_encoder *e, const uint8_t *pixels, unsigned width, unsigned 
         unsigned offset = yy * 64;
         unsigned xx = 0;
 #if defined(RFX_SSE2)
-        if (e->simd) for (; xx + 4 <= columns; xx += 4) {
+        if (RFX_SIMD(e)) for (; xx + 4 <= columns; xx += 4) {
             rfx_vec bgra = _mm_loadu_si128((const __m128i *)(source + 4 * xx));
             rfx_vec a = _mm_unpacklo_epi8(bgra, _mm_setzero_si128());
             rfx_vec b = _mm_unpackhi_epi8(bgra, _mm_setzero_si128());
             rfx_vec yv = color4(a, b, _mm_setr_epi16(3735, 19235, 9798, 0, 3735, 19235, 9798, 0));
             rfx_vec uv = color4(a, b, _mm_setr_epi16(16403, -10868, -5535, 0, 16403, -10868, -5535, 0));
             rfx_vec vv = color4(a, b, _mm_setr_epi16(-2663, -13714, 16377, 0, -2663, -13714, 16377, 0));
-            vstore(e->planes[0] + offset + xx, vsub(vshift(yv, 10), vconstant(4096)));
-            vstore(e->planes[1] + offset + xx, vshift(uv, 10));
-            vstore(e->planes[2] + offset + xx, vshift(vv, 10));
+            ict_store4(e->planes[0] + offset + xx, vsub(vshift(yv, 10), vconstant(4096)));
+            ict_store4(e->planes[1] + offset + xx, vshift(uv, 10));
+            ict_store4(e->planes[2] + offset + xx, vshift(vv, 10));
         }
 #elif defined(RFX_NEON)
-        if (e->simd) for (; xx + 8 <= columns; xx += 8) {
+        if (RFX_SIMD(e)) for (; xx + 8 <= columns; xx += 8) {
             uint8x8x4_t bgra = vld4_u8(source + 4 * xx);
             int16x8_t b = vreinterpretq_s16_u16(vmovl_u8(bgra.val[0]));
             int16x8_t g = vreinterpretq_s16_u16(vmovl_u8(bgra.val[1]));
@@ -432,12 +646,12 @@ static void ict(rfx_encoder *e, const uint8_t *pixels, unsigned width, unsigned 
             rfx_vec uh = color4(vget_high_s16(b), vget_high_s16(g), vget_high_s16(r), 16403, -10868, -5535);
             rfx_vec vl = color4(vget_low_s16(b), vget_low_s16(g), vget_low_s16(r), -2663, -13714, 16377);
             rfx_vec vh = color4(vget_high_s16(b), vget_high_s16(g), vget_high_s16(r), -2663, -13714, 16377);
-            vstore(e->planes[0] + offset + xx, vsub(vshift(yl, 10), vconstant(4096)));
-            vstore(e->planes[0] + offset + xx + 4, vsub(vshift(yh, 10), vconstant(4096)));
-            vstore(e->planes[1] + offset + xx, vshift(ul, 10));
-            vstore(e->planes[1] + offset + xx + 4, vshift(uh, 10));
-            vstore(e->planes[2] + offset + xx, vshift(vl, 10));
-            vstore(e->planes[2] + offset + xx + 4, vshift(vh, 10));
+            ict_store4(e->planes[0] + offset + xx, vsub(vshift(yl, 10), vconstant(4096)));
+            ict_store4(e->planes[0] + offset + xx + 4, vsub(vshift(yh, 10), vconstant(4096)));
+            ict_store4(e->planes[1] + offset + xx, vshift(ul, 10));
+            ict_store4(e->planes[1] + offset + xx + 4, vshift(uh, 10));
+            ict_store4(e->planes[2] + offset + xx, vshift(vl, 10));
+            ict_store4(e->planes[2] + offset + xx + 4, vshift(vh, 10));
         }
 #endif
         for (; xx < columns; ++xx) {
@@ -474,7 +688,11 @@ static inline int16x8_t nv12_rgb8(int32x4_t low, int32x4_t high) {
 // wire bytes match bitmapBGRA followed by ICT, without an RGB frame buffer.
 static void ict_nv12(rfx_encoder *e, const uint8_t *pixels, unsigned width, unsigned height, unsigned x, unsigned y) {
 #if defined(ANYKVM_RFX_AVX2)
-    if (e->simd == ANYKVM_RFX_SIMD_AVX2) {
+    if (RFX_SIMD(e) == ANYKVM_RFX_SIMD_AVX512) {
+        bk_rfx_ict_nv12_avx512(e->planes, pixels, width, height, x, y);
+        return;
+    }
+    if (RFX_SIMD(e) == ANYKVM_RFX_SIMD_AVX2) {
         bk_rfx_ict_nv12_avx2(e->planes, pixels, width, height, x, y);
         return;
     }
@@ -487,7 +705,7 @@ static void ict_nv12(rfx_encoder *e, const uint8_t *pixels, unsigned width, unsi
         const uint8_t *chroma = pixels + (size_t)width * height + (row / 2) * uv_stride + x;
         unsigned offset = yy * 64, xx = 0;
 #if defined(RFX_SSE2)
-        if (e->simd) for (; xx + 4 <= columns; xx += 4) {
+        if (RFX_SIMD(e)) for (; xx + 4 <= columns; xx += 4) {
             uint32_t yl, uv;
             memcpy(&yl, luma + xx, 4); memcpy(&uv, chroma + xx, 4);
             rfx_vec y16 = _mm_sub_epi16(_mm_unpacklo_epi8(_mm_cvtsi32_si128((int32_t)yl), _mm_setzero_si128()), _mm_set1_epi16(16));
@@ -500,12 +718,12 @@ static void ict_nv12(rfx_encoder *e, const uint8_t *pixels, unsigned width, unsi
             rfx_vec r16 = nv12_rgb4(vadd(yv, multiply16(v16, 459)));
             rfx_vec bg = _mm_unpacklo_epi16(b16, g16), rz = _mm_unpacklo_epi16(r16, _mm_setzero_si128());
             rfx_vec a = _mm_unpacklo_epi32(bg, rz), b = _mm_unpackhi_epi32(bg, rz);
-            vstore(e->planes[0] + offset + xx, vsub(vshift(color4(a, b, _mm_setr_epi16(3735,19235,9798,0,3735,19235,9798,0)), 10), vconstant(4096)));
-            vstore(e->planes[1] + offset + xx, vshift(color4(a, b, _mm_setr_epi16(16403,-10868,-5535,0,16403,-10868,-5535,0)), 10));
-            vstore(e->planes[2] + offset + xx, vshift(color4(a, b, _mm_setr_epi16(-2663,-13714,16377,0,-2663,-13714,16377,0)), 10));
+            ict_store4(e->planes[0] + offset + xx, vsub(vshift(color4(a, b, _mm_setr_epi16(3735,19235,9798,0,3735,19235,9798,0)), 10), vconstant(4096)));
+            ict_store4(e->planes[1] + offset + xx, vshift(color4(a, b, _mm_setr_epi16(16403,-10868,-5535,0,16403,-10868,-5535,0)), 10));
+            ict_store4(e->planes[2] + offset + xx, vshift(color4(a, b, _mm_setr_epi16(-2663,-13714,16377,0,-2663,-13714,16377,0)), 10));
         }
 #elif defined(RFX_NEON)
-        if (e->simd) for (; xx + 8 <= columns; xx += 8) {
+        if (RFX_SIMD(e)) for (; xx + 8 <= columns; xx += 8) {
             uint8x8_t uv = vld1_u8(chroma + xx);
             int16x8_t y16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(luma + xx))), vdupq_n_s16(16));
             int16x8_t u16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vtbl1_u8(uv, vcreate_u8(UINT64_C(0x0606040402020000))))), vdupq_n_s16(128));
@@ -515,12 +733,12 @@ static void ict_nv12(rfx_encoder *e, const uint8_t *pixels, unsigned width, unsi
             int16x8_t b = nv12_rgb8(vmlal_n_s16(yl, ul, 541), vmlal_n_s16(yh, uh, 541));
             int16x8_t g = nv12_rgb8(vmlsl_n_s16(vmlsl_n_s16(yl, ul, 55), vl, 136), vmlsl_n_s16(vmlsl_n_s16(yh, uh, 55), vh, 136));
             int16x8_t r = nv12_rgb8(vmlal_n_s16(yl, vl, 459), vmlal_n_s16(yh, vh, 459));
-            vstore(e->planes[0] + offset + xx, vsub(vshift(color4(vget_low_s16(b), vget_low_s16(g), vget_low_s16(r), 3735,19235,9798), 10), vconstant(4096)));
-            vstore(e->planes[0] + offset + xx + 4, vsub(vshift(color4(vget_high_s16(b), vget_high_s16(g), vget_high_s16(r), 3735,19235,9798), 10), vconstant(4096)));
-            vstore(e->planes[1] + offset + xx, vshift(color4(vget_low_s16(b), vget_low_s16(g), vget_low_s16(r), 16403,-10868,-5535), 10));
-            vstore(e->planes[1] + offset + xx + 4, vshift(color4(vget_high_s16(b), vget_high_s16(g), vget_high_s16(r), 16403,-10868,-5535), 10));
-            vstore(e->planes[2] + offset + xx, vshift(color4(vget_low_s16(b), vget_low_s16(g), vget_low_s16(r), -2663,-13714,16377), 10));
-            vstore(e->planes[2] + offset + xx + 4, vshift(color4(vget_high_s16(b), vget_high_s16(g), vget_high_s16(r), -2663,-13714,16377), 10));
+            ict_store4(e->planes[0] + offset + xx, vsub(vshift(color4(vget_low_s16(b), vget_low_s16(g), vget_low_s16(r), 3735,19235,9798), 10), vconstant(4096)));
+            ict_store4(e->planes[0] + offset + xx + 4, vsub(vshift(color4(vget_high_s16(b), vget_high_s16(g), vget_high_s16(r), 3735,19235,9798), 10), vconstant(4096)));
+            ict_store4(e->planes[1] + offset + xx, vshift(color4(vget_low_s16(b), vget_low_s16(g), vget_low_s16(r), 16403,-10868,-5535), 10));
+            ict_store4(e->planes[1] + offset + xx + 4, vshift(color4(vget_high_s16(b), vget_high_s16(g), vget_high_s16(r), 16403,-10868,-5535), 10));
+            ict_store4(e->planes[2] + offset + xx, vshift(color4(vget_low_s16(b), vget_low_s16(g), vget_low_s16(r), -2663,-13714,16377), 10));
+            ict_store4(e->planes[2] + offset + xx + 4, vshift(color4(vget_high_s16(b), vget_high_s16(g), vget_high_s16(r), -2663,-13714,16377), 10));
         }
 #endif
         for (; xx < columns; ++xx) {
@@ -539,15 +757,25 @@ static void ict_nv12(rfx_encoder *e, const uint8_t *pixels, unsigned width, unsi
     }
 }
 
+#if !defined(ANYKVM_RFX_CORE_VARIANT)
 void *bk_rfx_open(char *message, size_t capacity) {
     rfx_encoder *e = calloc(1, sizeof(*e));
     if (e) {
         e->quantization = 6;
 #if defined(RFX_SSE2) || defined(RFX_NEON)
-        e->simd = ANYKVM_RFX_SIMD_BASELINE;
+        RFX_SIMD(e) = ANYKVM_RFX_SIMD_BASELINE;
 #endif
 #if defined(ANYKVM_RFX_AVX2)
-        if (avx2_available()) e->simd = ANYKVM_RFX_SIMD_AVX2;
+        unsigned tiers = supported_tiers();
+        if (!tiers) {
+            free(e);
+            snprintf(message, capacity, "native x86 encoder requires SSE3 and SSSE3");
+            return NULL;
+        }
+        RFX_SIMD(e) = tiers & (1u << ANYKVM_RFX_SIMD_AVX512) ? ANYKVM_RFX_SIMD_AVX512 :
+                      tiers & (1u << ANYKVM_RFX_SIMD_AVX2) ? ANYKVM_RFX_SIMD_AVX2 :
+                      tiers & (1u << ANYKVM_RFX_SIMD_AVX) ? ANYKVM_RFX_SIMD_AVX :
+                      ANYKVM_RFX_SIMD_SSSE3;
 #endif
         e->capacity = 64 * 1024;
         e->output = malloc(e->capacity);
@@ -571,14 +799,18 @@ int bk_rfx_set_simd(void *context, int mode) {
         ((rfx_encoder *)context)->simd = mode;
         return 1;
     }
-#if defined(RFX_SSE2) || defined(RFX_NEON)
-    if (mode == ANYKVM_RFX_SIMD_BASELINE) {
+#if defined(ANYKVM_RFX_AVX2)
+    // Legacy SSE2/SSE4.1 selections alias the SSE3/SSSE3 tier.
+    if (mode == ANYKVM_RFX_SIMD_BASELINE || mode == ANYKVM_RFX_SIMD_SSE41)
+        mode = ANYKVM_RFX_SIMD_SSSE3;
+    if ((mode == ANYKVM_RFX_SIMD_SSSE3 || mode == ANYKVM_RFX_SIMD_AVX ||
+         mode == ANYKVM_RFX_SIMD_AVX2 || mode == ANYKVM_RFX_SIMD_AVX512) &&
+        (supported_tiers() & (1u << mode))) {
         ((rfx_encoder *)context)->simd = mode;
         return 1;
     }
-#endif
-#if defined(ANYKVM_RFX_AVX2)
-    if (mode == ANYKVM_RFX_SIMD_AVX2 && avx2_available()) {
+#elif defined(RFX_NEON)
+    if (mode == ANYKVM_RFX_SIMD_BASELINE) {
         ((rfx_encoder *)context)->simd = mode;
         return 1;
     }
@@ -588,10 +820,15 @@ int bk_rfx_set_simd(void *context, int mode) {
 const char *bk_rfx_backend(void *context) {
     if (!context || !((rfx_encoder *)context)->simd) return "native C scalar";
 #if defined(ANYKVM_RFX_AVX2)
+    if (((rfx_encoder *)context)->simd == ANYKVM_RFX_SIMD_AVX512) return "native C AVX-512";
     if (((rfx_encoder *)context)->simd == ANYKVM_RFX_SIMD_AVX2) return "native C AVX2";
 #endif
 #if defined(RFX_SSE2)
-    return "native C SSE2";
+    if (((rfx_encoder *)context)->simd == ANYKVM_RFX_SIMD_SSE42)
+        return "native C SSE4.2/AVX";
+    if (((rfx_encoder *)context)->simd==ANYKVM_RFX_SIMD_SSE41) return "native C SSE3/SSSE3";
+    if (((rfx_encoder *)context)->simd==ANYKVM_RFX_SIMD_SSSE3) return "native C SSE3/SSSE3";
+    return "native C SSE3/SSSE3";
 #elif defined(RFX_NEON)
     return "native C NEON";
 #else
@@ -601,6 +838,67 @@ const char *bk_rfx_backend(void *context) {
 void bk_rfx_close(void *context) {
     rfx_encoder *e = context;
     if (e) { free(e->output); free(e); }
+}
+
+#endif // !ANYKVM_RFX_CORE_VARIANT
+
+// Fuse retained cache writes with FIRST precision preparation. Subband shifts
+// are invariant across each range, including on scalar/SSE2/NEON backends.
+static void prepare_first(rfx_encoder *e, int16_t *cache, unsigned quality, unsigned component) {
+#if defined(ANYKVM_RFX_SSSE3)
+    if ((RFX_SIMD(e) == ANYKVM_RFX_SIMD_SSE41 || RFX_SIMD(e) == ANYKVM_RFX_SIMD_SSE42)) {
+        bk_rfx_prepare_first_sse41(e->coeffs, cache, quality, component);
+        return;
+    }
+#endif
+#if defined(ANYKVM_RFX_AVX2)
+    if (RFX_SIMD(e) == ANYKVM_RFX_SIMD_AVX512) {
+        bk_rfx_prepare_first_avx512(e->coeffs, cache, quality, component);
+        return;
+    }
+    if (RFX_SIMD(e) == ANYKVM_RFX_SIMD_AVX2) {
+        bk_rfx_prepare_first_avx2(e->coeffs, cache, quality, component);
+        return;
+    }
+#endif
+    unsigned start = 0;
+    for (unsigned band = 0; band < 10; ++band) {
+        unsigned end = bk_progressive_band_ends[band];
+        unsigned n = bk_progressive_official(quality) ?
+            bk_progressive_qbit(quality, component, bk_progressive_band_order[band]) : band == 9 ? 0 : quality;
+        unsigned i = start;
+#if defined(RFX_SSE2) || defined(RFX_NEON)
+        if ((RFX_SIMD(e) == ANYKVM_RFX_SIMD_BASELINE || RFX_SIMD(e) == ANYKVM_RFX_SIMD_SSSE3)) {
+            for (; i + 8 <= end; i += 8) {
+                // Retained values fit int16; entropy input and LL differences
+                // remain int32. SSE2 and NEON both prepare eight lanes here.
+                rfx_short values = vpack16(vload(e->coeffs + i), vload(e->coeffs + i + 4));
+                vstore16(cache + i, values);
+                if (n) {
+                    values = band == 9 ? vshift16(values, n) : vtruncate16(values, n);
+                    vstore(e->coeffs + i, vwide_low(values));
+                    vstore(e->coeffs + i + 4, vwide_high(values));
+                }
+            }
+        }
+#endif
+        for (; i < end; ++i) {
+            int32_t value = e->coeffs[i];
+            cache[i] = (int16_t)value;
+            e->coeffs[i] = band == 9 ? shift(value, n) : value < 0 ? -shift(-value, n) : shift(value, n);
+        }
+        start = end;
+    }
+#if defined(RFX_SSE2) || defined(RFX_NEON)
+    if ((RFX_SIMD(e) == ANYKVM_RFX_SIMD_BASELINE || RFX_SIMD(e) == ANYKVM_RFX_SIMD_SSSE3)) {
+        for (unsigned i = 4092;; i -= 4) {
+            vstore(e->coeffs + i, vsub(vload(e->coeffs + i), vload(e->coeffs + i - 1)));
+            if (i == 4016) break;
+        }
+        return;
+    }
+#endif
+    for (unsigned i = 4095; i > 4015; --i) e->coeffs[i] -= e->coeffs[i - 1];
 }
 
 // SRL from MS-RDPEGFX 3.1.8.1.5, not an RLGR variant with K=0.
@@ -628,7 +926,46 @@ static void srl(rfx_encoder *e, size_t count, unsigned extra_bits, const uint8_t
     byte(e, 0); // Required lookahead byte, including an empty SRL stream.
 }
 
-static void upgrade_component(rfx_encoder *e, const int32_t *base, unsigned extra_bits,
+static size_t zero_run16(rfx_encoder *e, const int16_t *p, size_t count) {
+    size_t i = 0;
+    if (!count || p[0]) return 0;
+#if defined(ANYKVM_RFX_AVX2)
+    if (RFX_SIMD(e) == ANYKVM_RFX_SIMD_AVX512) return bk_rfx_zero_run16_avx512(p,count);
+    if (RFX_SIMD(e) == ANYKVM_RFX_SIMD_AVX2) return bk_rfx_zero_run16_avx2(p,count);
+#endif
+#if defined(RFX_SSE2) || defined(RFX_NEON)
+    if (RFX_SIMD(e)) for (; i+8 <= count; i += 8) {
+#if defined(RFX_SSE2)
+        unsigned mask = (unsigned)_mm_movemask_epi8(_mm_cmpeq_epi16(
+            _mm_loadu_si128((const __m128i *)(p+i)),_mm_setzero_si128()));
+        if (mask != 65535) return i+(unsigned)__builtin_ctz((~mask)&65535)/2;
+#else
+        uint16x8_t equal = vceqq_s16(vld1q_s16(p+i),vdupq_n_s16(0));
+        uint16x8_t positions = {0,1,2,3,4,5,6,7};
+        unsigned first = vminvq_u16(vbslq_u16(equal,vdupq_n_u16(8),positions));
+        if (first != 8) return i+first;
+#endif
+    }
+#endif
+    while (i < count && !p[i]) ++i;
+    return i;
+}
+// SRL from MS-RDPEGFX 3.1.8.1.5, not an RLGR variant with K=0.
+// Preparation supplies packed sign/unary codes and their lengths. Keep the
+// direct transition's local reservoir outside the ordinary hot path.
+#define ANYKVM_SRL_DECL static __attribute__((noinline))
+#define ANYKVM_SRL_FUNCTION srl_symbols
+#include "progressive_srl_symbols.h"
+#define ANYKVM_SRL_DECL static __attribute__((noinline))
+#define ANYKVM_SRL_FUNCTION srl_symbols_one_bit
+#define ANYKVM_SRL_ONE_BIT 1
+#include "progressive_srl_symbols.h"
+#define ANYKVM_SRL_DECL static __attribute__((noinline,flatten))
+#define ANYKVM_SRL_FUNCTION srl_symbols_local
+#define ANYKVM_SRL_LOCAL 1
+#include "progressive_srl_symbols.h"
+
+static void upgrade_component(rfx_encoder *e, const int16_t *base, unsigned extra_bits,
                               size_t length_offset) {
     unsigned mask = (1u << extra_bits) - 1;
     size_t count = 0, start = e->length;
@@ -650,32 +987,135 @@ static void upgrade_component(rfx_encoder *e, const int32_t *base, unsigned extr
     patch_word(e, length_offset + 2, (uint16_t)(e->length - start));
 }
 
-static void upgrade_component_profile(rfx_encoder *e,const int32_t *base,unsigned stage,unsigned c,size_t length_offset) {
-    uint8_t counts[4096]; size_t count=0,start=e->length;
-    for(unsigned i=0;i<4015;++i) {
-        unsigned band=bk_progressive_band(i),from=bk_progressive_qbit(stage-1,c,band),to=bk_progressive_qbit(stage,c,band),n=from-to;
-        unsigned mag=(unsigned)(base[i]<0?-base[i]:base[i]);
-        if(n && !(mag>>from)) {
-            int32_t value=(int32_t)((mag>>to)&((1u<<n)-1));
-            e->coeffs[count]=base[i]<0?-value:value;counts[count++]=(uint8_t)n;
-        }
-    }
-    srl(e,count,1,counts);patch_word(e,length_offset,(uint16_t)(e->length-start));start=e->length;
-    for(unsigned i=0;i<4096;++i) {
-        unsigned band=bk_progressive_band(i),from=bk_progressive_qbit(stage-1,c,band),to=bk_progressive_qbit(stage,c,band),n=from-to;
-        if(!n)continue;
-        unsigned mag=(unsigned)(base[i]<0?-base[i]:base[i]);
-        if(i>=4015) bits(e,((uint32_t)(base[i]>>to))&((1u<<n)-1),n);
-        else if(mag>>from) bits(e,(mag>>to)&((1u<<n)-1),n);
-    }
-    finish_bits(e);patch_word(e,length_offset+2,(uint16_t)(e->length-start));
+#if defined(RFX_SSE2) || defined(RFX_NEON)
+static inline rfx_short upgrade_abs16(rfx_short v) {
+#if defined(RFX_SSE2) && defined(ANYKVM_RFX_CORE_VARIANT)
+    return _mm_abs_epi16(v);
+#elif defined(RFX_SSE2)
+    rfx_short sign = _mm_srai_epi16(v,15);
+    return _mm_sub_epi16(_mm_xor_si128(v,sign),sign);
+#else
+    return vabsq_s16(v);
+#endif
 }
+static inline rfx_short upgrade_sign16(rfx_short delta, rfx_short source) {
+#if defined(RFX_SSE2) && defined(ANYKVM_RFX_CORE_VARIANT)
+    // A zero source has zero delta; PSIGNW preserves the scalar result.
+    return _mm_sign_epi16(delta, source);
+#elif defined(RFX_SSE2)
+    rfx_short sign = _mm_srai_epi16(source,15);
+    return _mm_sub_epi16(_mm_xor_si128(delta,sign),sign);
+#else
+    return vbslq_s16(vcltq_s16(source,vdupq_n_s16(0)),vnegq_s16(delta),delta);
+#endif
+}
+static inline uint32_t upgrade_pack8(const int16_t *p, unsigned n) {
+#if defined(RFX_SSE2)
+    __m128i weights = n == 1 ? _mm_setr_epi16(128,64,32,16,8,4,2,1) :
+        _mm_setr_epi16(16384,4096,1024,256,64,16,4,1);
+    __m128i sum = _mm_madd_epi16(_mm_loadu_si128((const __m128i *)p),weights);
+    sum = _mm_add_epi32(sum,_mm_shuffle_epi32(sum,0x4e));
+    sum = _mm_add_epi32(sum,_mm_shuffle_epi32(sum,0xb1));
+    return (uint32_t)_mm_cvtsi128_si32(sum);
+#else
+    int16x8_t weights = n == 1 ? (int16x8_t){128,64,32,16,8,4,2,1} :
+        (int16x8_t){16384,4096,1024,256,64,16,4,1};
+    int16x8_t values = vld1q_s16(p);
+    return (uint32_t)vaddvq_s32(vaddq_s32(vmull_s16(vget_low_s16(values),vget_low_s16(weights)),
+        vmull_s16(vget_high_s16(values),vget_high_s16(weights))));
+#endif
+}
+#if defined(RFX_NEON)
+static inline unsigned upgrade_mask8(uint16x8_t mask) {
+    const uint16x8_t weights = {1,4,16,64,256,1024,4096,16384};
+    return vaddvq_u16(vandq_u16(mask,weights));
+}
+#endif
+#endif
+#if defined(RFX_SSE2) || defined(RFX_NEON)
+#if defined(RFX_SSE2) && !defined(ANYKVM_RFX_CORE_VARIANT)
+__attribute__((target("ssse3")))
+#endif
+static inline rfx_short upgrade_symbols8(rfx_short values, unsigned n) {
+#if defined(RFX_SSE2)
+    __m128i index = _mm_add_epi16(values,_mm_set1_epi16(-32765));
+    return _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)bk_progressive_srl_symbols[n-1]),index);
+#else
+    uint8x16_t index = vreinterpretq_u8_s16(vaddq_s16(values,vdupq_n_s16(-32765)));
+    return vreinterpretq_s16_u8(vqtbl1q_u8(vld1q_u8(bk_progressive_srl_symbols[n-1]),index));
+#endif
+}
+#endif
+#define ANYKVM_UPGRADE_TARGET static
+#define ANYKVM_UPGRADE_PREPARE prepare_upgrade_profile
+#define ANYKVM_UPGRADE_PREPARE_DIRECT prepare_upgrade_direct
+#if defined(ANYKVM_RFX_CORE_VARIANT)
+#define ANYKVM_UPGRADE_SIMD 1
+#else
+#define ANYKVM_UPGRADE_SIMD simd
+#endif
+#if defined(RFX_SSE2) || defined(RFX_NEON)
+#define ANYKVM_UPGRADE_LANES 8
+#define ANYKVM_UPGRADE_VEC rfx_short
+#define ANYKVM_UPGRADE_ABS upgrade_abs16
+#define ANYKVM_UPGRADE_SIGN upgrade_sign16
+#define ANYKVM_UPGRADE_SYMBOLS upgrade_symbols8
+#define ANYKVM_UPGRADE_SHIFT vshift16
+#define ANYKVM_UPGRADE_PACK upgrade_pack8
+#define ANYKVM_UPGRADE_ALL 0x5555u
+#if defined(RFX_SSE2)
+#define ANYKVM_UPGRADE_LOAD(p) _mm_loadu_si128((const __m128i *)(p))
+#define ANYKVM_UPGRADE_STORE(p,v) _mm_storeu_si128((__m128i *)(p),(v))
+#define ANYKVM_UPGRADE_AND _mm_and_si128
+#define ANYKVM_UPGRADE_CONST _mm_set1_epi16
+#define ANYKVM_UPGRADE_GREATER _mm_cmpgt_epi16
+#define ANYKVM_UPGRADE_MASK(v) ((unsigned)_mm_movemask_epi8(v)&0x5555u)
+#else
+#define ANYKVM_UPGRADE_LOAD vld1q_s16
+#define ANYKVM_UPGRADE_STORE vst1q_s16
+#define ANYKVM_UPGRADE_AND vandq_s16
+#define ANYKVM_UPGRADE_CONST vdupq_n_s16
+#define ANYKVM_UPGRADE_GREATER vcgtq_s16
+#define ANYKVM_UPGRADE_MASK upgrade_mask8
+#endif
+#else
+#define ANYKVM_UPGRADE_LANES 0
+#endif
+#include "progressive_upgrade.h"
+
+// Both transitions share output assembly and per-ISA dispatch. Keep separate
+// specializations so direct completion stays out of the ordinary hot path.
+#if defined(ANYKVM_RFX_CORE_UPGRADE_NOINLINE)
+#define ANYKVM_UPGRADE_EMIT_TARGET static __attribute__((noinline))
+#else
+#define ANYKVM_UPGRADE_EMIT_TARGET static
+#endif
+#define ANYKVM_UPGRADE_SRL_FIXED 1
+#define ANYKVM_UPGRADE_EMIT upgrade_component_profile
+#define ANYKVM_UPGRADE_PREPARE_BASE prepare_upgrade_profile
+#define ANYKVM_UPGRADE_PREPARE_AVX2 bk_rfx_prepare_upgrade_avx2
+#define ANYKVM_UPGRADE_PREPARE_AVX512 bk_rfx_prepare_upgrade_avx512
+#include "progressive_upgrade_emit.h"
+
+#define ANYKVM_UPGRADE_EMIT_TARGET static __attribute__((noinline))
+// Reservoir placement changes compiler inlining pressure in the AVX core.
+// Both choices instantiate the same SRL symbol loop.
+#if defined(ANYKVM_RFX_CORE_SIMD) && ANYKVM_RFX_CORE_SIMD == 7
+#define ANYKVM_UPGRADE_SRL srl_symbols
+#else
+#define ANYKVM_UPGRADE_SRL srl_symbols_local
+#endif
+#define ANYKVM_UPGRADE_EMIT upgrade_component_direct
+#define ANYKVM_UPGRADE_PREPARE_BASE prepare_upgrade_direct
+#define ANYKVM_UPGRADE_PREPARE_AVX2 bk_rfx_prepare_upgrade_direct_avx2
+#define ANYKVM_UPGRADE_PREPARE_AVX512 bk_rfx_prepare_upgrade_direct_avx512
+#include "progressive_upgrade_emit.h"
 
 static int run_pass(void *context, const uint8_t *pixels, size_t pixel_bytes, int format,
-               uint32_t width, uint32_t height, const anykvm_rfx_rect *rects,
-               size_t count, uint32_t frame, int first, int pass, unsigned extra_bits,
-               int32_t *cache, size_t cache_count, const uint8_t **output,
-               size_t *output_bytes, char *message, size_t capacity, int tiles_only, int append_output) {
+                              uint32_t width, uint32_t height, const anykvm_rfx_rect *rects, size_t count,
+                              uint32_t frame, int first, int pass, unsigned extra_bits, int16_t *cache,
+                              size_t cache_count, const uint8_t **output, size_t *output_bytes, char *message,
+                              size_t capacity, int tiles_only, int append_output) {
     rfx_encoder *e = context;
     if (!e || (pass != ANYKVM_RFX_UPGRADE && !pixels) || !rects || !output || !output_bytes || count == 0 || count > ANYKVM_RFX_MAX_TILES ||
         width == 0 || height == 0 || width > 8192 || height > 8192 ||
@@ -755,34 +1195,34 @@ static int run_pass(void *context, const uint8_t *pixels, size_t pixel_bytes, in
                 for (unsigned c = 0; c < (pass == ANYKVM_RFX_UPGRADE ? 6u : 4u); ++c) word(e, 0);
                 for (unsigned c = 0; c < 3 && !e->failed; ++c) {
                     if (pass == ANYKVM_RFX_UPGRADE) {
-                        if(bk_progressive_official(extra_bits)) upgrade_component_profile(e,cache+cache_offset+c*4096,extra_bits,c,tile+14+4*c);
+                        if(extra_bits == 0x103) upgrade_component_direct(e,cache+cache_offset+c*4096,extra_bits,c,tile+14+4*c);
+                        else if(bk_progressive_official(extra_bits)) upgrade_component_profile(e,cache+cache_offset+c*4096,extra_bits,c,tile+14+4*c);
                         else upgrade_component(e, cache + cache_offset + c * 4096, extra_bits, tile + 14 + 4 * c);
                         continue;
                     }
                     if (pass == ANYKVM_RFX_FIRST) {
 #if defined(ANYKVM_RFX_AVX2)
-                        if (e->simd == ANYKVM_RFX_SIMD_AVX2)
-                            bk_rfx_dwt_reduce_avx2(e->planes[c], e->vertical, e->bands, e->coeffs, e->quantization, 1);
+                        if (RFX_SIMD(e) == ANYKVM_RFX_SIMD_AVX512)
+                            bk_rfx_dwt_reduce_avx512(e->planes[c], &e->vertical, e->bands, e->coeffs, e->quantization, 1);
+                        else if (RFX_SIMD(e) == ANYKVM_RFX_SIMD_AVX2)
+                            bk_rfx_dwt_reduce_prepared_avx2(e->planes[c], &e->vertical, e->bands, e->coeffs,
+                                e->quantization, 1, cache + cache_offset + c * 4096, extra_bits, c);
                         else
 #endif
-                            dwt_reduce(e->planes[c], e->vertical, e->bands, e->coeffs, e->quantization, e->simd);
+                            dwt_reduce(e->planes[c], &e->vertical, e->bands, e->coeffs, e->quantization, RFX_SIMD(e));
                     } else dwt(e, e->planes[c]);
-                    if (pass == ANYKVM_RFX_FIRST) {
-                        memcpy(cache + cache_offset + c * 4096, e->coeffs, 4096 * sizeof(int32_t));
-                        for (size_t j = 0; j < (bk_progressive_official(extra_bits)?4096u:4015u); ++j) {
-                            int32_t v = e->coeffs[j];
-                            unsigned n=bk_progressive_official(extra_bits)?bk_progressive_qbit(extra_bits,c,bk_progressive_band((unsigned)j)):extra_bits;
-                            e->coeffs[j] = j>=4015 ? shift(v,n) : v < 0 ? -shift(-v,n) : shift(v,n);
-                        }
-                        for (size_t j = 4095; j > 4015; --j) e->coeffs[j] -= e->coeffs[j - 1];
+                    if (pass == ANYKVM_RFX_FIRST && RFX_SIMD(e) != ANYKVM_RFX_SIMD_AVX2) {
+                        prepare_first(e, cache + cache_offset + c * 4096, extra_bits, c);
                     }
                     size_t component = e->length;
                     rlgr(e);
                     size_t length = e->length - component;
                     if (length > UINT16_MAX) e->failed = 1;
-                    if (!e->failed) patch_word(e, tile + (pass == ANYKVM_RFX_FIRST ? 15 : 14) + 2 * c, (uint16_t)length);
+                    if (!e->failed)
+                        patch_word(e, tile + (pass == ANYKVM_RFX_FIRST ? 15 : 14) + 2 * c, (uint16_t)length);
                 }
-                if (!e->failed) patch_dword(e, tile + 2, (uint32_t)(e->length - tile));
+                if (!e->failed)
+                    patch_dword(e, tile + 2, (uint32_t)(e->length - tile));
             }
         }
     }
@@ -792,27 +1232,67 @@ static int run_pass(void *context, const uint8_t *pixels, size_t pixel_bytes, in
         block(e, 0xccc2, 6);
     }
     if (e->failed || e->length - packet_start > MAX_OUTPUT) {
-        snprintf(message, capacity, "allocation failed or batch exceeds 256 KiB"); return 0;
+        snprintf(message, capacity, "allocation failed or batch exceeds 256 KiB");
+        return 0;
     }
-    *output = e->output + packet_start; *output_bytes = e->length - packet_start;
+    *output = e->output + packet_start;
+    *output_bytes = e->length - packet_start;
     return 1;
 }
 
-int bk_rfx_run_pass(void *context, const uint8_t *pixels, size_t pixel_bytes, int format,
-               uint32_t width, uint32_t height, const anykvm_rfx_rect *rects,
-               size_t count, uint32_t frame, int first, int pass, unsigned extra_bits,
-               int32_t *cache, size_t cache_count, const uint8_t **output,
-               size_t *output_bytes, char *message, size_t capacity) {
-    return run_pass(context, pixels, pixel_bytes, format, width, height, rects, count,
-        frame, first, pass, extra_bits, cache, cache_count, output, output_bytes, message, capacity, 0, 0);
+#if (defined(ANYKVM_RFX_AVX2) || defined(RFX_NEON)) && !defined(ANYKVM_RFX_CORE_VARIANT)
+typedef struct {
+    __typeof__(bk_rfx_run_pass) *pass;
+    __typeof__(bk_rfx_run_tiles) *tiles;
+    __typeof__(bk_rfx_run_packets) *packets;
+} rfx_core;
+#define RFX_CORE(suffix) {bk_rfx_run_pass_##suffix, bk_rfx_run_tiles_##suffix, bk_rfx_run_packets_##suffix}
+static const rfx_core rfx_cores[] = {
+#if defined(ANYKVM_RFX_AVX2)
+    [ANYKVM_RFX_SIMD_BASELINE] = RFX_CORE(ssse3),
+    [ANYKVM_RFX_SIMD_SSSE3] = RFX_CORE(ssse3),
+    [ANYKVM_RFX_SIMD_SSE41] = RFX_CORE(ssse3),
+    [ANYKVM_RFX_SIMD_AVX] = RFX_CORE(sse42),
+    [ANYKVM_RFX_SIMD_AVX2] = RFX_CORE(avx2),
+    [ANYKVM_RFX_SIMD_AVX512] = RFX_CORE(avx512),
+#else
+    [ANYKVM_RFX_SIMD_BASELINE] = RFX_CORE(neon),
+#endif
+};
+#undef RFX_CORE
+static const rfx_core *selected_core(void *context) {
+    const rfx_encoder *e = context;
+    if (!e || e->simd <= 0 || (unsigned)e->simd >= sizeof(rfx_cores) / sizeof(*rfx_cores)) return NULL;
+    return &rfx_cores[e->simd];
+}
+#endif
+
+int bk_rfx_run_pass(void *context, const uint8_t *pixels, size_t pixel_bytes, int format, uint32_t width,
+                    uint32_t height, const anykvm_rfx_rect *rects, size_t count, uint32_t frame, int first,
+                    int pass, unsigned extra_bits, int16_t *cache, size_t cache_count, const uint8_t **output,
+                    size_t *output_bytes, char *message, size_t capacity) {
+#if (defined(ANYKVM_RFX_AVX2) || defined(RFX_NEON)) && !defined(ANYKVM_RFX_CORE_VARIANT)
+    const rfx_core *core = selected_core(context);
+    if (core) return core->pass(context, pixels, pixel_bytes, format, width, height, rects, count, frame,
+                               first, pass, extra_bits, cache, cache_count, output, output_bytes, message, capacity);
+#endif
+
+    return run_pass(context, pixels, pixel_bytes, format, width, height, rects, count, frame, first, pass,
+                    extra_bits, cache, cache_count, output, output_bytes, message, capacity, 0, 0);
 }
 
-int bk_rfx_run_tiles(void *context, const uint8_t *pixels, size_t pixel_bytes, int format,
-               uint32_t width, uint32_t height, const anykvm_rfx_rect *rects,
-               size_t count, int pass, unsigned extra_bits, int32_t *cache, size_t cache_count,
-               const uint8_t **output, size_t *output_bytes, char *message, size_t capacity) {
-    return run_pass(context, pixels, pixel_bytes, format, width, height, rects, count,
-        0, 0, pass, extra_bits, cache, cache_count, output, output_bytes, message, capacity, 1, 0);
+int bk_rfx_run_tiles(void *context, const uint8_t *pixels, size_t pixel_bytes, int format, uint32_t width,
+                     uint32_t height, const anykvm_rfx_rect *rects, size_t count, int pass,
+                     unsigned extra_bits, int16_t *cache, size_t cache_count, const uint8_t **output,
+                     size_t *output_bytes, char *message, size_t capacity) {
+#if (defined(ANYKVM_RFX_AVX2) || defined(RFX_NEON)) && !defined(ANYKVM_RFX_CORE_VARIANT)
+    const rfx_core *core = selected_core(context);
+    if (core) return core->tiles(context, pixels, pixel_bytes, format, width, height, rects, count,
+                                pass, extra_bits, cache, cache_count, output, output_bytes, message, capacity);
+#endif
+
+    return run_pass(context, pixels, pixel_bytes, format, width, height, rects, count, 0, 0, pass, extra_bits,
+                    cache, cache_count, output, output_bytes, message, capacity, 1, 0);
 }
 
 /* Keep a worker in native code across consecutive packets. Packet lengths let
@@ -820,9 +1300,16 @@ int bk_rfx_run_tiles(void *context, const uint8_t *pixels, size_t pixel_bytes, i
 int bk_rfx_run_packets(void *context, const uint8_t *pixels, size_t pixel_bytes, int format,
                uint32_t width, uint32_t height, const anykvm_rfx_rect *rects, size_t count,
                const size_t *ends, size_t packet_count, uint32_t frame, int first, int pass,
-               unsigned extra_bits, int32_t *cache, size_t cache_count,
+               unsigned extra_bits, int16_t *cache, size_t cache_count,
                const uint8_t **output, size_t *output_bytes, size_t *lengths,
                char *message, size_t capacity) {
+#if (defined(ANYKVM_RFX_AVX2) || defined(RFX_NEON)) && !defined(ANYKVM_RFX_CORE_VARIANT)
+    const rfx_core *core = selected_core(context);
+    if (core) return core->packets(context, pixels, pixel_bytes, format, width, height, rects, count, ends,
+                                  packet_count, frame, first, pass, extra_bits, cache, cache_count,
+                                  output, output_bytes, lengths, message, capacity);
+#endif
+
     rfx_encoder *e = context;
     if (!e || !rects || !ends || !lengths || !output || !output_bytes ||
         packet_count == 0 || packet_count > ANYKVM_RFX_MAX_PACKETS) {
@@ -866,3 +1353,17 @@ int bk_rfx_run(void *context, const uint8_t *pixels, size_t pixel_bytes,
     return bk_rfx_run_format(context, pixels, pixel_bytes, ANYKVM_RFX_BGRA, width, height,
         rects, count, frame, first, output, output_bytes, message, capacity);
 }
+
+#if !defined(ANYKVM_RFX_CORE_VARIANT)
+int bk_rfx_simd(void *context) { return ((rfx_encoder *)context)->simd; }
+void bk_rfx_exchange_output(void *context, uint8_t **data, size_t *capacity) {
+    rfx_encoder *e = context;
+    uint8_t *old_data = e->output;
+    size_t old_capacity = e->capacity;
+    e->output = *data;
+    e->capacity = *capacity;
+    e->length = 0;
+    *data = old_data;
+    *capacity = old_capacity;
+}
+#endif

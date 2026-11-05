@@ -109,29 +109,6 @@ the mouse pointer. Absolute report acceptance and coordinate mapping depend
 on the target OS and require hardware testing. Firmware compilation and
 protocol tests do not confirm Bluetooth pairing or pointer behavior on a target.
 
-## Verification
-
-Run the native protocol tests described in [the shared library guide](../README.md).
-The profile manager can also run without Arduino or attached hardware:
-
-```sh
-c++ -std=c++11 -Wall -Wextra -Werror -fsanitize=address,undefined \
-  -Ifirmware/esp32s3-ble/tests/support -Ifirmware/AnyKVMProtocol/src \
-  firmware/esp32s3-ble/tests/profiles_test.cpp firmware/esp32s3-ble/anykvm_ble/profiles.cpp \
-  -o /tmp/anykvm-profiles-test
-/tmp/anykvm-profiles-test
-```
-
-These tests substitute NVS, the controller and the host event queue. They check
-four host bonds, distinct identities, per-slot mouse modes, targeted reconnect
-filters, single-slot clearing, power-cycle restoration, separate keys for the
-same peer, storage/controller failures, expired requests and corrupt-bank rejection.
-
-After flashing, test pairing, held modifiers, individual key release, dragging,
-scrolling, all four absolute corners, relative motion, USB unplug/replug, target
-disconnect/reconnect, repeated switching among four targets, clearing an inactive
-slot, and bond persistence after power loss. The native tests and compilation
-do not validate real radio connections or the target OS's pairing behavior.
 
 ## References
 

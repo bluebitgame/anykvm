@@ -6,8 +6,7 @@ separately for each chip. There are **six UF2 images covering twelve connection
 combinations**. Board images are not interchangeable.
 
 This firmware controls one target at a time. Keyboard and mouse always use the
-same output family. A future combined-output firmware can use a serial command to select which
-connected target receives input; no extra GPIO select pins are needed.
+same output family. Runtime selection among multiple connected targets is unsupported.
 
 ## Build and flash
 
@@ -66,7 +65,7 @@ They cannot use the same native port to bridge two separate computers. PIO USB
 is a second, independent USB device connection. The native-output firmware
 always exposes CDC plus keyboard and mouse; unused CDC needs no application.
 
-## Shared pin plan and future serial target selection
+## Pin assignments
 
 The authoritative GPIO allocation is [`pins.h`](pins.h), used by all three
 builds. The standard Pico 1/2 header uses the same physical pin positions:
@@ -80,55 +79,9 @@ builds. The standard Pico 1/2 header uses the same physical pin positions:
 - GP6..11 (physical pins 9, 10, 11, 12, 14, 15) and GP14/15 (pins 19/20)
   remain unassigned. There are no GPIO target-selection signals.
 
-UART, PS/2 and PIO USB have no pin overlap, so future combined-output firmware
-can keep several target computers physically attached to independent ports.
-The currently free GP6..9 could accommodate a second PS/2 keyboard/mouse group;
-GP10/11 could be another PIO USB pair alongside GP12/13. Those are possible data
-pin allocations, not GPIO selection signals, and are not enabled by these builds.
-Two PS/2 groups require eight data/clock pins. Two PIO USB device instances need
-additional stack/resource/timing validation: spare GPIO alone does not establish
-that the existing PIO USB library supports two independent device controllers.
-Native USB belongs to one host; when it carries server CDC plus HID, that HID
-output controls the server itself. A different target can stay connected to PIO
-USB or PS/2. The single native controller still cannot attach to two USB hosts.
-
-**Serial command reservation:** `0x24` (`BK_CMD_SELECT_TARGET`), with
-`data[0]` the logical target-port index (0, 1, 2, ...), and `data[1..3]=0`.
-Port indices identify physical keyboard+mouse output groups, **not interface
-types**. A future board/firmware configuration maps each index to its pins and
-backend; for example ports 0/1 can both be PS/2, both PIO USB, or different types. It uses the normal v1 eight-byte frame/CRC and `0x84` command
-result. Selection must release keys/buttons on the old target, route subsequent
-input only to the selected output and reset position state. Existing physical
-connections need not be switched. No additional select wires are involved.
-
-These six builds each contain one output backend. They explicitly return
-`BK_UNSUPPORTED` to `0x24` without changing held keys or output; the command
-number and index semantics are reserved for later combined-output firmware. This
-does not claim runtime multi-target selection is implemented. Future USB and
-PS/2 backends may remain connected/enumerated while only the selected backend
-receives input; this avoids relying on PS/2 hotplug behavior.
-
-### Future USB-server capacity bounds
-
-On standard Pico 1/2 boards, 26 GPIOs are exposed (GP0..22 and GP26..28). A full
-PS/2 target consumes four, giving a **GPIO-only upper bound of six targets**.
-This is not a claim that the current single-target PS/2 timing engine supports
-six ports; all ports still need protocol handling even when only one gets input.
-
-PIO USB D+/D- pairs must be adjacent with the current library. Those exposed
-GPIO ranges permit twelve such pairs if UART is disabled and all GPIOs are
-available. This **twelve-pair wiring bound is not a USB device capacity**: it
-excludes pull-up/disconnect control and VBUS sensing, and the pinned device
-stack supports one controller instance. Inactive USB targets that stay enumerated
-still issue control/interrupt transactions and need timely responses. Pico 1 has
-eight PIO state machines and Pico 2 has twelve; instruction memory, IRQ handling
-and CPU timing also constrain any multi-device stack.
-
-A different future design could disconnect all unselected USB ports and rebind
-one engine to the selected GPIO pair, accepting re-enumeration on every switch.
-That still needs proper per-port pull-up/power handling and cannot be achieved
-by changing the logical target index alone. Current builds initialize both UART
-and CDC; reusing GP0/1 for another target requires a future USB-only control build.
+Each firmware image controls one output family. Runtime switching among
+multiple physical targets is unsupported. Native USB can connect to one host;
+when it carries both CDC and HID, that HID output controls the server itself.
 
 ## Server UART wiring
 
@@ -173,13 +126,11 @@ USB-C receptacle, the breakout must also provide device-side CC resistors.
 Keep target USB VBUS separate from the Pico's supply. For power-off/hotplug-safe
 hardware, gate the D+ pull-up from target VBUS (with regulation to 3.3 V), and
 ensure the circuit does not feed an unpowered target through its data pins.
-GP14/15 are currently free for a future detection/control circuit; these builds
-do not monitor VBUS. A bare always-on D+ pull-up is a powered-bench
+These builds do not monitor VBUS. A bare always-on D+ pull-up is a powered-bench
 setup, not a completed power-management design.
 
-PIO USB runs on core 1 at a 120 MHz system clock; native CDC/UART runs on core 0.
-It starts after native USB configuration, or after ten seconds if no native USB
-host is attached. A temporary not-ready status during startup is expected.
+PIO USB starts after native USB configuration, or after ten seconds if no
+native USB host is attached. A temporary not-ready status during startup is expected.
 Keyboard is boot-protocol capable. Mouse uses report protocol (absolute and
 relative report IDs), so pre-OS mouse support depends on the target firmware.
 
@@ -252,43 +203,9 @@ Bounded output queues/timeouts return `BK_BUSY` when the target cannot keep up;
 as with other adapters, streamed input ACKs are drained by the host and are not
 automatically retried. A success ACK means queued/sent, not consumed by the OS.
 
-## Validation
+## Compatibility
 
-The six Pico 1/2 targets have build verification, plus host-side tests for PS/2
-commands, key sequences, movement/wheel packets, transport ownership, and a
-simulated open-drain bus exercising frame parity, command ACK and host inhibit.
-The Go serial driver tests cover PS/2 discovery and relative-only mode selection.
-Builds do not establish physical compatibility: all twelve new/updated Pico
-connection paths still require board-level acceptance. The separately maintained
-RP2350-USB-A board's previous hardware acceptance does not cover these images.
-
-Useful checks from the repository root:
-
-```sh
-python3 -m unittest discover -s tools -p test_build_firmware.py
-cc -std=c11 -Wall -Wextra -Werror firmware/tests/protocol_test.c -o build/protocol-test
-build/protocol-test
-cc -std=c11 -Wall -Wextra -Werror firmware/tests/pico_test.c \
-  firmware/pico-common/ps2_protocol.c firmware/pico-common/ps2_wire.c -o build/pico-test
-build/pico-test
-go test ./internal/hid
-```
-
-Before hardware acceptance, test both chips for enumeration/reconnect, CDC and
-UART ownership/replies, key release, absolute/relative USB pointing, PS/2 BIOS
-reset/LED/typematic behavior, mouse wheel negotiation, host inhibit, cable lengths
-and supply sequencing. No connected device is flashed by the build script.
-
-## Source layout
-
-- `main.c`, `control.h`: protocol adapter and UART/CDC ownership.
-- `usb.c`, `reports.h`, `tusb_config.h`: native CDC and USB HID descriptors.
-- `pio_output.c`: external GPIO USB output, sharing HID report descriptors.
-- `ps2_output.c`: core/queue/GPIO adapter for the two PS/2 ports.
-- `ps2_protocol.c`, `ps2_wire.c`: platform-independent PS/2 behavior and timing.
-- `pins.h`, `build.cmake`: common pin plan and build definitions.
-- `../AnyKVMProtocol/src/`: protocol framing, commands and common input state.
-
-PIO USB uses the existing checksum-pinned Waveshare library and the shared EP0
-length correction from `../rp2350-usb-a/pio_control.c`. Its independent historical
-board firmware remains a separate target.
+Pico 1/2 board-level compatibility still needs verification on the intended
+hardware. Check keyboard, mouse, reconnect and power sequencing before relying
+on remote access. RP2350-USB-A compatibility does not establish compatibility
+for these separate images.

@@ -2,6 +2,7 @@
 package rtsp
 
 import (
+	"anykvm/internal/tlsconfig"
 	"bufio"
 	"context"
 	"crypto/tls"
@@ -150,7 +151,7 @@ func (d *Device) OpenWithFormat(_, _, _ int) error {
 		return fmt.Errorf("RTSP connect: %w", err)
 	}
 	if u.Scheme == "rtsps" {
-		secure := tls.Client(conn, &tls.Config{ServerName: u.Hostname(), MinVersion: tls.VersionTLS12})
+		secure := tls.Client(conn, tlsconfig.New(&tls.Config{ServerName: u.Hostname()}))
 		conn = secure
 		if err = secure.HandshakeContext(ctx); err != nil {
 			conn.Close()

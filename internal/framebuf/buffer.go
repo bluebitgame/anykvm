@@ -1,15 +1,34 @@
 // Package framebuf shares immutable media bytes across asynchronous consumers.
 package framebuf
 
-import "sync/atomic"
+import (
+	"sync/atomic"
+
+	"anykvm/internal/h26x"
+)
 
 // Buffer owns one reference on creation. Bytes must remain immutable until the
 // last reference is released. Retain requires an existing live reference;
 // every retained reference must be released exactly once.
 type Buffer struct {
-	data []byte
-	refs atomic.Int64
-	free func()
+	data  []byte
+	refs  atomic.Int64
+	free  func()
+	video *h26x.AccessUnit
+}
+
+// NewVideo attaches boundaries produced with the same immutable encoded bytes.
+func NewVideo(data []byte, free func(), video *h26x.AccessUnit) *Buffer {
+	b := New(data, free)
+	b.video = video
+	return b
+}
+
+func (b *Buffer) Video() *h26x.AccessUnit {
+	if b == nil {
+		return nil
+	}
+	return b.video
 }
 
 func New(data []byte, free func()) *Buffer {

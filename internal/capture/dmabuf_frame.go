@@ -53,7 +53,7 @@ func (f *dmabufFrame) SnapshotSurface() (*gpuconv.Surface, *framebuf.Buffer, boo
 	}
 	// Convert performs a GPU copy while the producer's DMA-BUF read fence is
 	// held. The resulting allocation is immutable even if the scanout is reused.
-	image, err := d.converter.Convert(f.source, w, h, false)
+	image, err := d.converter.Convert(f.source, w, h, d.videoCodec == "nv12")
 	if err != nil {
 		return nil, nil, true, err
 	}
@@ -63,7 +63,7 @@ func (f *dmabufFrame) SnapshotSurface() (*gpuconv.Surface, *framebuf.Buffer, boo
 		d.gpuSurfaceLeases.Add(-1)
 	})
 	d.gpuFrames++
-	return &gpuconv.Surface{Width: w, Height: h, Image: image}, owner, true, nil
+	return &gpuconv.Surface{Width: w, Height: h, Image: image, NV12: d.videoCodec == "nv12"}, owner, true, nil
 }
 func (f *dmabufFrame) Submit(videoenc.PixelBufferSubmitter, uint64, bool) (bool, error) {
 	return false, fmt.Errorf("DMA-BUF requires synchronous GPU submission")
@@ -73,8 +73,16 @@ func (f *dmabufFrame) Submit(videoenc.PixelBufferSubmitter, uint64, bool) (bool,
 // source closes its FD or acknowledges its SPICE draw after EncodeSource returns.
 func (*dmabufFrame) Release() {}
 func (f *dmabufFrame) EncodeTexture(e videoenc.Encoder, key bool) ([]byte, bool, error) {
+	b, handled, err := f.EncodeTextureOwned(e, key)
+	if err != nil || !handled {
+		return nil, handled, err
+	}
+	defer b.Release()
+	return append([]byte(nil), b.Bytes()...), true, nil
+}
+func (f *dmabufFrame) EncodeTextureOwned(e videoenc.Encoder, key bool) (*framebuf.Buffer, bool, error) {
 	if encoder, ok := e.(videoenc.DMABUFEncoder); ok {
-		data, handled, err := encoder.EncodeDMABUF(f.source, key)
+		data, handled, err := videoenc.EncodeDMABUFOwned(encoder, f.source, key)
 		if handled && err == nil {
 			f.encoder.gpuFrames++
 		}
@@ -99,7 +107,7 @@ func (f *dmabufFrame) EncodeJPEGRegions(width, height, quality int) (*jpegcodec.
 
 func (f *dmabufFrame) encodeJPEG(width, height, quality int, regions bool) (*framebuf.Buffer, *jpegcodec.RestartJPEG, bool, error) {
 	d := f.encoder
-	if d.jpegDisabled || os.Getenv("ANYKVM_LINUX_GPU_JPEG") == "0" {
+	if d.jpegDisabled || !gpuconv.JPEGEncodingEnabled() || os.Getenv("ANYKVM_LINUX_GPU_JPEG") == "0" {
 		if d.requireGPUEncoding {
 			return nil, nil, true, fmt.Errorf("GPU JPEG disabled")
 		}
@@ -113,13 +121,23 @@ func (f *dmabufFrame) encodeJPEG(width, height, quality int, regions bool) (*fra
 			logging.Infof("capture: Vulkan JPEG DRM source=%d:%d renderer=%d:%d", f.source.DeviceMajor, f.source.DeviceMinor, major, minor)
 		}
 	}
-	var data []byte
+	var buffer *framebuf.Buffer
 	var snapshot *jpegcodec.RestartJPEG
 	if err == nil {
 		if regions {
 			snapshot, err = d.jpegEncoder.EncodeRegions(f.source, width, height, quality)
 		} else {
-			data, err = d.jpegEncoder.EncodeSource(f.source, width, height, quality)
+			if owned, ok := d.jpegEncoder.(interface {
+				EncodeSourceOwned(dmabuf.Frame, int, int, int) (*framebuf.Buffer, error)
+			}); ok {
+				buffer, err = owned.EncodeSourceOwned(f.source, width, height, quality)
+			} else {
+				var data []byte
+				data, err = d.jpegEncoder.EncodeSource(f.source, width, height, quality)
+				if err == nil {
+					buffer = framebuf.New(data, nil)
+				}
+			}
 		}
 	}
 	if err != nil {
@@ -138,7 +156,7 @@ func (f *dmabufFrame) encodeJPEG(width, height, quality int, regions bool) (*fra
 	if regions {
 		return nil, snapshot, true, nil
 	}
-	return framebuf.New(data, nil), nil, true, nil
+	return buffer, nil, true, nil
 }
 
 // Materialize is the explicit pixel path. GPU video and JPEG attempt their
@@ -157,7 +175,7 @@ func (f *dmabufFrame) Materialize(out *Frame) error {
 		logging.Infof("capture: DMA-BUF Vulkan BGRA readback for pixel consumer")
 	}
 	w, h := d.fitOutputSize(out.Width, out.Height)
-	converted, err := d.converter.Convert(f.source, w, h, false)
+	converted, err := d.converter.Convert(f.source, w, h, d.videoCodec == "nv12")
 	if err != nil {
 		return err
 	}

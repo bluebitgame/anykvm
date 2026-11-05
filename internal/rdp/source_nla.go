@@ -6,9 +6,12 @@ import (
 	"crypto/rc4"
 	"crypto/tls"
 	"encoding/asn1"
+	"errors"
 	"fmt"
 	"time"
 )
+
+var errSourceNTLMChallenge = errors.New("receive NTLM challenge")
 
 func sourceNTLM(negotiate, challenge []byte, user, domain, password string) ([]byte, *ntlmSecurity, error) {
 	if len(challenge) < 48 || !bytes.Equal(challenge[:8], ntlmSignature) || le.Uint32(challenge[8:]) != 2 {
@@ -115,20 +118,90 @@ func (s *sourceSession) sendTS(req tsRequest) error {
 	}
 	return s.write(p)
 }
+
+func sourceSPNEGOInitial(negotiate []byte) []byte {
+	mechanisms, _ := asn1.Marshal([]asn1.ObjectIdentifier{ntlmOID})
+	oid, _ := asn1.Marshal(spnegoOID)
+	token, _ := asn1.Marshal(negotiate)
+	fields := join(berValue([]byte{0xa0}, mechanisms), berValue([]byte{0xa2}, token))
+	return berValue([]byte{0x60}, join(oid, berValue([]byte{0xa0}, berValue([]byte{0x30}, fields))))
+}
+
+func sourceSPNEGOAuthenticate(auth, mic []byte) []byte {
+	token, _ := asn1.Marshal(auth)
+	signature, _ := asn1.Marshal(mic)
+	// negState and supportedMech belong to the acceptor's response, not this
+	// initiator token. The MIC protects the exact mechanism list offered above.
+	return berValue([]byte{0xa1}, berValue([]byte{0x30}, join(berValue([]byte{0xa2}, token), berValue([]byte{0xa3}, signature))))
+}
+
+func sourceSPNEGOComplete(token []byte) ([]byte, error) {
+	var outer, sequence asn1.RawValue
+	rest, err := asn1.Unmarshal(token, &outer)
+	if err != nil || len(rest) != 0 || outer.Class != 2 || outer.Tag != 1 || !outer.IsCompound {
+		return nil, errProtocol
+	}
+	rest, err = asn1.Unmarshal(outer.Bytes, &sequence)
+	if err != nil || len(rest) != 0 || sequence.Class != 0 || sequence.Tag != 16 || !sequence.IsCompound {
+		return nil, errProtocol
+	}
+	var mic []byte
+	last := -1
+	for fields := sequence.Bytes; len(fields) > 0; {
+		var field asn1.RawValue
+		fields, err = asn1.Unmarshal(fields, &field)
+		if err != nil || field.Class != 2 || !field.IsCompound || field.Tag <= last {
+			return nil, errProtocol
+		}
+		last = field.Tag
+		switch field.Tag {
+		case 0:
+			var state asn1.Enumerated
+			rest, err = asn1.Unmarshal(field.Bytes, &state)
+			if err != nil || len(rest) != 0 || state != 0 {
+				return nil, errNLAAuth
+			}
+		case 1:
+			var mechanism asn1.ObjectIdentifier
+			rest, err = asn1.Unmarshal(field.Bytes, &mechanism)
+			if err != nil || len(rest) != 0 || !mechanism.Equal(ntlmOID) {
+				return nil, errNLAAuth
+			}
+		case 2:
+			var response []byte
+			rest, err = asn1.Unmarshal(field.Bytes, &response)
+			if err != nil || len(rest) != 0 || len(response) != 0 {
+				return nil, errProtocol
+			}
+		case 3:
+			rest, err = asn1.Unmarshal(field.Bytes, &mic)
+			if err != nil || len(rest) != 0 || len(mic) != 16 {
+				return nil, errProtocol
+			}
+		default:
+			return nil, errProtocol
+		}
+	}
+	return mic, nil
+}
+
 func (s *sourceSession) sourceNLA(conn *tls.Conn, password string) error {
 	negotiate := make([]byte, 40)
 	copy(negotiate, ntlmSignature)
 	le.PutUint32(negotiate[8:], 1)
 	le.PutUint32(negotiate[12:], ntlmRequired|ntlmVersion|ntlmKeyExch|0x00800000)
 	copy(negotiate[32:], []byte{6, 1, 0, 0, 0, 0, 0, 15})
-	if err := s.sendTS(tsRequest{NegoTokens: []negoToken{{Token: negotiate}}}); err != nil {
+	if err := s.sendTS(tsRequest{NegoTokens: []negoToken{{Token: sourceSPNEGOInitial(negotiate)}}}); err != nil {
 		return err
 	}
 	req, err := readTSRequest(conn)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", errSourceNTLMChallenge, err)
 	}
-	if req.Version < 5 || req.ErrorCode != 0 || len(req.NegoTokens) != 1 {
+	if req.ErrorCode != 0 {
+		return fmt.Errorf("NTLM challenge status 0x%08x: %w", req.ErrorCode, errNLAAuth)
+	}
+	if req.Version < 5 || len(req.NegoTokens) != 1 {
 		return errNLAAuth
 	}
 	challenge, wrapped, err := unwrapNTLM(req.NegoTokens[0].Token)
@@ -152,17 +225,36 @@ func (s *sourceSession) sourceNLA(conn *tls.Conn, password string) error {
 		return err
 	}
 	if wrapped {
-		auth = wrapNTLM(auth, false)
+		mechanisms, _ := asn1.Marshal([]asn1.ObjectIdentifier{ntlmOID})
+		auth = sourceSPNEGOAuthenticate(auth, security.mechMIC(mechanisms))
 	}
 	if err = s.sendTS(tsRequest{NegoTokens: []negoToken{{Token: auth}}, ClientNonce: nonce, PubKeyAuth: security.seal(credSSPBinding(pub, nonce, "Client-To-Server"))}); err != nil {
 		return err
 	}
 	req, err = readTSRequest(conn)
 	if err != nil {
-		return err
+		return fmt.Errorf("receive public-key binding after NTLM authentication: %w", err)
 	}
-	if req.Version < 5 || req.ErrorCode != 0 || len(req.PubKeyAuth) == 0 {
+	if req.ErrorCode != 0 {
+		return fmt.Errorf("NTLM authentication status 0x%08x: %w", req.ErrorCode, errNLAAuth)
+	}
+	if req.Version < 5 || len(req.PubKeyAuth) == 0 {
 		return errNLAAuth
+	}
+	if len(req.NegoTokens) > 1 || (!wrapped && len(req.NegoTokens) != 0) {
+		return errProtocol
+	}
+	if len(req.NegoTokens) == 1 {
+		mic, err := sourceSPNEGOComplete(req.NegoTokens[0].Token)
+		if err != nil {
+			return fmt.Errorf("SPNEGO completion: %w", err)
+		}
+		if len(mic) != 0 {
+			mechanisms, _ := asn1.Marshal([]asn1.ObjectIdentifier{ntlmOID})
+			if err := security.verifyMIC(mechanisms, mic); err != nil {
+				return fmt.Errorf("SPNEGO server mechanism MIC: %w", err)
+			}
+		}
 	}
 	binding, err := security.unseal(req.PubKeyAuth)
 	if err != nil || !bytes.Equal(binding, credSSPBinding(pub, nonce, "Server-To-Client")) {

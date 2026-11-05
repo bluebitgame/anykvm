@@ -1,6 +1,7 @@
 package rdp
 
 import (
+	"anykvm/internal/threadqos"
 	"bytes"
 	"fmt"
 	"math"
@@ -126,7 +127,15 @@ func pointerPixel(cs *capture.CursorState, x, y, w, h int) [4]byte {
 	return pixel
 }
 
-func (c *client) capturePointer() ([]byte, error) {
+type pointerCache struct {
+	state  capture.CursorState
+	sx, sy float64
+	wire   []byte
+}
+
+func (c *client) capturePointer() ([]byte, error) { return c.capturePointerCached(nil) }
+
+func (c *client) capturePointerCached(cache *pointerCache) ([]byte, error) {
 	c.s.cursorMu.Lock()
 	defer c.s.cursorMu.Unlock()
 	select {
@@ -148,6 +157,21 @@ func (c *client) capturePointer() ([]byte, error) {
 		return nil, err
 	}
 	sx, sy := c.cursorScale(cs)
+	if cache != nil && cs != nil {
+		old := cache.state
+		if cache.wire != nil && cache.sx == sx && cache.sy == sy && old.Width == cs.Width && old.Height == cs.Height && old.HotX == cs.HotX && old.HotY == cs.HotY && old.SystemDefault == cs.SystemDefault && old.Premultiplied == cs.Premultiplied && ((cs.Revision != 0 && old.Revision == cs.Revision) || (cs.Revision == 0 && old.Revision == 0 && bytes.Equal(old.Image, cs.Image))) {
+			return cache.wire, nil
+		}
+		wire, err := scaledCursorPointer(cs, c.cursorAlpha, c.cursorLimit, sx, sy)
+		if err == nil {
+			cache.state = *cs
+			if cs.Revision == 0 {
+				cache.state.Image = bytes.Clone(cs.Image)
+			}
+			cache.sx, cache.sy, cache.wire = sx, sy, wire
+		}
+		return wire, err
+	}
 	return scaledCursorPointer(cs, c.cursorAlpha, c.cursorLimit, sx, sy)
 }
 
@@ -224,12 +248,16 @@ func pointerFastPath(code byte, data []byte) []byte {
 }
 
 func (c *client) cursorLoop() {
+	restoreQoS := threadqos.UserInteractive()
+	defer restoreQoS()
+
 	ticker := time.NewTicker(time.Second / 30)
 	defer ticker.Stop()
 	last := arrowPointer() // Already sent after Font Map.
+	var cache pointerCache
 	loggedError := false
 	for {
-		p, err := c.capturePointer()
+		p, err := c.capturePointerCached(&cache)
 		if err != nil {
 			if !loggedError {
 				logging.Infof("rdp: cursor capture: %v", err)

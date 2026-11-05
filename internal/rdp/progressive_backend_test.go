@@ -1,12 +1,141 @@
 package rdp
 
 import (
+	"anykvm/internal/gpuconv"
 	"bytes"
 	"errors"
+	"fmt"
 	"math/rand"
+	"reflect"
 	"runtime"
 	"testing"
 )
+
+type backendProbeCompute struct{ closed bool }
+
+func TestProgressiveConfiguredGPUDisabled(t *testing.T) {
+	previous := gpuconv.ProgressiveEncodingEnabled()
+	t.Cleanup(func() { gpuconv.SetProgressiveEncodingEnabled(previous) })
+	gpuconv.SetProgressiveEncodingEnabled(false)
+	t.Setenv("ANYKVM_RDP_PROGRESSIVE_BACKEND", "metal")
+	encoder, err := newProgressiveEncoder(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer encoder.close()
+	if encoder.gpuSurface() || encoder.required {
+		t.Fatal("configuration disable did not select an automatic CPU backend")
+	}
+}
+
+func TestProgressiveGPUDisabledPolicy(t *testing.T) {
+	for _, mode := range []string{"", "auto", "gpu", "metal", "vulkan", "d3d11"} {
+		for _, cpuAvailable := range []bool{true, false} {
+			t.Run(mode+"/"+fmt.Sprint(cpuAvailable), func(t *testing.T) {
+				cpuCalls := 0
+				encoder, err := openProgressiveEncoderPolicy(0, mode, false,
+					func(string, int) (nativeProgressiveCodec, error) {
+						t.Fatal("disabled GPU encoder was initialized")
+						return nil, nil
+					}, func(string, int) (nativeProgressiveCodec, error) {
+						cpuCalls++
+						if !cpuAvailable {
+							return nil, errProgressiveNativeUnavailable
+						}
+						return &failedProgressiveCodec{}, nil
+					})
+				if err != nil || cpuCalls != 1 || encoder.required || encoder.gpuSurface() {
+					t.Fatalf("invalid CPU fallback: %v", err)
+				}
+				if (encoder.native != nil) != cpuAvailable {
+					t.Fatal("Go fallback did not follow native CPU availability")
+				}
+				encoder.close()
+			})
+		}
+	}
+}
+
+func (*backendProbeCompute) RunTiles([]byte, []uint32) ([]byte, []uint32, error) {
+	return nil, nil, errors.New("unexpected GPU dispatch during initialization")
+}
+func (c *backendProbeCompute) Close() { c.closed = true }
+
+func TestProgressiveAutoGPUSelection(t *testing.T) {
+	for _, mode := range []string{"", "auto"} {
+		for _, tc := range []struct {
+			name           string
+			gpuErr, cpuErr error
+		}{
+			{"GPU", nil, nil},
+			{"unsupported GPU", errors.New("no supported device"), nil},
+			{"GPU initialization failure", errors.New("shader compilation failed"), nil},
+			{"Go fallback", errors.New("no supported device"), errProgressiveNativeUnavailable},
+		} {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				compute := &backendProbeCompute{}
+				gpu := &gpuProgressiveCodec{compute: compute}
+				cpu := &failedProgressiveCodec{}
+				var calls []string
+				e, err := openProgressiveEncoder(0, mode, func(got string, q int) (nativeProgressiveCodec, error) {
+					calls = append(calls, got)
+					if q != DefaultProgressiveQuantization {
+						t.Fatal("GPU received unnormalized quantization")
+					}
+					if tc.gpuErr != nil {
+						return nil, tc.gpuErr
+					}
+					return gpu, nil
+				}, func(got string, q int) (nativeProgressiveCodec, error) {
+					calls = append(calls, "cpu:"+got)
+					if tc.cpuErr != nil {
+						return nil, tc.cpuErr
+					}
+					return cpu, nil
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantCalls := []string{"gpu"}
+				if tc.gpuErr == nil {
+					if e.native != gpu || !e.gpuSurface() || !e.required {
+						t.Fatal("auto did not retain the GPU encoder and resident cache policy")
+					}
+				} else {
+					wantCalls = append(wantCalls, "cpu:"+mode)
+					if e.required || e.gpuSurface() || (tc.cpuErr == nil && e.native != cpu) || (tc.cpuErr != nil && e.native != nil) {
+						t.Fatal("CPU fallback retained GPU capture or forced backend state")
+					}
+				}
+				if !reflect.DeepEqual(calls, wantCalls) {
+					t.Fatalf("initialization order=%v want=%v", calls, wantCalls)
+				}
+				e.close()
+				if (tc.gpuErr == nil && !compute.closed) || (tc.gpuErr != nil && tc.cpuErr == nil && !cpu.closed) {
+					t.Fatal("selected backend leaked on close")
+				}
+			})
+		}
+	}
+}
+
+func TestProgressiveForcedGPUDoesNotFallBack(t *testing.T) {
+	failed := errors.New("GPU initialization failed")
+	for _, mode := range []string{"gpu", "metal", "vulkan", "d3d11"} {
+		e, err := openProgressiveEncoder(6, mode, func(string, int) (nativeProgressiveCodec, error) {
+			return nil, failed
+		}, func(string, int) (nativeProgressiveCodec, error) {
+			t.Fatal("forced GPU mode tried CPU")
+			return nil, nil
+		})
+		if !errors.Is(err, failed) {
+			t.Fatalf("%s lost initialization error: %v", mode, err)
+		}
+		if e != nil {
+			e.close()
+		}
+	}
+}
 
 type failedProgressiveCodec struct{ closed bool }
 
@@ -47,6 +176,10 @@ func progressivePixels(w, h int, pattern string) []byte {
 				pixels[i], pixels[i+1], pixels[i+2] = 13, 79, 201
 			case "gradient":
 				pixels[i], pixels[i+1], pixels[i+2] = byte(x), byte(y), byte(x+y)
+			case "checker":
+				// Extrapolated 64x64 corners can exceed int16 before quantization.
+				v := byte(((x ^ y) & 1) * 255)
+				pixels[i], pixels[i+1], pixels[i+2] = v, v, v
 			case "edge":
 				v := byte(0)
 				if x%9 < 4 || y%13 < 5 {
@@ -63,7 +196,7 @@ func progressivePixels(w, h int, pattern string) []byte {
 }
 
 func TestProgressiveNativeMatchesGo(t *testing.T) {
-	for _, mode := range []string{"native-scalar", "native-sse2", "native-avx2"} {
+	for _, mode := range []string{"native-scalar", "native-sse2", "native-ssse3", "native-sse41", "native-sse42", "native-avx", "native-avx2", "native-avx512"} {
 		t.Run(mode, func(t *testing.T) {
 			testProgressiveNativeMatchesGo(t, mode)
 		})
@@ -87,9 +220,17 @@ func testProgressiveNativeMatchesGo(t *testing.T, mode string) {
 	wantBackend := "native C scalar"
 	switch mode {
 	case "native-sse2":
-		wantBackend = "native C SSE2"
+		wantBackend = "native C SSE3/SSSE3"
+	case "native-ssse3":
+		wantBackend = "native C SSE3/SSSE3"
+	case "native-sse41":
+		wantBackend = "native C SSE3/SSSE3"
+	case "native-sse42", "native-avx":
+		wantBackend = "native C SSE4.2/AVX"
 	case "native-avx2":
 		wantBackend = "native C AVX2"
+	case "native-avx512":
+		wantBackend = "native C AVX-512"
 	case "native":
 		switch runtime.GOARCH {
 		case "arm64":
@@ -163,7 +304,7 @@ func TestProgressiveBackendLifecycle(t *testing.T) {
 	if _, err := newProgressiveEncoder(0); err == nil {
 		t.Fatal("invalid backend selection accepted")
 	}
-	for _, mode := range []string{"native", "native-scalar", "native-sse2", "native-avx2", "auto"} {
+	for _, mode := range []string{"native", "native-scalar", "native-sse2", "native-ssse3", "native-sse41", "native-sse42", "native-avx", "native-avx2", "native-avx512"} {
 		t.Setenv("ANYKVM_RDP_PROGRESSIVE_BACKEND", mode)
 		e, err := newProgressiveEncoder(0)
 		if errors.Is(err, errProgressiveNativeUnavailable) || errors.Is(err, errProgressiveSIMDUnavailable) {
@@ -175,14 +316,21 @@ func TestProgressiveBackendLifecycle(t *testing.T) {
 		if mode == "native-scalar" && e.backend() != "native C scalar" {
 			t.Fatalf("scalar selection failed: %s", e.backend())
 		}
-		if mode == "native" || mode == "auto" {
-			// Check automatic dispatch against forced AVX2
-			// availability, then exercise the selected entry point as well.
-			if avx2, err := newNativeProgressive("native-avx2", DefaultProgressiveQuantization); err == nil {
-				avx2.close()
-				if e.backend() != "native C AVX2" {
-					t.Fatalf("auto missed available AVX2: %s", e.backend())
+		if mode == "native" {
+			// Select the widest available guarded implementation.
+			for _, want := range []struct{ mode, label string }{
+				{"native-avx512", "native C AVX-512"}, {"native-avx2", "native C AVX2"},
+				{"native-avx", "native C SSE4.2/AVX"}, {"native-ssse3", "native C SSE3/SSSE3"},
+			} {
+				forced, err := newNativeProgressive(want.mode, DefaultProgressiveQuantization)
+				if err != nil {
+					continue
 				}
+				forced.close()
+				if e.backend() != want.label {
+					t.Fatalf("auto missed %s: %s", want.mode, e.backend())
+				}
+				break
 			}
 			out, err := e.encode(pixels, 128, 128, []bitmapRect{{0, 0, 128, 128}}, 1)
 			if err != nil || !bytes.Equal(out, encodeProgressive(pixels, 128, 128, bitmapRect{0, 0, 128, 128}, 1, true, DefaultProgressiveQuantization)) {

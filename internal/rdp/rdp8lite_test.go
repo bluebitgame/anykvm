@@ -90,6 +90,20 @@ func TestRDP8LiteHistoryAndLengthBoundaries(t *testing.T) {
 	}
 }
 
+func TestRDP8LiteRawBorrowsPacketAndOwnsHistory(t *testing.T) {
+	var d rdp8LiteDecoder
+	packet := []byte{0xe0, 6, 0x49}
+	out, err := d.decode(packet)
+	if err != nil || len(out) != 1 || &out[0] != &packet[2] {
+		t.Fatal("raw packet copied", err)
+	}
+	packet[2] = 0
+	out, err = d.decode(liteTestPacket("10001 00001 0"))
+	if err != nil || !bytes.Equal(out, []byte{0x49, 0x49, 0x49}) {
+		t.Fatal("history depended on packet storage", err)
+	}
+}
+
 func TestRDP8LiteInvalidDataAndHistoryCommit(t *testing.T) {
 	var d rdp8LiteDecoder
 	if _, err := d.decode([]byte{0xe0, 6, 0x49}); err != nil {

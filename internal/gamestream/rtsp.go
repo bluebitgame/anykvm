@@ -191,7 +191,7 @@ func (x *streamSession) handleRTSP(r rtspRequest) []byte {
 	case "DESCRIBE":
 		extra["Content-Type"] = "application/sdp"
 		body = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=AnyKVM\r\nt=0 0\r\na=x-ss-general.featureFlags:0\r\na=x-ss-general.encryptionSupported:7\r\na=x-ss-general.encryptionRequested:1\r\na=fmtp:97 surround-params=21101\r\na=fmtp:97 surround-params=21101\r\n"
-		if x.server.supportsHEVC(x.machine) {
+		if x.server.supportsHEVC(x.machine) || x.server.supports444(x.machine, "hevc") {
 			// GameStream detects HEVC from this legacy GameStream SDP marker.
 			// Real VPS/SPS/PPS are supplied with each recovery frame over video UDP.
 			body += "a=fmtp:96 sprop-parameter-sets=AAAAAU\r\n"
@@ -273,11 +273,15 @@ func (x *streamSession) announce(data []byte) error {
 		}
 		return v
 	}
+	chroma := get("x-ss-video[0].chromaSamplingType", 0)
+	if chroma < 0 || chroma > 1 || get("x-nv-video[0].dynamicRangeMode", 0) != 0 {
+		return errors.New("only SDR 8-bit 420 or 444 is supported")
+	}
 	codec := "h264"
 	switch get("x-nv-vqos[0].bitStreamFormat", 0) {
 	case 0:
 	case 1:
-		if !x.server.supportsHEVC(x.machine) {
+		if chroma == 0 && !x.server.supportsHEVC(x.machine) {
 			return errors.New("HEVC is unavailable for this target")
 		}
 		codec = "hevc"
@@ -289,8 +293,8 @@ func (x *streamSession) announce(data []byte) error {
 	default:
 		return errors.New("unsupported video codec")
 	}
-	if get("x-nv-video[0].dynamicRangeMode", 0) != 0 || get("x-ss-video[0].chromaSamplingType", 0) != 0 {
-		return errors.New("only SDR 8-bit 4:2:0 is supported")
+	if chroma == 1 && !x.server.supports444(x.machine, codec) {
+		return errors.New("native hardware 444 is unavailable for this target and codec")
 	}
 	if get("x-nv-general.useReliableUdp", 13) != 13 {
 		return errors.New("encrypted control protocol 13 required")
@@ -298,7 +302,7 @@ func (x *streamSession) announce(data []byte) error {
 	if get("x-nv-audio.surround.numChannels", 2) != 2 {
 		return errors.New("select Stereo audio in the GameStream client")
 	}
-	o := streamOptions{Codec: codec, Width: a["x-nv-video[0].clientViewportWd"], Height: a["x-nv-video[0].clientViewportHt"], FPS: a["x-nv-video[0].maxFPS"], Bitrate: get("x-nv-vqos[0].bw.maximumBitrateKbps", 10000), PacketSize: get("x-nv-video[0].packetSize", 1024), MinFEC: get("x-nv-vqos[0].fec.minRequiredFecPackets", 2), AudioDuration: get("x-nv-aqos.packetDuration", 5), Encryption: get("x-ss-general.encryptionEnabled", 0), Features: get("x-ml-general.featureFlags", 0)}
+	o := streamOptions{Chroma444: chroma == 1, Codec: codec, Width: a["x-nv-video[0].clientViewportWd"], Height: a["x-nv-video[0].clientViewportHt"], FPS: a["x-nv-video[0].maxFPS"], Bitrate: get("x-nv-vqos[0].bw.maximumBitrateKbps", 10000), PacketSize: get("x-nv-video[0].packetSize", 1024), MinFEC: get("x-nv-vqos[0].fec.minRequiredFecPackets", 2), AudioDuration: get("x-nv-aqos.packetDuration", 5), Encryption: get("x-ss-general.encryptionEnabled", 0), Features: get("x-ml-general.featureFlags", 0)}
 	if get("x-nv-general.featureFlags", 0)&0x20 != 0 {
 		o.Encryption |= 4
 	}

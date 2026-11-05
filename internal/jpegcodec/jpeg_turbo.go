@@ -82,13 +82,17 @@ func encodeBGRA(pixels []byte, width, height, quality int) ([]byte, error) {
 	return append([]byte(nil), b.Bytes()...), nil
 }
 func encodeBGRAOwned(pixels []byte, width, height, quality int) (*framebuf.Buffer, error) {
+	return encodeBGRAStridedOwned(pixels, width, height, width*4, quality)
+}
+
+func encodeBGRAStridedOwned(pixels []byte, width, height, stride, quality int) (*framebuf.Buffer, error) {
 	if !loadTurbo() {
-		return encodeFallbackOwned(pixels, width, height, quality)
+		return encodeFallbackOwned(packBGRARows(pixels, width, height, stride), width, height, quality)
 	}
 	var data *C.uchar
 	var size C.ulong
 	var message [512]C.char
-	ok := C.bk_tj_encode((*C.uchar)(unsafe.Pointer(&pixels[0])), C.int(width), C.int(height), C.int(quality), &data, &size, &message[0], C.size_t(len(message)))
+	ok := C.bk_tj_encode((*C.uchar)(unsafe.Pointer(&pixels[0])), C.int(width), C.int(height), C.int(stride), C.int(quality), &data, &size, &message[0], C.size_t(len(message)))
 	runtime.KeepAlive(pixels)
 	if data != nil {
 		defer func() {
@@ -98,10 +102,10 @@ func encodeBGRAOwned(pixels []byte, width, height, quality int) (*framebuf.Buffe
 		}()
 	}
 	if ok == 0 {
-		return encodeFallbackOwned(pixels, width, height, quality)
+		return encodeFallbackOwned(packBGRARows(pixels, width, height, stride), width, height, quality)
 	}
 	if data == nil || size < 1 || size > 1<<31-1 {
-		return encodeFallbackOwned(pixels, width, height, quality)
+		return encodeFallbackOwned(packBGRARows(pixels, width, height, stride), width, height, quality)
 	}
 	owned := data
 	bytes := unsafe.Slice((*byte)(unsafe.Pointer(data)), int(size))

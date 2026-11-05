@@ -8,7 +8,8 @@ import "image"
 // merge consecutive intervals when replacing a frame.
 type DesktopDamage struct {
 	Moves                      []DesktopMove
-	Coalesced                  bool // A queue dropped an intermediate acquisition; moves cannot be replayed.
+	TileMotion                 *DesktopTileMotion // Independent of dirty validity and acquisition coalescing.
+	Coalesced                  bool               // A queue dropped an intermediate acquisition; moves cannot be replayed.
 	Stream, Previous, Sequence uint64
 	SourceWidth, SourceHeight  int
 	Valid                      bool
@@ -57,6 +58,16 @@ func (s desktopDamageState) candidateTiles(d *DesktopDamage, width, height, rota
 		case 270:
 			r = image.Rect(r.Min.Y, sw-r.Max.X, r.Max.Y, sw-r.Min.X)
 		}
+		// Include neighboring source texels before scaling: bilinear filtering
+		// can spread one changed source pixel across many upscaled pixels.
+		if width != dw {
+			r.Min.X = max(0, r.Min.X-1)
+			r.Max.X = min(dw, r.Max.X+1)
+		}
+		if height != dh {
+			r.Min.Y = max(0, r.Min.Y-1)
+			r.Max.Y = min(dh, r.Max.Y+1)
+		}
 		// Outward scaling plus a one-pixel halo covers nearest-neighbor sample
 		// centers and shader float rounding, including upscaled and clipped edges.
 		x0 := max(0, int(int64(r.Min.X)*int64(width)/int64(dw))-1)
@@ -90,11 +101,7 @@ type DesktopDamageState struct{ state desktopDamageState }
 
 func (s *DesktopDamageState) Commit(d *DesktopDamage) { s.state.commit(d) }
 func (s DesktopDamageState) CandidateTiles(d *DesktopDamage, width, height, rotation int) ([]uint32, bool) {
-	ids, valid := s.state.candidateTiles(d, width, height, rotation)
-	if valid && damageNearFull(ids, width, height) {
-		return nil, false
-	}
-	return ids, valid
+	return s.state.candidateTiles(d, width, height, rotation)
 }
 
 // MergeDesktopDamage carries updates from a replaced queued frame into its
@@ -105,6 +112,7 @@ func MergeDesktopDamage(previous, next *DesktopDamage) *DesktopDamage {
 		return nil
 	}
 	merged := *next
+	merged.TileMotion = mergeDesktopTileMotion(previous, next)
 	merged.Moves, merged.Coalesced = nil, true
 	merged.Rects = nil
 	merged.Valid = false
@@ -120,7 +128,7 @@ func MergeDesktopDamage(previous, next *DesktopDamage) *DesktopDamage {
 	state := desktopDamageState{stream: merged.Stream, sequence: merged.Previous, valid: true}
 	ids, valid := state.candidateTiles(&merged, merged.SourceWidth, merged.SourceHeight, 0)
 	merged.Rects = nil
-	if !valid || damageNearFull(ids, merged.SourceWidth, merged.SourceHeight) {
+	if !valid {
 		merged.Valid = false
 		return &merged
 	}
@@ -146,21 +154,6 @@ func damageTileRects(ids []uint32, width, height int) []image.Rectangle {
 	return rects
 }
 
-// Use pixel area, including clipped edge tiles, rather than rectangle area or
-// summed overlaps. At 80% coverage a full comparison avoids filtering overhead.
-func damageNearFull(ids []uint32, width, height int) bool {
-	if width <= 0 || height <= 0 {
-		return true
-	}
-	cols := (width + 63) / 64
-	area := int64(0)
-	for _, id := range ids {
-		x, y := (int(id)%cols)*64, (int(id)/cols)*64
-		area += int64(min(64, width-x)) * int64(min(64, height-y))
-	}
-	return area*5 >= int64(width)*int64(height)*4
-}
-
 // DesktopDamageAccumulator bridges acquired pictures that a capture/encoding
 // stage drops before producing output. Call Consumed only after an output was
 // produced; network queues track their own immutable damage intervals.
@@ -176,6 +169,7 @@ func (a *DesktopDamageAccumulator) Add(d *DesktopDamage, rotation int) *DesktopD
 		if rotation != a.rotation && d != nil {
 			invalid := *d
 			invalid.Valid, invalid.Rects = false, nil
+			invalid.TileMotion = nil
 			d = &invalid
 		}
 	}
@@ -194,6 +188,7 @@ func MapDesktopDamage(d *DesktopDamage, width, height, rotation int) *DesktopDam
 	mapped.SourceWidth, mapped.SourceHeight = width, height
 	mapped.Rects, mapped.Valid = nil, false
 	mapped.Moves = nil
+	mapped.TileMotion = MapDesktopTileMotion(d, width, height, rotation, image.Rect(0, 0, width, height))
 	state := DesktopDamageState{state: desktopDamageState{stream: d.Stream, sequence: d.Previous, valid: d.Stream != 0}}
 	ids, valid := state.state.candidateTiles(d, width, height, rotation)
 	if valid {
@@ -210,7 +205,7 @@ func MapDesktopDamage(d *DesktopDamage, width, height, rotation int) *DesktopDam
 type DesktopMove struct{ Source, Destination image.Rectangle }
 
 // Continuous permits move reuse only across a single, unmerged acquisition.
-// Area thresholds affect comparison dispatch, not the safety of a copy.
+// Accumulated tile motion has its own reference and does not use this guard.
 func (s DesktopDamageState) Continuous(d *DesktopDamage) bool {
 	return d != nil && d.Valid && !d.Coalesced && s.state.valid && d.Stream == s.state.stream && d.Previous == s.state.sequence && d.Sequence > d.Previous
 }

@@ -50,7 +50,11 @@ func buildMachines(cfg Config) []*bridge.MachineSession {
 		ms.CapH = ch
 		mode, _ := capture.ParseMode(mc.Video.Mode)
 		ms.CapScale = mode.Scale
-		ms.AutoResolution = capture.ResolutionFollowsClient(mc.Video.Mode)
+		ms.AutoResolution = capture.ResolutionFollowsClient(mc.Video.Mode) ||
+			(capture.IsVirtualScreenDevice(mc.Video.Source) && mode.Width == 0 && mode.Height == 0)
+		if capture.IsScreenDevice(mc.Video.Source) && !capture.IsVirtualScreenDevice(mc.Video.Source) {
+			ms.AutoResolution = false // Physical screen modes remain user-managed.
+		}
 		ms.CursorRendering = mc.Video.CursorRendering
 
 		dev, androidSess := newCaptureSession(mc)
@@ -152,11 +156,10 @@ func newCaptureSession(mc TargetConfig) (capture.Device, *scrcpy.Session) {
 	if vnc.IsVNCDevice(mc.Video.Source) {
 		dev, err := vnc.NewVNCClient(mc.Video.Source)
 		if err != nil {
-			logging.Infof("AnyKVM: VNC device error: %v", err)
-			return capture.NewDevice(mc.Video.Source), nil
+			return capture.Failed(err), nil
 		}
 		dev.SetWakeOnLAN(mc.WoL)
-		log.Printf("AnyKVM: VNC capture device %v", mc.Video.Source)
+		logging.Infof("AnyKVM: VNC capture source configured")
 		return dev, nil
 	}
 	if !scrcpy.IsAndroidDevice(mc.Video.Source) {

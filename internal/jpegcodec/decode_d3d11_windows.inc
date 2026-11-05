@@ -1,10 +1,5 @@
 // Shared device/compiler helpers are defined in d3d11_windows.c.
-typedef struct {
-    ID3D11Buffer *buffer;
-    ID3D11ShaderResourceView *srv;
-    ID3D11UnorderedAccessView *uav;
-    UINT bytes;
-} decode_buffer;
+typedef bk_d3d_buffer decode_buffer;
 struct bk_jpeg_decoder {
     ID3D11Device *device;
     ID3D11DeviceContext *context;
@@ -16,11 +11,7 @@ struct bk_jpeg_decoder {
 void bk_jpeg_decoder_close(bk_jpeg_decoder *d) {
     if (!d) return;
     if (d->context) ID3D11DeviceContext_ClearState(d->context);
-    for (int i=0;i<6;i++) {
-        DROP(ID3D11ShaderResourceView,d->buffers[i].srv);
-        DROP(ID3D11UnorderedAccessView,d->buffers[i].uav);
-        DROP(ID3D11Buffer,d->buffers[i].buffer);
-    }
+    for(int i=0;i<6;i++)bk_d3d_buffer_free(&d->buffers[i]);
     DROP(ID3D11Buffer,d->readback); DROP(ID3D11Buffer,d->status);
     DROP(ID3D11ComputeShader,d->entropy); DROP(ID3D11ComputeShader,d->idct); DROP(ID3D11ComputeShader,d->pack);
     DROP(ID3D11DeviceContext,d->context); DROP(ID3D11Device,d->device); free(d);
@@ -60,28 +51,11 @@ done:
     return d;
 }
 static HRESULT decode_buffer_ensure(bk_jpeg_decoder *d,int slot,UINT bytes) {
-    decode_buffer *b=&d->buffers[slot];
-    if (b->bytes>=bytes) return S_OK;
-    DROP(ID3D11ShaderResourceView,b->srv); DROP(ID3D11UnorderedAccessView,b->uav); DROP(ID3D11Buffer,b->buffer); b->bytes=0;
-    int structured=slot==2||slot==3;
-    D3D11_BUFFER_DESC desc={.ByteWidth=bytes,.Usage=D3D11_USAGE_DEFAULT,
-        .BindFlags=slot<2?D3D11_BIND_SHADER_RESOURCE:D3D11_BIND_UNORDERED_ACCESS,
-        .MiscFlags=structured?D3D11_RESOURCE_MISC_BUFFER_STRUCTURED:D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS,
-        .StructureByteStride=structured?4:0};
-    HRESULT hr=ID3D11Device_CreateBuffer(d->device,&desc,NULL,&b->buffer);
-    if (FAILED(hr)) return hr;
-    if (slot<2) {
-        D3D11_SHADER_RESOURCE_VIEW_DESC view={.Format=DXGI_FORMAT_R32_TYPELESS,.ViewDimension=D3D11_SRV_DIMENSION_BUFFEREX};
-        view.BufferEx.NumElements=bytes/4; view.BufferEx.Flags=D3D11_BUFFEREX_SRV_FLAG_RAW;
-        hr=ID3D11Device_CreateShaderResourceView(d->device,(ID3D11Resource *)b->buffer,&view,&b->srv);
-    } else {
-        D3D11_UNORDERED_ACCESS_VIEW_DESC view={.Format=structured?DXGI_FORMAT_UNKNOWN:DXGI_FORMAT_R32_TYPELESS,.ViewDimension=D3D11_UAV_DIMENSION_BUFFER};
-        view.Buffer.NumElements=bytes/4; view.Buffer.Flags=structured?0:D3D11_BUFFER_UAV_FLAG_RAW;
-        hr=ID3D11Device_CreateUnorderedAccessView(d->device,(ID3D11Resource *)b->buffer,&view,&b->uav);
-    }
-    if (SUCCEEDED(hr)) b->bytes=bytes;
-    return hr;
+    return bk_d3d_buffer_reserve(d->device,&d->buffers[slot],bytes,
+        slot<2?D3D11_BIND_SHADER_RESOURCE:D3D11_BIND_UNORDERED_ACCESS,
+        slot==2||slot==3?D3D11_RESOURCE_MISC_BUFFER_STRUCTURED:D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS,0);
 }
+
 int bk_jpeg_decoder_decode(bk_jpeg_decoder *d,const uint8_t *input,size_t input_bytes,const uint32_t *meta,size_t meta_bytes,
                            uint8_t *output,size_t output_bytes,char *error,size_t capacity) {
     if (!d||!input||!meta||!output||meta_bytes<2056*4||input_bytes<4||input_bytes>128u*1024*1024||
@@ -103,11 +77,9 @@ int bk_jpeg_decoder_decode(bk_jpeg_decoder *d,const uint8_t *input,size_t input_
     ID3D11DeviceContext_CSSetUnorderedAccessViews(d->context,0,4,uavs,NULL);
     ID3D11DeviceContext_CSSetShader(d->context,d->entropy,NULL,0);
     ID3D11DeviceContext_Dispatch(d->context,(meta[9]+63)/64,1,1);
+    // The following shaders check decodeStatus themselves. Unbind/rebind
+    // dependent UAVs; do not stop the GPU graph for CPU entropy validation.
     ID3D11DeviceContext_ClearState(d->context);
-    ID3D11DeviceContext_CopyResource(d->context,(ID3D11Resource *)d->status,(ID3D11Resource *)d->buffers[5].buffer);
-    TRY(ID3D11DeviceContext_Map(d->context,(ID3D11Resource *)d->status,0,D3D11_MAP_READ,0,&mapped));
-    UINT invalid=*(UINT *)mapped.pData; ID3D11DeviceContext_Unmap(d->context,(ID3D11Resource *)d->status,0);
-    if (invalid) { snprintf(error,capacity,"invalid JPEG entropy"); hr=E_INVALIDARG; goto done; }
     ID3D11DeviceContext_CSSetShaderResources(d->context,0,2,srvs);
     ID3D11DeviceContext_CSSetUnorderedAccessViews(d->context,0,4,uavs,NULL);
     ID3D11DeviceContext_CSSetShader(d->context,d->idct,NULL,0);
@@ -118,12 +90,22 @@ int bk_jpeg_decoder_decode(bk_jpeg_decoder *d,const uint8_t *input,size_t input_
     ID3D11DeviceContext_CSSetShader(d->context,d->pack,NULL,0);
     ID3D11DeviceContext_Dispatch(d->context,min(256u,(sizes[4]/4+63)/64),(sizes[4]/4+16383)/16384,1);
     ID3D11DeviceContext_ClearState(d->context);
-    if (d->readback_bytes!=d->buffers[4].bytes) {
+    if (d->readback_bytes<sizes[4]) {
         DROP(ID3D11Buffer,d->readback); d->readback_bytes=0;
-        D3D11_BUFFER_DESC desc={.ByteWidth=d->buffers[4].bytes,.Usage=D3D11_USAGE_STAGING,.CPUAccessFlags=D3D11_CPU_ACCESS_READ};
+        D3D11_BUFFER_DESC desc={.ByteWidth=sizes[4],.Usage=D3D11_USAGE_STAGING,.CPUAccessFlags=D3D11_CPU_ACCESS_READ};
         TRY(ID3D11Device_CreateBuffer(d->device,&desc,NULL,&d->readback)); d->readback_bytes=desc.ByteWidth;
     }
-    ID3D11DeviceContext_CopyResource(d->context,(ID3D11Resource *)d->readback,(ID3D11Resource *)d->buffers[4].buffer);
+    // A retained GPU allocation may belong to a larger preceding frame. Copy
+    // only this frame's NV12 range instead of its unused allocation tail.
+    box.right=sizes[4];
+    ID3D11DeviceContext_CopySubresourceRegion(d->context,(ID3D11Resource *)d->readback,0,0,0,0,(ID3D11Resource *)d->buffers[4].buffer,0,&box);
+    // Queue both final copies before the first map. Waiting for this trailing
+    // status also completes the output copy; no CPU round trip separates
+    // Huffman decoding, IDCT, packing, and output transfer.
+    ID3D11DeviceContext_CopyResource(d->context,(ID3D11Resource *)d->status,(ID3D11Resource *)d->buffers[5].buffer);
+    TRY(ID3D11DeviceContext_Map(d->context,(ID3D11Resource *)d->status,0,D3D11_MAP_READ,0,&mapped));
+    UINT invalid=*(UINT *)mapped.pData; ID3D11DeviceContext_Unmap(d->context,(ID3D11Resource *)d->status,0);
+    if (invalid) { snprintf(error,capacity,"invalid JPEG entropy"); hr=E_INVALIDARG; goto done; }
     TRY(ID3D11DeviceContext_Map(d->context,(ID3D11Resource *)d->readback,0,D3D11_MAP_READ,0,&mapped));
     memcpy(output,mapped.pData,output_bytes); ID3D11DeviceContext_Unmap(d->context,(ID3D11Resource *)d->readback,0);
 done:

@@ -61,6 +61,10 @@ func TestScreenScaleConfigRoundTrip(t *testing.T) {
 		if err := validateConfig(cfg); err == nil {
 			t.Fatal("unsupported network scaling accepted")
 		}
+		cfg.Targets[0].Video.Source = "screen:virtual"
+		if err := validateConfig(cfg); err == nil {
+			t.Fatal("virtual desktop output scaling accepted")
+		}
 	}
 }
 

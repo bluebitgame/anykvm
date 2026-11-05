@@ -30,6 +30,13 @@ func ConfigDevices() map[string][]DeviceOption {
 
 func discoverDevices(includeIOS bool) map[string][]DeviceOption {
 	video := screenOptions(capture.ListScreens())
+	if capture.VirtualDisplayAvailable() {
+		label := "Virtual display (CGVirtualDisplay)"
+		if runtime.GOOS == "windows" {
+			label = "Virtual display (AnyKVM IDD)"
+		}
+		video = appendOption(video, "screen:virtual", label)
+	}
 	for _, device := range capture.ListNativeVideoDevices(includeIOS) {
 		video = appendOption(video, device, device)
 	}

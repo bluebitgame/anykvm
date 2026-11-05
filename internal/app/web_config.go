@@ -192,6 +192,7 @@ func restartReasons(previous, next Config) []string {
 		reasons = append(reasons, "VNC service settings")
 	}
 	previousRDP := previous.RDP
+	previousRDP.RLE = next.RDP.RLE
 	if previous.RDP.Clipboard != next.RDP.Clipboard || previous.RDP.ClipboardOptions != next.RDP.ClipboardOptions {
 		reasons = append(reasons, "RDP clipboard settings")
 	}
@@ -200,20 +201,20 @@ func restartReasons(previous, next Config) []string {
 	}
 	previousRDP.Clipboard, previousRDP.ClipboardOptions, previousRDP.Drive = next.RDP.Clipboard, next.RDP.ClipboardOptions, next.RDP.Drive
 	previousRDP.Username, previousRDP.Password = next.RDP.Username, next.RDP.Password
-	previousRDP.Codecs, previousRDP.Bitrate, previousRDP.BufferFrames = next.RDP.Codecs, next.RDP.Bitrate, next.RDP.BufferFrames
+	previousRDP.Codecs, previousRDP.Bitrate = next.RDP.Codecs, next.RDP.Bitrate
 	previousRDP.Codecs.HEVC = previous.RDP.Codecs.HEVC
-	previousRDP.ProgressiveQuantization, previousRDP.ProgressiveRefinement = next.RDP.ProgressiveQuantization, next.RDP.ProgressiveRefinement
+	previousRDP.ProgressiveQuantization, previousRDP.RemoteFXProfile = next.RDP.ProgressiveQuantization, next.RDP.RemoteFXProfile
 	if !reflect.DeepEqual(previousRDP, next.RDP) {
 		reasons = append(reasons, "RDP service settings")
 	}
 	if !reflect.DeepEqual(previous.GameStream, next.GameStream) {
 		reasons = append(reasons, "GameStream service settings")
 	}
+	if previous.ForceTLS13 != next.ForceTLS13 {
+		reasons = append(reasons, "TLS protocol version")
+	}
 	if previous.TLSCert != next.TLSCert || previous.TLSKey != next.TLSKey {
 		reasons = append(reasons, "TLS certificate settings")
-	}
-	if previous.DisableAWDL != next.DisableAWDL {
-		reasons = append(reasons, "AWDL setting")
 	}
 	if previous.HotkeyMod != next.HotkeyMod {
 		reasons = append(reasons, "Target-switch modifier")

@@ -373,10 +373,12 @@ func TestRDPHEVCConfiguration(t *testing.T) {
 			if _, err := NewServer(cfg); err != nil {
 				t.Fatalf("default-off HEVC changed existing codec policy: %v", err)
 			}
-			cfg.EnableHEVC = true
+			options := DefaultCodecOptions()
+			options.HEVC = true
+			cfg.AllowedCodecs = &options
 			server, err := NewServer(cfg)
-			if server != nil || !errors.Is(err, ErrHEVCUnavailable) {
-				t.Fatalf("unimplemented HEVC must fail explicitly before starting: server=%v err=%v", server, err)
+			if server == nil || err != nil {
+				t.Fatalf("HEVC configuration rejected: server=%v err=%v", server, err)
 			}
 		})
 	}

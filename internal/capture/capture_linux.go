@@ -303,11 +303,19 @@ func (f *v4l2Frame) Release() {
 	}
 }
 func (f *v4l2Frame) EncodeTexture(e videoenc.Encoder, key bool) ([]byte, bool, error) {
+	b, handled, err := f.EncodeTextureOwned(e, key)
+	if err != nil || !handled {
+		return nil, handled, err
+	}
+	defer b.Release()
+	return append([]byte(nil), b.Bytes()...), true, nil
+}
+func (f *v4l2Frame) EncodeTextureOwned(e videoenc.Encoder, key bool) (*framebuf.Buffer, bool, error) {
 	d := f.device
 	if gpu, ok := e.(videoenc.DMABUFEncoder); ok && f.fd >= 0 && !d.dmabufDisabled {
 		source := dmabuf.Frame{FD: f.fd, Width: uint32(d.width), Height: uint32(d.height), FourCC: dmabuf.NV12, Pitch: uint32(f.pitch), Size: f.allocation,
 			PlaneCount: 2, PlanePitches: [4]uint32{uint32(f.pitch), uint32(f.pitch)}, PlaneOffsets: [4]uint32{0, uint32(f.pitch * d.height)}, CropWidth: uint32(d.width), CropHeight: uint32(d.height)}
-		data, handled, err := gpu.EncodeDMABUF(source, key)
+		data, handled, err := videoenc.EncodeDMABUFOwned(gpu, source, key)
 		if handled {
 			if err == nil && !d.nativeLogged {
 				logging.Infof("capture: V4L2 NV12 DMA-BUF -> %s (no pixel copy/conversion)", e.Name())
@@ -327,7 +335,7 @@ func (f *v4l2Frame) EncodeTexture(e videoenc.Encoder, key bool) ([]byte, bool, e
 		logging.Infof("capture: V4L2 borrowed NV12 -> %s (no BGRA conversion; encoder may upload pixels)", e.Name())
 		d.fallbackLogged = true
 	}
-	data, err := e.Encode(f.data[:d.width*d.height*3/2], key)
+	data, err := videoenc.EncodeOwned(e, f.data[:d.width*d.height*3/2], key)
 	return data, true, err
 }
 func (f *v4l2Frame) Materialize(out *Frame) error {

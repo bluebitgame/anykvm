@@ -1,6 +1,7 @@
 package app
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"os"
@@ -30,10 +31,18 @@ type Config struct {
 	RDP        RDPConfig        `yaml:"rdp"`
 	GameStream GameStreamConfig `yaml:"gamestream"`
 
-	TLSCert       string `yaml:"tls_cert"` // shared by VNC, HTTPS, and RDP
-	TLSKey        string `yaml:"tls_key"`
-	AdminPassword string `yaml:"admin_password"` // protects the Web configuration page
-	DisableAWDL   bool   `yaml:"disable_awdl"`   // macOS: suspend AWDL while clients stream
+	TLSCert                         string `yaml:"tls_cert"` // shared by VNC, HTTPS, and RDP
+	TLSKey                          string `yaml:"tls_key"`
+	ForceTLS13                      bool   `yaml:"force_tls13"`                        // Require TLS 1.3 for encrypted connections; default true.
+	AdminPassword                   string `yaml:"admin_password"`                     // protects the Web configuration page
+	ReduceTransparency              bool   `yaml:"reduce_transparency"`                // macOS: reduce transparency while a screen is captured; default false.
+	ReuseVirtualDisplay             bool   `yaml:"reuse_virtual_display"`              // macOS: retain virtual displays after disconnect; default false.
+	LowLatencyEncoding              bool   `yaml:"low_latency_encoding"`               // Encoder latency tuning on all platforms; default true.
+	YUV444                          bool   `yaml:"yuv444"`                             // Prefer 4:4:4 where protocol, client and encoder support it; default false.
+	CPUGPUPreprocessing             bool   `yaml:"cpu_gpu_preprocessing"`              // Opt in to GPU tile preprocessing for CPU image encoders.
+	GPUJPEGEncoding                 bool   `yaml:"gpu_jpeg_encoding"`                  // default false; opt in to GPU JPEG where supported.
+	GPUProgressiveReduceExtrapolate bool   `yaml:"gpu_progressive_reduce_extrapolate"` // GPU compute shape; default false; new sessions.
+	GPUProgressiveEncoding          bool   `yaml:"gpu_progressive_encoding"`           // default false; opt in to GPU RemoteFX Progressive.
 
 	HotkeyMod string         `yaml:"hotkey_mod"`
 	Targets   []TargetConfig `yaml:"targets"`
@@ -68,29 +77,80 @@ type legacyWebListener struct {
 	Addr string `yaml:"addr"`
 }
 
-// RDPConfig configures the experimental TLS/RDPGFX server account and encoder.
+// RDPConfig configures the TLS/RDPGFX server account and encoder.
 type RDPConfig struct {
+	RLE                     bool                        `yaml:"rle"` // Optional Planar and ClearCodec residual RLE; default true.
 	Drive                   rdp.DriveRedirectionOptions `yaml:"drive"`
 	Addr                    string                      `yaml:"addr"`
 	Username                string                      `yaml:"username"`
 	Password                string                      `yaml:"password"`
-	Bitrate                 int                         `yaml:"bitrate"`                 // H.264 bitrate in kbps; default 12000, 0 leaves rate control to the encoder.
-	BufferFrames            int                         `yaml:"buffer_frames,omitempty"` // Native macOS H.264 in-flight limit; 0=auto (2), 1..8.
-	Clipboard               bool                        `yaml:"clipboard"`               // default true; enables bidirectional clipboard sharing.
-	ClipboardOptions        clipboard.Options           `yaml:"clipboard_options"`       // Independent directions for text, rich text, images, and files.
-	AutoShortcutMapping     bool                        `yaml:"auto_shortcut_mapping"`   // default true; false disables shortcut conversion for every client.
+	Bitrate                 int                         `yaml:"bitrate"`               // H.264 bitrate in kbps; default 12000, 0 leaves rate control to the encoder.
+	Clipboard               bool                        `yaml:"clipboard"`             // default true; enables bidirectional clipboard sharing.
+	ClipboardOptions        clipboard.Options           `yaml:"clipboard_options"`     // Independent directions for text, rich text, images, and files.
+	AutoShortcutMapping     bool                        `yaml:"auto_shortcut_mapping"` // default true; false disables shortcut conversion for every client.
 	Codecs                  RDPCodecsConfig             `yaml:"codecs"`
-	ProgressiveQuantization int                         `yaml:"quant"`  // Progressive only: 6..15, 0=6; larger is coarser.
-	ProgressiveRefinement   int                         `yaml:"refine"` // default 2; 0=SIMPLE, 1..4 enable FIRST 50%, UPGRADE 75%, 100%.
+	ProgressiveQuantization int                         `yaml:"quant"`   // Progressive only: 6..15, 0=6; larger is coarser.
+	RemoteFXProfile         string                      `yaml:"profile"` // simple or balanced; default balanced.
 }
 
 // RDPCodecsConfig controls which implemented encodings clients may negotiate.
-type RDPCodecsConfig = rdp.CodecOptions
+type RDPCodecsConfig struct {
+	AVC         bool `yaml:"avc"`
+	Progressive bool `yaml:"progressive"`
+	Planar      bool `yaml:"planar"`
+	ClearCodec  bool `yaml:"clearcodec"`
+	HEVC        bool `yaml:"hevc"`
+}
+
+func rdpCodecsFromOptions(o rdp.CodecOptions) RDPCodecsConfig {
+	return RDPCodecsConfig{AVC: o.AVC, Progressive: o.Progressive, Planar: o.Planar, ClearCodec: o.ClearCodec, HEVC: o.HEVC}
+}
+
+func (c RDPCodecsConfig) options(yuv444 bool) rdp.CodecOptions {
+	return rdp.CodecOptions{AVC: c.AVC, Progressive: c.Progressive, Planar: c.Planar,
+		ClearCodec: c.ClearCodec, HEVC: c.HEVC, HEVC444: c.HEVC && yuv444}
+}
+
+// progressiveRefinement adapts the public profile to the internal codec switch.
+func (c RDPConfig) progressiveRefinement() int {
+	if c.RemoteFXProfile == "simple" {
+		return 0
+	}
+	return 2
+}
+func (c RDPConfig) validateProfile() error {
+	switch c.RemoteFXProfile {
+	case "", "simple", "balanced":
+		return nil
+	}
+	return fmt.Errorf("rdp.profile must be simple or balanced")
+}
+
+func (c RDPCodecsConfig) Validate() error { return c.options(false).Validate() }
+
+// Preserve the AVC/H264 aliases supported by the protocol configuration.
+func (c *RDPCodecsConfig) UnmarshalYAML(node *yaml.Node) error {
+	o := c.options(false)
+	if err := node.Decode(&o); err != nil {
+		return err
+	}
+	*c = rdpCodecsFromOptions(o)
+	return nil
+}
+
+func (c *RDPCodecsConfig) UnmarshalJSON(data []byte) error {
+	o := c.options(false)
+	if err := json.Unmarshal(data, &o); err != nil {
+		return err
+	}
+	*c = rdpCodecsFromOptions(o)
+	return nil
+}
 
 // GameStreamConfig configures the experimental GameStream listener and encoder.
 type GameStreamConfig struct {
 	Profile    string                 `yaml:"profile"`  // Native VideoToolbox H.264 profile; default constrained_baseline.
-	LowDelay   bool                   `yaml:"lowdelay"` // Native VideoToolbox H.264 only; default true.
+	LowDelay   bool                   `yaml:"lowdelay"` // Encoder latency tuning; global disable takes precedence; default true.
 	Addr       string                 `yaml:"addr"`
 	State      string                 `yaml:"state"` // empty uses state.json beside the executable
 	PacingMbps int                    `yaml:"pacing_mbps"`
@@ -234,15 +294,21 @@ type ScrcpyConfig struct {
 // DefaultConfig returns a Config with default values.
 func DefaultConfig() Config {
 	return Config{
-		VNC:        VNCConfig{Bitrate: 12000, Codecs: vnc.DefaultCodecOptions()},
-		Web:        WebConfig{BufferFrames: 0, Bitrate: 12000, Codecs: WebCodecsConfig{H264: true, HEVC: true}},
-		HotkeyMod:  "ctrl+alt",
-		GameStream: GameStreamConfig{LowDelay: true, Profile: "constrained_baseline"},
+		ForceTLS13:                      true,
+		LowLatencyEncoding:              true,
+		GPUJPEGEncoding:                 false,
+		GPUProgressiveEncoding:          false,
+		GPUProgressiveReduceExtrapolate: false,
+		VNC:                             VNCConfig{Bitrate: 12000, Codecs: vnc.DefaultCodecOptions()},
+		Web:                             WebConfig{BufferFrames: 0, Bitrate: 12000, Codecs: WebCodecsConfig{H264: true, HEVC: true}},
+		HotkeyMod:                       "ctrl+alt",
+		GameStream:                      GameStreamConfig{LowDelay: true, Profile: "constrained_baseline"},
 		RDP: RDPConfig{
-			Username: "anykvm", Bitrate: 12000, Codecs: rdp.DefaultCodecOptions(), Clipboard: true,
+			RLE:      true,
+			Username: "anykvm", Bitrate: 12000, Codecs: rdpCodecsFromOptions(rdp.DefaultCodecOptions()), Clipboard: true,
 			Drive:            rdp.DriveRedirectionOptions{Permissions: 3, AutoMount: true},
 			ClipboardOptions: clipboard.DefaultOptions(), AutoShortcutMapping: true,
-			ProgressiveQuantization: 6, ProgressiveRefinement: 2,
+			ProgressiveQuantization: 6, RemoteFXProfile: "balanced",
 		},
 		Targets: []TargetConfig{{
 			Name:  "Default",
@@ -257,6 +323,9 @@ func DefaultConfig() Config {
 // current schema. Explicit targets and nested values win, including empty lists,
 // empty addresses, false, and zero.
 func (cfg *Config) UnmarshalYAML(node *yaml.Node) error {
+	if block := yamlMapValue(node, "rdp"); block != nil && yamlMapValue(block, "refine") != nil {
+		return fmt.Errorf("rdp.refine was removed; use rdp.profile: simple or balanced")
+	}
 	if block := yamlMapValue(node, "rdp"); block != nil && yamlMapValue(block, "codec") != nil {
 		return fmt.Errorf("rdp.codec was removed; use rdp.codecs to allow encodings")
 	}
@@ -336,6 +405,38 @@ func (cfg *Config) UnmarshalYAML(node *yaml.Node) error {
 	if err := node.Decode((*plainConfig)(cfg)); err != nil {
 		return err
 	}
+	// Migrate the former protocol-specific 444 switches to the global preference.
+	// An explicit new switch, including false, always wins.
+	if yamlMapValue(node, "yuv444") == nil {
+		for _, protocol := range []string{"rdp", "gamestream"} {
+			block := yamlMapValue(node, protocol)
+			if block == nil {
+				continue
+			}
+			codecs := yamlMapValue(block, "codecs")
+			if codecs == nil {
+				continue
+			}
+			for _, key := range []string{"h264444", "hevc444"} {
+				if value := yamlMapValue(codecs, key); value != nil {
+					var enabled bool
+					if err := value.Decode(&enabled); err != nil {
+						return err
+					}
+					if enabled {
+						cfg.YUV444 = true
+						if key == "hevc444" {
+							if protocol == "rdp" {
+								cfg.RDP.Codecs.HEVC = true
+							} else {
+								cfg.GameStream.Codecs.HEVC = true
+							}
+						}
+					}
+				}
+			}
+		}
+	}
 	// The legacy top-level password applies only to VNC.
 	// Web credentials must be configured under web.
 	if legacy.VNC.Password == nil && cfg.VNC.Password == "" && legacy.Password != nil {
@@ -368,6 +469,9 @@ func LoadConfig(path string) (Config, error) {
 // Keeping it separate lets the Web configuration endpoint reject invalid edits
 // before replacing the active YAML file.
 func validateConfig(cfg Config) error {
+	if err := cfg.RDP.validateProfile(); err != nil {
+		return err
+	}
 	if cfg.Web.JPEGQuality < 0 || cfg.Web.JPEGQuality > 100 {
 		return fmt.Errorf("web.jpeg_quality must be 0..100")
 	}
@@ -379,9 +483,6 @@ func validateConfig(cfg Config) error {
 	}
 	if cfg.Web.Bitrate < 0 || cfg.Web.Bitrate > 1000000 {
 		return fmt.Errorf("web.bitrate must be 0..1000000 kbps")
-	}
-	if cfg.RDP.BufferFrames < 0 || cfg.RDP.BufferFrames > 8 {
-		return fmt.Errorf("rdp.buffer_frames must be 0..8")
 	}
 	if err := cfg.RDP.ClipboardOptions.Validate(); err != nil {
 		return fmt.Errorf("rdp.clipboard_options.%w", err)
@@ -419,6 +520,9 @@ func validateConfig(cfg Config) error {
 		if mode.Scale != 1 && !capture.IsScreenDevice(machine.Video.Source) {
 			return fmt.Errorf("target %q video.mode: proportional scaling requires a local screen source", machine.Name)
 		}
+		if mode.Scale != 1 && capture.IsVirtualScreenDevice(machine.Video.Source) {
+			return fmt.Errorf("target %q video.mode: screen:virtual does not scale output; select a desktop resolution", machine.Name)
+		}
 		if err := validateAirPlayMachine(machine); err != nil {
 			return err
 		}
@@ -427,6 +531,11 @@ func validateConfig(cfg Config) error {
 		}
 		if err := validateARDMachine(machine); err != nil {
 			return err
+		}
+		if vnc.IsVNCDevice(machine.Video.Source) {
+			if _, err := vnc.ParseSource(machine.Video.Source); err != nil {
+				return fmt.Errorf("target %q: %w", machine.Name, err)
+			}
 		}
 		if err := rtsp.ValidateSource(machine.Video.Source, machine.RTSP); err != nil {
 			return fmt.Errorf("target %q: %w", machine.Name, err)

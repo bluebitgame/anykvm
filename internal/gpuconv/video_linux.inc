@@ -103,7 +103,7 @@ void bk_vk_encoder_free(bk_vk_encoder *e) {
     if (!e)
         return;
     bk_vk *v = e->v;
-    v->DeviceWaitIdle(v->device);
+    vk_device_wait(v);
     if (e->ready)
         v->DestroySemaphore(v->device, e->ready, NULL);
     if (e->commands)
@@ -148,7 +148,7 @@ static StdVideoH264LevelIdc video_level(uint32_t w, uint32_t h, uint32_t num, ui
 }
 #include "video_codecs_linux.inc"
 #include "video_capability_linux.inc"
-bk_vk_encoder *bk_vk_encoder_new(bk_vk *v, int width, int height, int num, int den, int bitrate, char *error,
+bk_vk_encoder *bk_vk_encoder_new(bk_vk *v, int width, int height, int num, int den, int bitrate, int low_latency, char *error,
                                  size_t capacity) {
     if (!v->video_queue) {
         snprintf(error, capacity, "Vulkan device was not opened with a video encode queue");
@@ -174,7 +174,8 @@ bk_vk_encoder *bk_vk_encoder_new(bk_vk *v, int width, int height, int num, int d
                                                                     : (void *)&e->h264_profile,
                                            .videoUsageHints = VK_VIDEO_ENCODE_USAGE_STREAMING_BIT_KHR,
                                            .videoContentHints = VK_VIDEO_ENCODE_CONTENT_DESKTOP_BIT_KHR,
-                                           .tuningMode = VK_VIDEO_ENCODE_TUNING_MODE_ULTRA_LOW_LATENCY_KHR};
+                                           .tuningMode = low_latency ? VK_VIDEO_ENCODE_TUNING_MODE_ULTRA_LOW_LATENCY_KHR
+                                                                      : VK_VIDEO_ENCODE_TUNING_MODE_DEFAULT_KHR};
     e->profile =
         (VkVideoProfileInfoKHR){.sType = VK_STRUCTURE_TYPE_VIDEO_PROFILE_INFO_KHR,
                                 .pNext = &e->usage,
@@ -196,10 +197,11 @@ bk_vk_encoder *bk_vk_encoder_new(bk_vk *v, int width, int height, int num, int d
     e->caps.sType = VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR;
     e->caps.pNext = &e->encode_caps;
     VkResult status = v->GetPhysicalDeviceVideoCapabilitiesKHR(v->physical, &e->profile, &e->caps);
-    if (status != VK_SUCCESS) {
+    if (status != VK_SUCCESS && low_latency) {
         e->usage.tuningMode = VK_VIDEO_ENCODE_TUNING_MODE_LOW_LATENCY_KHR;
-        TRY(v->GetPhysicalDeviceVideoCapabilitiesKHR(v->physical, &e->profile, &e->caps));
+        status = v->GetPhysicalDeviceVideoCapabilitiesKHR(v->physical, &e->profile, &e->caps);
     }
+    TRY(status);
     if (width < (int)e->caps.minCodedExtent.width || height < (int)e->caps.minCodedExtent.height ||
         width > (int)e->caps.maxCodedExtent.width || height > (int)e->caps.maxCodedExtent.height ||
         e->caps.maxDpbSlots < 2 || e->caps.maxActiveReferencePictures < 1 ||
@@ -457,7 +459,7 @@ bk_vk_encoder *bk_vk_encoder_new(bk_vk *v, int width, int height, int num, int d
                                               .rateControlMode = VK_VIDEO_ENCODE_RATE_CONTROL_MODE_CBR_BIT_KHR,
                                               .layerCount = 1,
                                               .pLayers = &e->layer,
-                                              .virtualBufferSizeInMs = (1000ull * den + num - 1) / num,
+                                              .virtualBufferSizeInMs = low_latency ? (1000ull * den + num - 1) / num : 1000,
                                               .initialVirtualBufferSizeInMs = 0};
     return e;
 failed:
@@ -551,7 +553,7 @@ int bk_vk_encoder_encode(bk_vk_encoder *e, const bk_vk_source *source_pixels, co
                          .pCommandBuffers = &v->command,
                          .signalSemaphoreCount = 1,
                          .pSignalSemaphores = &e->ready};
-    TRY(v->QueueSubmit(v->queue, 1, &copy, VK_NULL_HANDLE));
+    TRY(vk_queue_submit(v,v->queue,1,&copy,VK_NULL_HANDLE));
     }
     TRY(v->ResetCommandPool(v->device, e->commands, 0));
     VkCommandBufferBeginInfo cb = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -691,7 +693,7 @@ int bk_vk_encoder_encode(bk_vk_encoder *e, const bk_vk_source *source_pixels, co
                         .pWaitDstStageMask = &wait_stage,
                         .commandBufferCount = 1,
                         .pCommandBuffers = &e->command};
-    TRY(v->QueueSubmit(v->video_queue, 1, &job, fence));
+    TRY(vk_queue_submit(v,v->video_queue,1,&job,fence));
     TRY(v->WaitForFences(v->device, 1, &fence, VK_TRUE, 5000000000ull));
     uint64_t feedback[2] = {0};
     TRY(v->GetQueryPoolResults(v->device, e->feedback, 0, 1, sizeof(feedback), feedback, sizeof(feedback),
@@ -723,7 +725,7 @@ int bk_vk_encoder_encode(bk_vk_encoder *e, const bk_vk_source *source_pixels, co
     result = 0;
 failed:
     if (result)
-        v->DeviceWaitIdle(v->device);
+        vk_device_wait(v);
     if (fence)
         v->DestroyFence(v->device, fence, NULL);
     buffer_free(v, &upload);

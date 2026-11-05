@@ -11,6 +11,7 @@ package jpegcodec
 import "C"
 
 import (
+	"anykvm/internal/framebuf"
 	"anykvm/internal/logging"
 	"fmt"
 	"runtime"
@@ -64,6 +65,16 @@ func NewD3D11Encoder(adapterLUID uint64) (*D3D11Encoder, error) {
 // EncodeTexture borrows a keyed-mutex shared BGRA/RGBA texture through completion.
 // It scales/rotates directly on the GPU, then reads only the final compressed JPEG.
 func (e *D3D11Encoder) EncodeTexture(handle uintptr, rotation, width, height, quality int) ([]byte, error) {
+	buffer, err := e.EncodeTextureOwned(handle, rotation, width, height, quality)
+	if err != nil {
+		return nil, err
+	}
+	defer buffer.Release()
+	return append([]byte(nil), buffer.Bytes()...), nil
+}
+
+// EncodeTextureOwned transfers compressed native output without a Go heap copy.
+func (e *D3D11Encoder) EncodeTextureOwned(handle uintptr, rotation, width, height, quality int) (*framebuf.Buffer, error) {
 	if e != nil {
 		e.regions = nil
 		e.damage = DesktopDamageState{}
@@ -83,14 +94,15 @@ func (e *D3D11Encoder) EncodeRegionsWithDamage(handle uintptr, rotation, width, 
 	if err != nil {
 		return nil, err
 	}
-	next, err := updateGPURegions(e.regions, e.parameters.header, packet, width, height)
+	defer packet.Release()
+	next, err := updateGPURegions(e.regions, e.parameters.header, packet.Bytes(), width, height)
 	if err == nil {
 		e.regions = next
 	}
 	return next, err
 }
 
-func (e *D3D11Encoder) encodeTexture(handle uintptr, rotation, width, height, quality int, regions bool, damage *DesktopDamage) ([]byte, error) {
+func (e *D3D11Encoder) encodeTexture(handle uintptr, rotation, width, height, quality int, regions bool, damage *DesktopDamage) (*framebuf.Buffer, error) {
 	if e == nil || e.ptr == nil {
 		return nil, fmt.Errorf("D3D11 JPEG encoder is closed")
 	}
@@ -133,7 +145,7 @@ func (e *D3D11Encoder) encodeTexture(handle uintptr, rotation, width, height, qu
 	ok := C.bk_jpeg_gpu_encode_damage(e.ptr, C.uintptr_t(handle), C.int(rotation), C.int(width), C.int(height),
 		(*C.uint32_t)(unsafe.Pointer(&e.parameters.quantization[0])), (*C.uint32_t)(unsafe.Pointer(&jpegPackedEntropyCodes[0])),
 		(*C.uint8_t)(unsafe.Pointer(&header[0])), C.size_t(len(header)), mode, nativeDamage, &jpeg, &jpegBytes, &message[0], C.size_t(len(message)))
-	defer C.free(unsafe.Pointer(jpeg))
+	defer func() { C.free(unsafe.Pointer(jpeg)) }()
 	runtime.KeepAlive(e)
 	if ok == 0 {
 		return nil, fmt.Errorf("%s", C.GoString(&message[0]))
@@ -141,7 +153,7 @@ func (e *D3D11Encoder) encodeTexture(handle uintptr, rotation, width, height, qu
 	if jpeg == nil || jpegBytes < 2 || jpegBytes > 128<<20 {
 		return nil, fmt.Errorf("invalid GPU JPEG output size")
 	}
-	data := C.GoBytes(unsafe.Pointer(jpeg), C.int(jpegBytes))
+	data := unsafe.Slice((*byte)(unsafe.Pointer(jpeg)), int(jpegBytes))
 	validationKey := [3]int{width, height, quality}
 	if !regions && e.validatedJPEG != validationKey {
 		if err := validateGPUJPEG(data, width, height); err != nil {
@@ -150,7 +162,9 @@ func (e *D3D11Encoder) encodeTexture(handle uintptr, rotation, width, height, qu
 		e.validatedJPEG = validationKey
 	}
 	e.damage.Commit(damage)
-	return data, nil
+	buffer := framebuf.NewMalloc(unsafe.Pointer(jpeg), int(jpegBytes))
+	jpeg = nil
+	return buffer, nil
 }
 
 func (e *D3D11Encoder) Close() {

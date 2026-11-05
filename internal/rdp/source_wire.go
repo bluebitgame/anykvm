@@ -3,6 +3,7 @@ package rdp
 import (
 	"bytes"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"anykvm/internal/capture"
+	"anykvm/internal/tlsconfig"
 	"anykvm/internal/videodec"
 )
 
@@ -56,15 +58,25 @@ type sourceSession struct {
 	done, finished, ready            chan struct{}
 	once, readyOnce                  sync.Once
 	err                              error
+	startupPhase                     string // Written only by the source reader after handshake.
 	frames                           chan *capture.Frame
 	audio                            chan *capture.AudioFrame
 	epoch                            uint64
 	decoder                          videodec.Decoder
+	graphicsOptions                  *capture.RDPGFXOptions
+	graphicsVersion, graphicsFlags   uint32
+	streamID                         uint64
+	graphicsPending                  []byte
 	user, channel, dvc, audioChannel uint16
 	share                            uint32
 	width, height                    int
 	vc                               map[uint16]*sourceFragments
 	dynamic                          sourceFragments
+	displayFragments                 sourceFragments
+	displayMu                        sync.Mutex
+	displayChannelID                 uint32
+	displayOpen, displayReady        bool
+	displayRequest                   capture.RDPDesktopRequest
 	gfxChannelID                     uint32
 	dvcVersion                       uint16
 	lite                             rdp8LiteDecoder
@@ -91,7 +103,7 @@ func (s *sourceSession) failure() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.err != nil {
-		return fmt.Errorf("%w: RDP: %v", capture.ErrStreamStopped, s.err)
+		return fmt.Errorf("%w: RDP: %w", capture.ErrStreamStopped, s.err)
 	}
 	return capture.ErrStreamStopped
 }
@@ -134,7 +146,19 @@ func (s *sourceSession) readSlow() ([]byte, error) {
 	}
 	return p, nil
 }
-func (s *sourceSession) handshake(address, password string, w, h int) error {
+func sourceRetryTLS12(conn net.Conn, err error) bool {
+	secure, ok := conn.(*tls.Conn)
+	var remote *net.OpError
+	if !ok || secure.ConnectionState().Version != tls.VersionTLS13 ||
+		!errors.Is(err, errSourceNTLMChallenge) || !errors.As(err, &remote) || remote.Op != "remote error" {
+		return false
+	}
+	// crypto/tls keeps the record-alert type private. Check its public message
+	// only after identifying the transport, negotiated version and NLA stage.
+	return remote.Err != nil && remote.Err.Error() == "tls: internal error"
+}
+
+func (s *sourceSession) handshake(address, password string, w, h int, maxTLS uint16) error {
 	requested := protocolHybrid
 	if s.opts.Security == "tls" {
 		requested = protocolTLS
@@ -151,18 +175,19 @@ func (s *sourceSession) handshake(address, password string, w, h int) error {
 	if len(p) != 15 || p[1] != 0xd0 || p[7] != 2 || le.Uint32(p[11:]) != requested {
 		return fmt.Errorf("RDP server rejected requested %s security", s.opts.Security)
 	}
+	extendedClientData := p[8]&1 != 0
 	host, _, _ := net.SplitHostPort(address)
-	conn := tls.Client(s.conn, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12, InsecureSkipVerify: s.opts.InsecureSkipVerify})
+	conn := tls.Client(s.conn, tlsconfig.New(&tls.Config{ServerName: host, MaxVersion: maxTLS, InsecureSkipVerify: s.opts.InsecureSkipVerify}))
 	s.conn = conn
 	if e = conn.Handshake(); e != nil {
-		return e
+		return fmt.Errorf("TLS handshake: %w", e)
 	}
 	if requested == protocolHybrid {
 		if e = s.sourceNLA(conn, password); e != nil {
-			return e
+			return fmt.Errorf("NLA authentication: TLS=%s cipher=0x%04x: %w", tls.VersionName(conn.ConnectionState().Version), conn.ConnectionState().CipherSuite, e)
 		}
 	}
-	if e = s.packet(sourceConnect(w, h, requested)); e != nil {
+	if e = s.packet(sourceConnect(w, h, requested, extendedClientData, s.displayRequest)); e != nil {
 		return e
 	}
 	p, e = s.readSlow()
@@ -201,9 +226,10 @@ func (s *sourceSession) handshake(address, password string, w, h int) error {
 			return errProtocol
 		}
 	}
+	s.startupPhase = "licensing or Demand Active after Client Info"
 	return s.sendMCS(s.channel, sourceInfo(s.opts.Username, s.opts.Domain, password))
 }
-func sourceConnect(w, h int, selected uint32) []byte {
+func sourceConnect(w, h int, selected uint32, extendedClientData bool, desktops ...capture.RDPDesktopRequest) []byte {
 	core := make([]byte, 230)
 	le.PutUint32(core, 0x80004)
 	le.PutUint16(core[4:], uint16(w))
@@ -219,13 +245,36 @@ func sourceConnect(w, h int, selected uint32) []byte {
 	le.PutUint16(core[130:], 1)
 	le.PutUint16(core[136:], 24)
 	le.PutUint16(core[138:], 0xf)
-	le.PutUint16(core[140:], 0x102)
+	le.PutUint16(core[140:], 0x103) // RDPGFX, 32 bpp and Set Error Info reporting.
 	core[206] = 6
 	le.PutUint32(core[208:], selected)
 	le.PutUint32(core[222:], 100)
 	le.PutUint32(core[226:], 100)
+	var monitor []byte
+	if len(desktops) != 0 {
+		desktop := desktops[0]
+		if len(desktop.CoreDisplay) == 18 {
+			copy(core[212:230], desktop.CoreDisplay)
+		} else if desktop.Size.ScalePercent > 0 {
+			le.PutUint32(core[222:], uint32(desktop.Size.ScalePercent))
+		}
+		monitor = desktop.MonitorAttributes
+		if len(desktop.Layout) == 56 {
+			m := desktop.Layout[16:]
+			copy(core[212:220], m[20:28])
+			le.PutUint16(core[220:], uint16(le.Uint32(m[28:])))
+			copy(core[222:230], m[32:40])
+			monitor = join(u32(0), u32(20), u32(1), m[20:40])
+		}
+	}
 	channels := join(u32(2), []byte("drdynvc\x00"), u32(0xc0000000), []byte("rdpsnd\x00\x00"), u32(0xc0000000))
 	blocks := join(capability(0xc001, core), capability(0xc002, make([]byte, 8)), capability(0xc003, channels))
+	if extendedClientData && len(monitor) == 32 {
+		// CS_MONITOR_EX extends CS_MONITOR and must have the same monitorCount.
+		layout := join(u32(0), u32(1), u32(0), u32(0), u32(uint32(w-1)), u32(uint32(h-1)), u32(1))
+		blocks = append(blocks, capability(0xc005, layout)...)
+		blocks = append(blocks, capability(0xc008, monitor)...)
+	}
 	gcc := join([]byte{0, 5, 0, 0x14, 0x7c, 0, 1}, perLength(len(blocks)+14), []byte{0, 8, 0, 0x10, 0, 1, 0xc0, 0}, []byte("Duca"), perLength(len(blocks)), blocks)
 	domain := func(values ...int) []byte {
 		var p []byte
@@ -340,8 +389,10 @@ func (s *sourceSession) activate(p []byte) error {
 	le.PutUint16(bitmap[6:], 1)
 	le.PutUint16(bitmap[8:], uint16(s.width))
 	le.PutUint16(bitmap[10:], uint16(s.height))
+	le.PutUint16(bitmap[14:], 1) // Desktop resize through deactivation/reactivation.
 	le.PutUint16(bitmap[16:], 1)
 	bitmap[19] = 0x0e
+	le.PutUint16(bitmap[20:], 1) // Mandatory multipleRectangleSupport (MS-RDPBCGR 2.2.7.1.2).
 	order := make([]byte, 84)
 	le.PutUint16(order[30:], 2)
 	input := make([]byte, 84)
@@ -360,10 +411,21 @@ func (s *sourceSession) activate(p []byte) error {
 			return e
 		}
 	}
+	s.startupPhase = "RDPGFX channel negotiation after Confirm Active"
 	return nil
 }
 func (s *sourceSession) run() {
 	defer close(s.finished)
+	defer func() {
+		for {
+			select {
+			case frame := <-s.frames:
+				frame.Release()
+			default:
+				return
+			}
+		}
+	}()
 	defer func() {
 		if s.decoder != nil {
 			s.decoder.Close()
@@ -379,6 +441,9 @@ func (s *sourceSession) run() {
 	for {
 		p, fast, e := readPacket(s.conn)
 		if e != nil {
+			if s.graphicsVersion == 0 {
+				e = fmt.Errorf("%w: waiting for %s: %w", capture.ErrSourceConnection, s.startupPhase, e)
+			}
 			s.stop(e)
 			return
 		}
@@ -415,6 +480,7 @@ func (s *sourceSession) handleSourceShare(p []byte) error {
 		if len(p) < 8 || p[4] != 0xff || len(p) < 20 || le.Uint32(p[8:]) != 7 {
 			return fmt.Errorf("RDP licensing exchange is unsupported (server must accept a valid client)")
 		}
+		s.startupPhase = "Demand Active after licensing"
 		return nil
 	}
 	for len(p) > 0 {
@@ -429,6 +495,7 @@ func (s *sourceSession) handleSourceShare(p []byte) error {
 		p = p[n:]
 		switch le.Uint16(msg[2:]) & 15 {
 		case 1:
+			s.startupPhase = "Confirm Active"
 			if e := s.activate(msg); e != nil {
 				return e
 			}
@@ -440,13 +507,13 @@ func (s *sourceSession) handleSourceShare(p []byte) error {
 			}
 			switch msg[14] {
 			case 2:
-				return fmt.Errorf("RDP source requires H.264/AVC420; server sent legacy graphics")
+				return fmt.Errorf("RDP source requires RDPGFX; server sent legacy graphics")
 			case 47:
 				if len(msg) < 22 {
 					return errProtocol
 				}
 				if code := le.Uint32(msg[18:]); code != 0 {
-					return fmt.Errorf("RDP server error %#x", code)
+					return fmt.Errorf("%w: RDP server error %#08x during %s", capture.ErrSourceConnection, code, s.startupPhase)
 				}
 			case 36:
 				return io.EOF

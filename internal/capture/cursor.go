@@ -3,6 +3,8 @@ package capture
 // CursorState with no image and zero dimensions explicitly hides the protocol cursor.
 // A nil state leaves fallback behavior to the consumer.
 type CursorState struct {
+	// Revision identifies a globally unique immutable snapshot when nonzero. Zero retains pixel comparison for unversioned producers.
+	Revision      uint64
 	SystemDefault bool   // request the client system cursor instead of a captured image
 	Image         []byte // BGRA pixel data
 	Width         int

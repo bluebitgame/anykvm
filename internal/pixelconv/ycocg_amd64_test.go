@@ -9,5 +9,8 @@ func testImplementations() []implementation {
 	if cpu.X86.HasAVX2 {
 		impls = append(impls, avx2)
 	}
+	if avx512Available() {
+		impls = append(impls, avx512)
+	}
 	return impls
 }

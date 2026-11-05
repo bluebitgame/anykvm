@@ -120,6 +120,7 @@ static void anykvm_scroll(anykvm_input *input, int dy) {
 import "C"
 
 import (
+	"anykvm/internal/inputactivity"
 	"fmt"
 	"sync"
 	"time"
@@ -203,6 +204,9 @@ func (d *localDarwinHID) KeyDown(code uint8) error {
 		return nil // unmapped key: ignore
 	}
 	C.anykvm_key(d.native, C.ushort(vk), 1, C.ulonglong(d.flags))
+	if code < 0xe0 {
+		inputactivity.LocalCursor.Keyboard()
+	}
 	return nil
 }
 
@@ -233,6 +237,7 @@ func (d *localDarwinHID) SendText(text string) error {
 		if C.anykvm_text(d.native, (*C.UniChar)(&units[0]), C.size_t(len(units))) == 0 {
 			return fmt.Errorf("macOS: could not create Unicode keyboard events")
 		}
+		inputactivity.LocalCursor.Keyboard()
 	}
 	return nil
 }
@@ -274,6 +279,9 @@ func (d *localDarwinHID) MouseMove(x, y int) error {
 	}
 	flags := d.flags
 	C.anykvm_mouse(d.native, C.int(d.mouseX), C.int(d.mouseY), C.int(d.mouseX-oldX), C.int(d.mouseY-oldY), C.int(etype), C.int(btn), C.ulonglong(flags), 0)
+	if d.mouseX != oldX || d.mouseY != oldY {
+		inputactivity.LocalCursor.Motion()
+	}
 	return nil
 }
 
@@ -318,6 +326,9 @@ func (d *localDarwinHID) MouseMoveRel(dx, dy int) error {
 	}
 	flags := d.flags
 	C.anykvm_mouse(d.native, C.int(d.mouseX), C.int(d.mouseY), C.int(dx), C.int(dy), C.int(etype), C.int(btn), C.ulonglong(flags), 0)
+	if dx != 0 || dy != 0 {
+		inputactivity.LocalCursor.Motion()
+	}
 	return nil
 }
 

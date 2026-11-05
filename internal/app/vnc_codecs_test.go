@@ -10,7 +10,7 @@ func TestVNCOptionalCodecsConfig(t *testing.T) {
 	if err := yaml.Unmarshal([]byte("vnc: {addr: ':5900', codecs: {jpeg: false, h264: false}}"), &cfg); err != nil {
 		t.Fatal(err)
 	}
-	if cfg.VNC.Codecs.JPEG || cfg.VNC.Codecs.H264 || !cfg.VNC.Codecs.Tight {
+	if cfg.VNC.Codecs.JPEG || cfg.VNC.Codecs.H264 || !cfg.VNC.Codecs.Tight || !cfg.VNC.Codecs.ZRLE {
 		t.Fatalf("incorrect codec defaults: %+v", cfg.VNC.Codecs)
 	}
 	data, err := minimalConfigYAML(cfg)

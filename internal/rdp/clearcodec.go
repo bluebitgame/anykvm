@@ -62,9 +62,16 @@ func (e *clearEncoder) encode(pixels []byte, w, h int) []byte {
 		}
 	}
 
-	payload := encodeClearCodec(pixels, w, h, sequence)[2:]
+	candidate := encodeClearCodec(pixels, w, h, sequence)
+	payload := candidate[2:]
+	bandPayload := false
 	if bands := e.encodeBands(pixels, w, h, len(payload)); bands != nil {
 		payload = bands
+		bandPayload = true
+	}
+	if glyphKey == "" && !bandPayload {
+		candidate[0] = flags
+		return candidate
 	}
 	head := []byte{flags, sequence}
 	if glyphKey != "" {

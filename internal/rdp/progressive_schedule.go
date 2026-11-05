@@ -2,18 +2,19 @@ package rdp
 
 import "time"
 
-// A background frame buffers at most 64 tiles, targeting 256KiB, and checks a 2ms
-// encoding budget after each eight-tile batch. A new capture or refresh discards unwritten
-// work. No precision state advances until the bounded frame has been written.
+// Background refinement uses one frame interval and bounded transport bytes.
+// Check the deadline and fresh-capture priority between encoder batches.
+// Precision state advances only after the completed frame has been written.
 func (c *client) sendProgressiveRefinement(e *progressiveEncoder, timestamp time.Time) (tiles, payload int, encodeTime, sendTime time.Duration, err error) {
 	if c.refinementPreempted(nil) {
 		return
 	}
-	rects := e.pendingRects(64)
+	deadline := c.captureRefinementDeadline(time.Now())
+	rects := e.pendingRects(16384)
 	if len(rects) == 0 {
 		return
 	}
-	id := c.nextGraphicsFrame()
+	id := c.reserveGraphicsFrame(true)
 	written := false
 	defer func() {
 		if !written {
@@ -46,7 +47,7 @@ func (c *client) sendProgressiveRefinement(e *progressiveEncoder, timestamp time
 		encodeTime += time.Since(packing)
 		prepared = end
 		i = end
-		if encodeTime >= 2*time.Millisecond {
+		if !time.Now().Before(deadline) {
 			break
 		}
 	}
@@ -55,8 +56,10 @@ func (c *client) sendProgressiveRefinement(e *progressiveEncoder, timestamp time
 	}
 	batch = append(batch, gfxPDU(0xc, u32(id))...)
 	t := time.Now()
-	c.recordGraphicsWrite(id, len(batch), true, t)
-	err = c.sendGFX(batch)
+	if stamp := c.refinementClock.timestamp(t); !stamp.IsZero() {
+		le.PutUint32(batch[8:], graphicsTimestamp(stamp))
+	}
+	err = c.sendGraphicsFrame(batch, id, true)
 	sendTime = time.Since(t)
 	if err == nil {
 		written = true

@@ -9,12 +9,19 @@ import (
 )
 
 func predictionCoded(format capture.VideoFormat) bool {
-	return format == capture.FormatH264 || format == capture.FormatHEVC || format == capture.FormatAV1
+	return format == capture.FormatH264 || format == capture.FormatHEVC || format == capture.FormatAV1 || format == capture.FormatRDPGFX
 }
 
 // Keep replacing independent captures while the client is busy. Releasing an
 // old GPU snapshot here also leaves capture pool space for a fresher snapshot.
 func (c *client) waitCaptureWindow(f bridge.Frame) (bridge.Frame, int, error) {
+	return c.waitCaptureWindowFlights(f, nil)
+}
+
+// GPU/send completions can release an unwritten NONE frame without producing
+// an ACK. Observe them alongside captures, so waiting for the window does not
+// first drain the GPU FIFO or pin an obsolete capture snapshot.
+func (c *client) waitCaptureWindowFlights(f bridge.Frame, flights *progressiveFlights) (bridge.Frame, int, error) {
 	c.setGraphicsFPS(captureFPS(f))
 	dropped := 0
 	var timer *time.Timer
@@ -25,9 +32,15 @@ func (c *client) waitCaptureWindow(f bridge.Frame) (bridge.Frame, int, error) {
 	}()
 	for c.frameWindowFull() {
 		if timer == nil {
+			c.stalls.beginACKWait()
+			defer c.stalls.endACKWait()
 			timer = time.NewTimer(5 * time.Second)
 		}
 		var newer <-chan bridge.Frame
+		var completed <-chan struct{}
+		if flights != nil {
+			completed = flights.done()
+		}
 		if !predictionCoded(f.Format) {
 			newer = c.frames
 		}
@@ -35,6 +48,10 @@ func (c *client) waitCaptureWindow(f bridge.Frame) (bridge.Frame, int, error) {
 		case <-c.done:
 			return f, dropped, nil
 		case <-c.ack:
+		case <-completed:
+			if err := flights.reap(false); err != nil {
+				return f, dropped, err
+			}
 		case next := <-newer:
 			next = mergeProgressiveDamage(f, next)
 			f.Release()

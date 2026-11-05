@@ -2,6 +2,7 @@ package videoenc
 
 import (
 	"anykvm/internal/av1"
+	"bytes"
 	"encoding/binary"
 	"fmt"
 )
@@ -44,6 +45,16 @@ func mediaFoundationParameterSets(data []byte, codec string) []byte {
 // can return Annex-B or length-prefixed NAL units.
 // Recovery pictures include missing parameter sets from the negotiated type.
 func mediaFoundationPacket(data, header []byte, codec string) ([]byte, error) {
+	out, err := mediaFoundationPacketView(data, header, codec)
+	if err == nil && codec != "av1" && len(out) > 0 && len(data) > 0 && &out[0] == &data[0] {
+		out = bytes.Clone(out)
+	}
+	return out, err
+}
+
+// Native owners can retain canonical input instead of copying it. Rewritten
+// packets own their Go storage; borrowed packets keep the producer's lifetime.
+func mediaFoundationPacketView(data, header []byte, codec string) ([]byte, error) {
 	if codec == "av1" {
 		_, err := av1.Inspect(data)
 		return data, err
@@ -64,6 +75,7 @@ func mediaFoundationPacket(data, header []byte, codec string) ([]byte, error) {
 		return nil, err
 	}
 	present := make(map[byte]bool)
+	canonical, offset := true, 0
 	recovery := false
 	for _, unit := range units {
 		tag := unit[0] & 31
@@ -86,6 +98,10 @@ func mediaFoundationPacket(data, header []byte, codec string) ([]byte, error) {
 			recovery = recovery || tag == 5
 		}
 		present[tag] = true
+		if offset+4+len(unit) > len(data) || !bytes.Equal(data[offset:offset+4], mfStartCode) || &data[offset+4] != &unit[0] {
+			canonical = false
+		}
+		offset += 4 + len(unit)
 	}
 	var output []byte
 	if recovery {
@@ -114,6 +130,12 @@ func mediaFoundationPacket(data, header []byte, codec string) ([]byte, error) {
 		if codec == "hevc" && (!present[32] || !present[33] || !present[34]) {
 			return nil, fmt.Errorf("native video recovery picture lacks VPS/SPS/PPS")
 		}
+	}
+	if len(output) == 0 && canonical && offset == len(data) {
+		if len(data) > 32*1024*1024 {
+			return nil, fmt.Errorf("invalid native video access unit size")
+		}
+		return data, nil
 	}
 	for _, unit := range units {
 		output = append(output, mfStartCode...)

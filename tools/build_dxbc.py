@@ -31,9 +31,9 @@ def shader_jobs():
     return (
         ("JPEG", SOURCE, OUTPUT, ENTRIES, "bk_jpeg"),
         ("RemoteFX Progressive", build_shaders.PROGRESSIVE_SOURCE, gpuconv / "progressive_dxbc.h",
-         ("main", "encodeTiles", "indexSegments", "packSegments"), "bk_progressive"),
+         ("main", "encodeTiles", "indexSegments", "packSegments", "mainResident", "encodeIndependent", "encodeIndependentSparse", "prepareUpgrade", "encodeUpgrade", "encodeUpgradeSparse") + tuple(key for source,entry,key,macros in build_shaders.progressive_variants() if source == build_shaders.PROGRESSIVE_SOURCE), "bk_progressive"),
         ("RemoteFX surface", build_shaders.PROGRESSIVE_SURFACE_SOURCE, gpuconv / "progressive_surface_dxbc.h",
-         ("main",), "bk_progressive_surface"),
+         ("main", "framePlan", "idlePlan", "selectTiles", "exportTiles", "exportPlanarTiles") + tuple(key for source,entry,key,macros in build_shaders.progressive_variants() if source == build_shaders.PROGRESSIVE_SURFACE_SOURCE), "bk_progressive_surface"),
     )
 
 
@@ -125,11 +125,14 @@ def prepare_shader(label, source_path, output_path, entries, prefix, compiler=No
         hlsl = directory / source_path.name
         hlsl.write_bytes(source)
         stages = []
+        variants = {key: (entry, macros) for source_path_, entry, key, macros in build_shaders.progressive_variants() if source_path_ == source_path}
         for index, entry in enumerate(entries, 1):
+            actual_entry, macros = variants.get(entry, (entry, {}))
+            definitions = [argument for key, value in macros.items() for argument in ("/D", f"{key}={value}")]
             output = directory / f"{entry}.dxbc"
             print(f"  FXC {label} [{index}/{len(entries)}] {entry}: compile started", flush=True)
             started = time.monotonic()
-            subprocess.run([str(compiler), "/nologo", "/T", PROFILE, "/E", entry, *FLAGS,
+            subprocess.run([str(compiler), "/nologo", "/T", PROFILE, "/E", actual_entry, *FLAGS, *definitions,
                             "/Fo", str(output), str(hlsl)], check=True)
             code = output.read_bytes()
             if len(code) < 32 or code[:4] != b"DXBC":

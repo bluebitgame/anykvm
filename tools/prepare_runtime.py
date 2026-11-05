@@ -208,16 +208,27 @@ def ffmpeg_macos(target, env, allow_download):
     ffmpeg_source = source((group["url"], group["sha256"], "ffmpeg-runtime-9.0.2.tar.xz"), allow_download)
     lock = json.loads((ROOT / "tools/runtime-sources.lock.json").read_text())
     x264_source = source(tuple(lock["x264"]), allow_download)
+    x265_source = source(tuple(lock["x265"]), allow_download)
     opus_source = source(OPUS, allow_download)
     prefix = toolchain.CACHE / ("runtime-ffmpeg-9.0.2-" + target.replace("/", "-"))
     arch = "x86_64" if target.endswith("amd64") else "arm64"
-    recipe = json.dumps({"revision": 1, "arch": arch, "sdk": env.get("SDKROOT", ""),
+    recipe = json.dumps({"revision": 2, "arch": arch, "sdk": env.get("SDKROOT", ""),
                          "deployment": env.get("MACOSX_DEPLOYMENT_TARGET", "12.3")}, sort_keys=True)
     if not (prefix / ".recipe").is_file() or (prefix / ".recipe").read_text() != recipe:
         for tool in ("make", "pkg-config", "clang"):
             if not shutil.which(tool):
                 raise ValueError(f"Automatic macOS FFmpeg builds require {tool}")
         opus_prefix, x264_prefix = prefix / "opus", prefix / "x264"
+        x265_prefix = prefix / "x265"
+        # x265 4.1 explicitly requests policies removed by CMake 4.3.
+        # Use current quoted-condition and AppleClang behavior on our macOS build.
+        x265_cmake = x265_source / "source/CMakeLists.txt"
+        x265_cmake.write_text(x265_cmake.read_text().replace("CMP0025 OLD", "CMP0025 NEW")
+                             .replace("CMP0054 OLD", "CMP0054 NEW"))
+        cmake_build(x265_source / "source", x265_prefix, target, {**env, "CC": "clang"},
+                    ["-DENABLE_SHARED=OFF", "-DENABLE_CLI=OFF", "-DENABLE_ASSEMBLY=OFF",
+                     "-DHIGH_BIT_DEPTH=OFF", "-DCMAKE_POSITION_INDEPENDENT_CODE=ON",
+                     "-DCMAKE_POLICY_VERSION_MINIMUM=3.5"], allow_download)
         cmake_build(opus_source, opus_prefix, target, {**env, "CC": "clang"},
                     ["-DBUILD_SHARED_LIBS=OFF", "-DCMAKE_POSITION_INDEPENDENT_CODE=ON",
                      "-DOPUS_BUILD_TESTING=OFF", "-DOPUS_BUILD_PROGRAMS=OFF"], allow_download)
@@ -234,11 +245,12 @@ def ffmpeg_macos(target, env, allow_download):
                        env=build_env, check=True)
         subprocess.run(["make", "-j", str(min(os.cpu_count() or 2, 8))], cwd=x264_work, env=build_env, check=True)
         subprocess.run(["make", "install"], cwd=x264_work, env=build_env, check=True)
-        build_env.update(ANYKVM_FFMPEG_ARCH=arch, ANYKVM_FFMPEG_JOBS=str(min(os.cpu_count() or 2, 8)))
+        build_env.update(ANYKVM_FFMPEG_X265_PREFIX=str(x265_prefix), ANYKVM_FFMPEG_ARCH=arch, ANYKVM_FFMPEG_JOBS=str(min(os.cpu_count() or 2, 8)))
         subprocess.run(["bash", str(ROOT / "tools/build_ffmpeg_macos.sh"), str(ffmpeg_source),
                         str(x264_prefix), str(opus_prefix), str(prefix)], env=build_env, check=True)
         (prefix / "lib/licenses").mkdir(exist_ok=True)
         shutil.copy2(x264_source / "COPYING", prefix / "lib/licenses/x264-COPYING")
+        shutil.copy2(x265_source / "COPYING", prefix / "lib/licenses/x265-COPYING")
         shutil.copy2(opus_source / "COPYING", prefix / "lib/licenses/opus-COPYING")
         (prefix / ".recipe").write_text(recipe)
     return prefix / "lib"

@@ -16,7 +16,7 @@ import (
 )
 
 // A native VideoToolbox fixture consists of big-endian lengths followed by
-// complete Annex-B access units. The benchmark at
+// complete Annex-B access units.
 // A standalone VideoToolbox encoder can produce it without
 // screen capture. Decode after actual GameStream packetization and reassembly.
 func TestNativeHEVCPacketDecode(t *testing.T) {

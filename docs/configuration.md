@@ -78,19 +78,39 @@ VNC, and a separate `rdp.username`/`rdp.password` for RDP. Top-level
 `tls_cert`/`tls_key` are shared by HTTPS/VNC TLS/RDP; local certificates are
 generated when absent. GameStream uses certificate pairing.
 
-Store configurations containing secrets privately. The full schema is defined
-in [config.go](../internal/app/config.go).
+Keep configurations containing secrets private. **General → Security → Require
+TLS 1.3** (`force_tls13`) is enabled by default for encrypted network connections.
+Disable it and restart to allow TLS 1.2 for older peers. Plaintext listeners and
+paired iOS USB services use their own transport settings.
 
 ## Web settings editor
 
-Set `admin_password` to enable `/settings/` with username `admin`, independently
-of viewer credentials. The editor reports whether changes apply immediately,
-on a new connection or after restart.
+Set `admin_password` and sign in to `/settings/` as `admin`. Viewer credentials
+are separate. The editor shows when each change takes effect.
 
-For background startup with a fixed configuration, see [services](service.md).
+Under **General → Encoder**, reconnect after changing session settings:
 
-Pico adapters have three output families, built separately for Pico 1 and Pico 2.
-See the [Pico wiring guide](../firmware/pico-common/README.md) for twelve UART/CDC
-connection combinations. Use `hid:<server-serial-port>` for USB HID or PS/2;
-PS/2 requires `mouse_mode: relative`. Native CDC + native HID self-control must
-use the same computer for both ends of the USB connection.
+- **Low latency** (`low_latency_encoding`, on by default) tunes live video
+  encoding. If macOS reports H.264 error `-12902`, turn it off and reconnect.
+  GameStream also has its own `lowdelay` switch.
+- **YUV444** (`yuv444`) allows 8-bit 4:4:4 with compatible clients and encoders.
+  For HEVC444, also enable HEVC in the RDP or GameStream settings.
+- **GPU preprocessing** (`cpu_gpu_preprocessing`) uses compatible GPU capture
+  to prepare changed regions for CPU encoders.
+- **GPU JPEG** (`gpu_jpeg_encoding`) enables JPEG encoding on supported Windows
+  D3D11 and Linux Vulkan devices.
+- **GPU RemoteFX Progressive** (`gpu_progressive_encoding`) enables GPU
+  encoding for RDP on supported Metal, D3D11 and Vulkan devices. It accepts
+  BGRA input. **RemoteFX Reduce-Extrapolate** (`gpu_progressive_reduce_extrapolate`)
+  changes the GPU encoding mode for client compatibility. These GPU and YUV444
+  options are off by default.
+
+Under **Behaviour** on macOS, **Reuse virtual display** retains a display for
+reconnects. **Reduce transparency while screen is in use** temporarily applies
+the macOS accessibility preference during screen capture. Both are off by
+default. After a forced exit, restore the preference in **System Settings →
+Accessibility → Display** if needed. See [virtual desktops](capture.md#macos-virtual-desktop).
+
+For service-specific settings, see [Web and VNC](viewing.md), [RDP](rdp-server.md)
+or [GameStream](gamestream.md). For `hid:<server-serial-port>` wiring and the
+required relative mouse mode for PS/2, see the [Pico guide](../firmware/pico-common/README.md).

@@ -80,3 +80,24 @@ func encodeGoOwned(pixels []byte, width, height, quality int) (*framebuf.Buffer,
 	}
 	return framebuf.New(data, nil), nil
 }
+
+// EncodeBGRARegionOwned reads a rectangle in the original image. TurboJPEG can
+// consume the source stride directly; packed-input fallbacks copy only this region.
+func EncodeBGRARegionOwned(pixels []byte, width, height int, r image.Rectangle, quality int) (*framebuf.Buffer, error) {
+	if width < 1 || height < 1 || width > 65535 || height > 65535 || int64(width)*int64(height)*4 != int64(len(pixels)) || r.Min.X < 0 || r.Min.Y < 0 || r.Max.X > width || r.Max.Y > height || r.Empty() {
+		return nil, fmt.Errorf("JPEG: invalid BGRA region %v in %dx%d", r, width, height)
+	}
+	offset := (r.Min.Y*width + r.Min.X) * 4
+	return encodeBGRAStridedOwned(pixels[offset:], r.Dx(), r.Dy(), width*4, min(100, max(1, quality)))
+}
+
+func packBGRARows(pixels []byte, width, height, stride int) []byte {
+	if stride == width*4 {
+		return pixels[:width*height*4]
+	}
+	packed := make([]byte, width*height*4)
+	for y := 0; y < height; y++ {
+		copy(packed[y*width*4:][:width*4], pixels[y*stride:][:width*4])
+	}
+	return packed
+}

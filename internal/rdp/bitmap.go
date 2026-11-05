@@ -1,6 +1,8 @@
 package rdp
 
 import (
+	"anykvm/internal/framebuf"
+	"anykvm/internal/threadqos"
 	"errors"
 	"fmt"
 	"time"
@@ -10,6 +12,7 @@ import (
 	"anykvm/internal/gpuconv"
 	"anykvm/internal/jpegcodec"
 	"anykvm/internal/logging"
+	"anykvm/internal/pixelconv"
 	"anykvm/internal/pixelops"
 )
 
@@ -17,7 +20,11 @@ import (
 // MS-RDPEGDI 2.2.2.5.1/3.1.9. This stateless ClearCodec encoder supplies the
 // residual/raw candidate for the connection's cache-aware encoder.
 func encodeClearCodec(pixels []byte, w, h int, sequence byte) []byte {
-	residual := make([]byte, 0, len(pixels))
+	if !RLEEnabled() {
+		return encodeClearRaw(pixels, w, h, sequence)
+	}
+	residual := make([]byte, 14, 14+len(pixels))
+	residual[1] = sequence
 	for i := 0; i < len(pixels); {
 		run := pixelops.RunBGR(pixels[i:])
 		next := i + run*4
@@ -35,13 +42,24 @@ func encodeClearCodec(pixels []byte, w, h int, sequence byte) []byte {
 		}
 		i = next
 	}
-	if len(residual) <= 3*w*h+13 {
-		return join([]byte{0, sequence}, u32(uint32(len(residual))), u32(0), u32(0), residual)
+	if len(residual)-14 <= 3*w*h+13 {
+		le.PutUint32(residual[2:], uint32(len(residual)-14))
+		return residual
 	}
 	// A raw BGR subcodec rectangle bounds expansion on noisy desktop images.
-	raw := pixelops.PackBGR(make([]byte, 3*w*h), pixels)
-	subcodec := join(u16(0), u16(0), u16(w), u16(h), u32(uint32(len(raw))), []byte{0}, raw)
-	return join([]byte{0, sequence}, u32(0), u32(0), u32(uint32(len(subcodec))), subcodec)
+	return encodeClearRaw(pixels, w, h, sequence)
+}
+
+func encodeClearRaw(pixels []byte, w, h int, sequence byte) []byte {
+	const header = 27
+	out := make([]byte, header+3*w*h)
+	out[1] = sequence
+	le.PutUint32(out[10:], uint32(13+3*w*h))
+	le.PutUint16(out[18:], uint16(w))
+	le.PutUint16(out[20:], uint16(h))
+	le.PutUint32(out[22:], uint32(3*w*h))
+	pixelops.PackBGR(out[header:], pixels)
+	return out
 }
 
 func encodePlanar(pixels []byte, w, h int) []byte {
@@ -184,9 +202,38 @@ func trimBitmapRect(pixels, previous []byte, stride int, r bitmapRect) bitmapRec
 	return bitmapRect{left, top, max(0, right-left), max(0, bottom-top)}
 }
 
+const graphicsBitmapHeaderSize = 25
+
 func graphicsBitmap(data []byte, r bitmapRect, codec displayCodec) []byte {
-	return gfxPDU(1, join(u16(1), u16(int(codec)), []byte{0x20},
-		u16(r.x), u16(r.y), u16(r.x+r.w), u16(r.y+r.h), u32(uint32(len(data))), data))
+	return appendGraphicsBitmap(nil, data, r, codec)
+}
+
+func appendGraphicsBitmapHeader(dst []byte, r bitmapRect, codec displayCodec) []byte {
+	start := len(dst)
+	dst = append(dst, make([]byte, graphicsBitmapHeaderSize)...)
+	p := dst[start:]
+	le.PutUint16(p, 1) // WIRE_TO_SURFACE_1.
+	le.PutUint16(p[8:], 1)
+	le.PutUint16(p[10:], uint16(codec))
+	p[12] = 0x20
+	le.PutUint16(p[13:], uint16(r.x))
+	le.PutUint16(p[15:], uint16(r.y))
+	le.PutUint16(p[17:], uint16(r.x+r.w))
+	le.PutUint16(p[19:], uint16(r.y+r.h))
+	return dst
+}
+
+func finishGraphicsBitmap(p []byte) {
+	le.PutUint32(p[4:], uint32(len(p)))
+	le.PutUint32(p[21:], uint32(len(p)-graphicsBitmapHeaderSize))
+}
+
+func appendGraphicsBitmap(dst, data []byte, r bitmapRect, codec displayCodec) []byte {
+	start := len(dst)
+	dst = appendGraphicsBitmapHeader(dst, r, codec)
+	dst = append(dst, data...)
+	finishGraphicsBitmap(dst[start:])
+	return dst
 }
 
 func bitmapBGRA(data []byte, w, h int, format string) ([]byte, error) {
@@ -243,10 +290,19 @@ func (c *client) bitmapLoop() error {
 }
 
 func (c *client) bitmapLoopWithEncoder(progressive *progressiveEncoder) error {
+	restoreQoS := threadqos.UserInteractive()
+	defer restoreQoS()
+
+	if c.cpuPreprocessor != nil {
+		defer c.cpuPreprocessor.Close()
+	}
 	v := videoPipeline{}
 	defer v.close()
 	var previous []byte
+	var bitmapAnalyzer gpuconv.CPUFrameAnalyzer
+	defer bitmapAnalyzer.Close()
 	var damageState jpegcodec.DesktopDamageState
+	var tileMotion progressiveTileMotionState
 	scratchActive := false
 	previousFormat := progressivePixelFormat(255)
 	previousSurface := false
@@ -259,40 +315,92 @@ func (c *client) bitmapLoopWithEncoder(progressive *progressiveEncoder) error {
 	if c.codec == codecClear {
 		logging.Infof("rdp: %s: bitmap codec=%s encoder=Go pixelops=%q", c.conn.RemoteAddr(), c.codec, pixelops.Backend())
 	}
-	if c.codec == codecProgressive {
+	initializeProgressive := func() error {
+		if c.codec != codecProgressive || progressive != nil {
+			return nil
+		}
 		var err error
 		runtime := c.s.runtimeConfig()
-		if progressive == nil {
-			progressive, err = newProgressiveEncoder(runtime.ProgressiveQuantization)
-		}
+		progressive, err = newProgressiveEncoder(runtime.ProgressiveQuantization)
 		if err != nil {
 			return err
 		}
-		defer progressive.close()
 		if err := progressive.setRefinement(runtime.ProgressiveRefinement); err != nil {
 			return err
 		}
 		logging.Infof("rdp: %s: bitmap codec=%s encoder=%q quantization=%d refine=%d", c.conn.RemoteAddr(), c.codec, progressive.backend(), progressive.quantization, progressive.refineBits)
+		return nil
 	}
-	ticker := time.NewTicker(5 * time.Second)
+	defer func() {
+		if progressive != nil {
+			progressive.close()
+		}
+	}()
+	if c.codec == codecProgressive && progressive != nil {
+		if err := progressive.setRefinement(c.s.runtimeConfig().ProgressiveRefinement); err != nil {
+			return err
+		}
+		logging.Infof("rdp: %s: bitmap codec=%s encoder=%q quantization=%d refine=%d", c.conn.RemoteAddr(), c.codec, progressive.backend(), progressive.quantization, progressive.refineBits)
+	}
+	passthrough := c.s.cfg.GraphicsPassthrough != nil && c.s.cfg.GraphicsPassthrough()
+	if !passthrough {
+		if err := initializeProgressive(); err != nil {
+			return err
+		}
+	}
+	var flights progressiveFlights
+	var relay graphicsRelay
+	defer flights.close()
+	async := progressive.asyncGPU() != nil
+	ticker := time.NewTicker(logging.StatsInterval)
 	defer ticker.Stop()
 	refinementTimer := time.NewTimer(time.Hour)
 	refinementTimer.Stop()
 	defer refinementTimer.Stop()
 	statsStarted := time.Now()
 	var frames, tiles int64
+	var moveTiles, copyTiles, solidTiles, copyMismatch, copyIncomplete int64
 	var held bridge.Frame
 	defer func() { held.Release() }()
+	var heldPrepared gpuconv.PreparedFrame
+	defer func() { heldPrepared.Release() }()
 	var refinementFrames, refinementTiles int64
 	var encodeMax, sendMax, ackMax time.Duration
+	var lastPictureSent time.Time
+	var pictureGapMax time.Duration
 	for {
+		if err := flights.admit(); err != nil {
+			return err
+		}
 		refinementTimer.Stop()
 		held.Release()
+		heldPrepared.Release()
+		heldPrepared = gpuconv.PreparedFrame{}
 		var refinementWake <-chan time.Time
-		if progressive != nil && progressive.refineBits != 0 {
+		if async && !c.refinementPreempted(nil) {
+			n, err := c.submitAsyncRefinement(progressive, &flights)
+			if err != nil {
+				return err
+			}
+			if n != 0 {
+				refinementFrames++
+				refinementTiles += int64(n)
+			}
+		}
+		if async && len(flights.pending) == 0 && progressive.hasRefinements() {
+			delay := c.refinementRetryDelay(time.Now())
+			if costDelay := progressive.asyncRefinementRetryDelay(); costDelay > 0 && (delay <= 0 || costDelay < delay) {
+				delay = costDelay
+			}
+			if delay > 0 {
+				refinementTimer.Reset(delay)
+				refinementWake = refinementTimer.C
+			}
+		}
+		if progressive != nil && progressive.refineBits != 0 && !async {
 			// Fresh captures take priority. In the gaps, refine immediately and
 			// resume on each ACK rather than waiting for a tile to stop changing.
-			n, _, encoded, sent, err := c.sendProgressiveRefinement(progressive, time.Now())
+			n, _, encoded, sent, err := c.sendProgressiveRefinement(progressive, c.refinementClock.timestamp(time.Now()))
 			if err != nil {
 				return err
 			}
@@ -316,26 +424,79 @@ func (c *client) bitmapLoopWithEncoder(progressive *progressiveEncoder) error {
 		select {
 		case <-c.done:
 			return nil
+		case <-flights.done():
+			if err := flights.reap(false); err != nil {
+				return err
+			}
 		case <-ticker.C:
 			elapsed := time.Since(statsStarted).Seconds()
-			logging.Debugf("rdp: %s: bitmap output=%.1f fps refine=%.1f fps tiles=%d refine_tiles=%d encode_max=%.1fms send_max=%.1fms ack_wait_max=%.1fms %s",
-				c.conn.RemoteAddr(), float64(frames)/elapsed, float64(refinementFrames)/elapsed, tiles, refinementTiles,
-				float64(encodeMax)/float64(time.Millisecond), float64(sendMax)/float64(time.Millisecond), float64(ackMax)/float64(time.Millisecond), c.graphicsFlowStatus())
+			logging.Debugf("rdp: %s: bitmap output=%.1f fps refine=%.1f fps tiles=%d refine_tiles=%d move_tiles=%d copy_tiles=%d solid_tiles=%d copy_reject_pixels=%d copy_reject_source=%d encode_max=%.1fms send_max=%.1fms ack_wait_max=%.1fms frame_gap_max_ms=%.1f %s",
+				c.conn.RemoteAddr(), float64(frames)/elapsed, float64(refinementFrames)/elapsed, tiles, refinementTiles, moveTiles, copyTiles, solidTiles, copyMismatch, copyIncomplete,
+				float64(encodeMax)/float64(time.Millisecond), float64(sendMax)/float64(time.Millisecond), float64(ackMax)/float64(time.Millisecond), float64(pictureGapMax)/float64(time.Millisecond), c.graphicsFlowStatus())
+			logging.Debugf("rdp: %s: GFX transport %s", c.conn.RemoteAddr(), c.graphicsTransportStatus())
+			logging.Debugf("rdp: %s: I/O %s", c.conn.RemoteAddr(), c.stalls.status())
+			logging.Debugf("rdp: %s: input %s", c.conn.RemoteAddr(), c.inputQueueStatus())
+			if stats := progressive.gpuStats(); stats != "" {
+				logging.Debugf("rdp: %s: %s", c.conn.RemoteAddr(), stats)
+			}
 			statsStarted = time.Now()
 			frames, tiles = 0, 0
+			moveTiles, copyTiles, solidTiles, copyMismatch, copyIncomplete = 0, 0, 0, 0, 0
 			refinementFrames, refinementTiles = 0, 0
 			encodeMax, sendMax, ackMax = 0, 0, 0
+			pictureGapMax = 0
 		case <-c.ack:
 			// A released ACK slot can immediately carry the next refinement.
 		case <-refinementWake:
 			// Congestion recovery expired while the desktop was idle.
 		case f := <-c.frames:
 			held = f
+			if f.Format == capture.FormatRDPGFX || relay.streamID != 0 {
+				if err := flights.reap(true); err != nil {
+					return err
+				}
+				if progressive != nil {
+					progressive.discardRefinements()
+				}
+				if scratchActive {
+					if err := c.sendGFX(gfxPDU(0xa, u16(progressiveMoveScratch))); err != nil {
+						return err
+					}
+					scratchActive = false
+				}
+				previous, w, h = nil, 0, 0
+				if f.Format == capture.FormatRDPGFX {
+					v.close()
+					v = videoPipeline{}
+					c.setGraphicsFPS(captureFPS(f))
+					if err := relay.send(c, f); err != nil {
+						return err
+					}
+					frames++
+					continue
+				}
+				if err := relay.clear(c); err != nil {
+					return err
+				}
+				clear = newClearEncoder()
+				c.reset.Store(true)
+			}
+			if err := initializeProgressive(); err != nil {
+				return err
+			}
+			async = progressive.asyncGPU() != nil
+			// Prediction-coded inputs keep their dependency order. Independent
+			// captures observe FIFO completion inside the window wait instead.
+			if predictionCoded(f.Format) && c.frameWindowFull() {
+				if err := flights.reap(true); err != nil {
+					return err
+				}
+			}
 			c.setGraphicsFPS(captureFPS(f))
 			var frameAckWait, lateAckWait time.Duration
 			if !predictionCoded(f.Format) {
 				ackStarted := time.Now()
-				next, _, err := c.waitCaptureWindow(f)
+				next, _, err := c.waitCaptureWindowFlights(f, &flights)
 				f, held = next, next
 				if err != nil {
 					return err
@@ -353,6 +514,9 @@ func (c *client) bitmapLoopWithEncoder(progressive *progressiveEncoder) error {
 			requestedW, requestedH := c.requestedOutputSize(f.Width, f.Height)
 			refresh := c.reset.Swap(false)
 			if refresh {
+				if err := flights.reap(true); err != nil {
+					return err
+				}
 				previous = nil
 				if progressive != nil {
 					progressive.discardRefinements()
@@ -375,8 +539,8 @@ func (c *client) bitmapLoopWithEncoder(progressive *progressiveEncoder) error {
 			format := "bgra"
 			var err error
 			if surface {
-				if progressive == nil || f.Format != capture.FormatSurface || f.Buffer == nil || f.Surface.Width != width || f.Surface.Height != height {
-					return fmt.Errorf("invalid GPU capture for RDP Progressive")
+				if (progressive == nil && c.cpuPreprocessor == nil) || f.Format != capture.FormatSurface || f.Buffer == nil || f.Surface.Width != width || f.Surface.Height != height {
+					return fmt.Errorf("invalid GPU capture for RDP bitmap encoding")
 				}
 			} else {
 				data, width, height, format, err = v.sourcePixels(f)
@@ -388,6 +552,14 @@ func (c *client) bitmapLoopWithEncoder(progressive *progressiveEncoder) error {
 				}
 			}
 			pixelFormat := progressiveBGRA
+			var prepared *gpuconv.PreparedFrame
+			var planarTiles *planarPreparedTiles
+			gpuPrepared := false
+			var genericMoves []gpuconv.SurfaceMove
+			var genericDamage *jpegcodec.DesktopDamage
+			if surface && f.Surface.NV12 {
+				pixelFormat = progressiveNV12
+			}
 			var pixels []byte
 			outputW, outputH := c.bitmapOutputSize(f, width, height)
 			if surface {
@@ -412,10 +584,56 @@ func (c *client) bitmapLoopWithEncoder(progressive *progressiveEncoder) error {
 			if err != nil {
 				return err
 			}
-			layout := makeGraphicsLayout(width, height, requestedW, requestedH, c.scaledMapping)
+			if c.codec != codecProgressive {
+				genericDamage = fittedProgressiveDamage(f.Damage, width, height)
+				genericMoves = tileMotion.candidates(genericDamage, width, height, refresh || width != w || height != h)
+			}
+			if surface && c.cpuPreprocessor != nil {
+				task, prepareErr := c.cpuPreprocessor.Submit(f.Surface, width, height, refresh || width != w || height != h, genericMoves, gpuconv.FramePreparationOptions{Planar420: c.codec == codecPlanar && pixelFormat == progressiveBGRA})
+				if prepareErr != nil {
+					return prepareErr
+				}
+				result, prepareErr := task.Wait()
+				if prepareErr != nil {
+					return prepareErr
+				}
+				heldPrepared = result
+				if result.Format == gpuconv.PixelYCoCg420 {
+					if c.codec != codecPlanar || pixelFormat != progressiveBGRA {
+						return fmt.Errorf("unexpected Planar preprocessing payload")
+					}
+					planarTiles, prepareErr = newPlanarPreparedTiles(result)
+				} else {
+					pixels, prepareErr = result.Apply(previous, genericMoves)
+				}
+				if prepareErr != nil {
+					return prepareErr
+				}
+				prepared = &result
+				gpuPrepared = true
+				surface = false
+			}
+			if prepared == nil && c.codec != codecProgressive {
+				var owner *framebuf.Buffer
+				if len(pixels) != 0 && len(pixels) == len(f.Data) && &pixels[0] == &f.Data[0] {
+					owner = f.Buffer
+				}
+				result, prepareErr := bitmapAnalyzer.AnalyzeOwned(pixels, owner, width, height, gpuconv.PixelFormat(pixelFormat), refresh || width != w || height != h, genericMoves, gpuconv.FramePreparationOptions{MetadataOnly: true})
+				if prepareErr != nil {
+					return prepareErr
+				}
+				prepared = &result
+			}
+			if prepared != nil {
+				tileMotion.commit(genericDamage)
+			}
+			layout := c.frameLayout(f, width, height, requestedW, requestedH)
 			layoutChanged := c.graphics != layout
 			resized := width != w || height != h
 			if resized || layoutChanged {
+				if err := flights.reap(true); err != nil {
+					return err
+				}
 				if w != 0 && c.codec == codecProgressive {
 					if err := c.sendGFX(gfxPDU(3, join(u16(1), u32(1)))); err != nil {
 						return err
@@ -428,27 +646,133 @@ func (c *client) bitmapLoopWithEncoder(progressive *progressiveEncoder) error {
 				previous = nil
 			}
 			modeChanged := previousSurface != surface
-			if (c.codec == codecProgressive || c.codec == codecPlanar) && (previousFormat != pixelFormat || modeChanged) {
+			formatChanged := previousFormat != pixelFormat
+			if (c.codec == codecProgressive || c.codec == codecPlanar) && (formatChanged || modeChanged) {
 				name := "BGRA"
 				if pixelFormat == progressiveNV12 {
 					name = "NV12 (BT.709 video range)"
 				}
 				if surface {
 					name = "GPU BGRA (immutable capture; GPU dirty detection)"
+					if f.Surface.NV12 {
+						name = "GPU NV12 (immutable capture; GPU dirty detection)"
+					}
 				}
 				label := "Progressive"
 				if c.codec == codecPlanar {
 					label = "Planar"
+					if planarTiles != nil {
+						name = "GPU BGRA -> YCoCg420 (compact tiles)"
+					}
 				}
 				logging.Infof("rdp: %s: %s input=%s", c.conn.RemoteAddr(), label, name)
 				previous = nil
 				previousFormat = pixelFormat
 			}
-			forceMoves := refresh || resized || layoutChanged || modeChanged || previousFormat != pixelFormat
+			forceMoves := refresh || resized || layoutChanged || modeChanged || formatChanged
 			var moves []gpuconv.SurfaceMove
-			damage := fittedProgressiveDamage(f.Damage, width, height)
-			if progressive != nil {
-				moves = progressive.moveCandidates(damage, damageState, width, height, forceMoves)
+			nativeInput := false
+			if g := progressive.asyncGPU(); g != nil {
+				nativeInput = g.stream != nil
+				if cpu, ok := g.compute.(*cpuPreparedCompute); ok {
+					nativeInput = cpu.stream != nil
+				}
+			}
+			damage := f.Damage
+			if !nativeInput {
+				damage = fittedProgressiveDamage(damage, width, height)
+			}
+			if progressive != nil && !nativeInput {
+				moves = tileMotion.candidates(damage, width, height, forceMoves)
+				if damage == nil || damage.TileMotion == nil {
+					moves = progressive.moveCandidates(damage, damageState, width, height, forceMoves)
+				}
+			}
+			moveTiles += int64(len(moves))
+			// The resident GPU planner compares and encodes without returning
+			// intermediate dirty flags to this worker.
+			if progressive.surfaceFrameGPU(width, height) != nil && (surface || progressive.planner != nil || progressive.asyncGPU().stream != nil) {
+				if resized || layoutChanged {
+					if scratchActive {
+						if err := c.sendGFX(gfxPDU(0xa, u16(progressiveMoveScratch))); err != nil {
+							return err
+						}
+						scratchActive = false
+					}
+					if err := c.ensureGraphicsLayout(layout); err != nil {
+						return err
+					}
+					w, h = width, height
+					clear = newClearEncoder()
+				}
+				c.frameGeometry(f, w, h)
+				timestamp, err := c.pictureTimestamp(f, time.Now())
+				if err != nil {
+					return err
+				}
+				timing := f.Timing
+				var inputOwner *framebuf.Buffer
+				if len(pixels) != 0 && len(pixels) == len(f.Data) && &pixels[0] == &f.Data[0] {
+					inputOwner = f.Buffer
+				}
+				// Only skip a verified contiguous empty interval after every earlier
+				// result has completed and all refinements are finished. Native damage
+				// continuity deliberately falls back to a full comparison on resumption.
+				if len(flights.pending) == 0 && !progressive.hasRefinements() && !forceMoves && unchangedProgressiveCapture(damageState, damage, f.Surface, w, h) {
+					damageState.Commit(damage)
+					tileMotion.commit(damage)
+					continue
+				}
+				if g := progressive.asyncGPU(); g != nil {
+					g.frameStarted = processingStarted
+				}
+				_, err = c.submitPlannedInput(progressive, &flights, f.Surface, pixels, inputOwner, pixelFormat, w, h, forceMoves, moves, timestamp, func(plan progressivePlannedFrame, writer *progressiveFrameWriter) {
+					tiles += int64(plan.first)
+					solidTiles += int64(plan.solid)
+					copyTiles += int64(plan.copies)
+					copyMismatch += int64(plan.copyMismatch)
+					copyIncomplete += int64(plan.copyIncomplete)
+					refinementTiles += int64(plan.upgrades)
+					if plan.upgrades > 0 {
+						refinementFrames++
+					}
+					if writer.started.IsZero() {
+						return
+					}
+					sendMax = max(sendMax, writer.sendTime)
+					if !plan.picture() {
+						return
+					}
+					frames++
+					if !lastPictureSent.IsZero() {
+						pictureGapMax = max(pictureGapMax, writer.ended.Sub(lastPictureSent))
+					}
+					lastPictureSent = writer.ended
+					timing.SentRDP("rdp-bitmap", writer.started, writer.started.Sub(processingStarted)-lateAckWait, writer.sendTime, frameAckWait)
+				}, damage)
+				if err != nil && !errors.Is(err, gpuconv.ErrCapacity) {
+					return err
+				}
+				if err == nil {
+					// Subsequent captures compare against this queued image. Queue
+					// failures are fatal; no later dependent frame is sent.
+					previous, previousSurface = nil, surface
+					damageState.Commit(damage)
+					tileMotion.commit(damage)
+					encodeMax = max(encodeMax, time.Since(processingStarted)-lateAckWait)
+					continue
+				}
+			}
+			if g := progressive.asyncGPU(); g != nil && g.frameActive {
+				if err := flights.reap(true); err != nil {
+					return err
+				}
+				g.frameActive, g.surfaceActive = false, false
+				progressive.discardRefinements()
+				progressive.first = true
+				previous = nil
+				forceMoves = true
+				moves = nil
 			}
 			var copies []gpuconv.SurfaceMove
 			comparison := previous
@@ -459,8 +783,40 @@ func (c *client) bitmapLoopWithEncoder(progressive *progressiveEncoder) error {
 				}
 			}
 			var rects []bitmapRect
+			fills := make(map[uint32][]bitmapRect)
 			prepareTime := time.Duration(0)
-			if surface {
+			if prepared != nil {
+				cols := (width + 63) / 64
+				candidates := make(map[int]gpuconv.SurfaceMove, len(genericMoves))
+				for _, m := range genericMoves {
+					candidates[m.DestinationY/64*cols+m.DestinationX/64] = m
+				}
+				for i, d := range prepared.Decisions {
+					x, y := i%cols*64, i/cols*64
+					r := bitmapRect{x, y, min(64, width-x), min(64, height-y)}
+					switch d.Action {
+					case gpuconv.TileNone:
+					case gpuconv.TileSolidFill:
+						color := prepared.Colors[i]
+						if prepared.Format == gpuconv.PixelNV12 {
+							color = gpuconv.NV12ColorBGRA(color)
+						}
+						fills[color|0xff000000] = append(fills[color|0xff000000], r)
+						solidTiles++
+					case gpuconv.TileCopy:
+						m, ok := candidates[i]
+						if !ok {
+							return fmt.Errorf("missing CPU bitmap copy candidate")
+						}
+						copies = append(copies, m)
+					case gpuconv.TileEncode:
+						rects = append(rects, r)
+					default:
+						return fmt.Errorf("unsupported CPU bitmap tile operation")
+					}
+				}
+				rects = coalesceBitmapRects(rects, width, height)
+			} else if surface {
 				started := time.Now()
 				rects, copies, err = progressive.prepareSurfaceMoves(f.Surface, width, height, forceMoves, moves)
 				prepareTime = time.Since(started)
@@ -468,7 +824,11 @@ func (c *client) bitmapLoopWithEncoder(progressive *progressiveEncoder) error {
 					return err
 				}
 			} else if c.codec == codecProgressive || c.codec == codecPlanar {
-				rects = dirtyProgressiveRectsFormat(pixels, comparison, width, height, pixelFormat)
+				if candidates, valid := damageState.CandidateTiles(damage, width, height, 0); valid && !forceMoves {
+					rects = dirtyProgressiveCandidateRects(pixels, comparison, width, height, pixelFormat, candidates)
+				} else {
+					rects = dirtyProgressiveRectsFormat(pixels, comparison, width, height, pixelFormat)
+				}
 				if c.codec == codecPlanar {
 					rects = coalesceBitmapRects(rects, width, height)
 				}
@@ -476,7 +836,19 @@ func (c *client) bitmapLoopWithEncoder(progressive *progressiveEncoder) error {
 				rects = dirtyBitmapRects(pixels, previous, width, height)
 				rects = coalesceBitmapRects(rects, width, height)
 			}
-			if len(rects) == 0 && len(copies) == 0 {
+			if len(rects) == 0 && len(copies) == 0 && len(fills) == 0 {
+				if async && progressive.planner == nil {
+					n, err := c.submitAsyncRefinement(progressive, &flights)
+					if err != nil {
+						return err
+					}
+					if n != 0 {
+						refinementFrames++
+						refinementTiles += int64(n)
+					}
+					damageState.Commit(damage)
+					continue
+				}
 				n, encoded, sent, err := c.sendCheckedCaptureRefinement(progressive, processingStarted)
 				if err != nil {
 					return err
@@ -499,6 +871,11 @@ func (c *client) bitmapLoopWithEncoder(progressive *progressiveEncoder) error {
 				ackMax = max(ackMax, lateAckWait)
 				frameAckWait += f.Timing.Waited(ackStarted, ackEnded)
 			}
+			select {
+			case <-c.done:
+				return nil
+			default:
+			}
 			if resized || layoutChanged {
 				if scratchActive {
 					if err := c.sendGFX(gfxPDU(0xa, u16(progressiveMoveScratch))); err != nil {
@@ -513,26 +890,129 @@ func (c *client) bitmapLoopWithEncoder(progressive *progressiveEncoder) error {
 				clear = newClearEncoder()
 			}
 			c.frameGeometry(f, w, h)
+			timestamp, err := c.pictureTimestamp(f, time.Now())
+			if err != nil {
+				return err
+			}
 			id := c.nextGraphicsFrame()
-			batch := graphicsStartFrame(id, time.Now())
+			if async && progressive.planner == nil {
+				// Inputs are copied by SubmitTiles; subsequent captures can now
+				// prepare and submit while this frame completes on the GPU.
+				copyAt := -1
+				var copyCommands []byte
+				jobs, err := progressive.deferPackets(func() error {
+					if len(copies) > 0 {
+						var refinements []bitmapRect
+						if progressive != nil {
+							refinements = progressive.moveSourceRefinements(copies, w, h)
+						}
+						for i := 0; i < len(refinements); {
+							end := progressiveBatchEnd(refinements, i)
+							if _, err := progressive.finishUpgrades(refinements[i:end], id); err != nil {
+								return err
+							}
+							i = end
+						}
+						copyAt = len(*progressive.asyncGPU().deferred)
+						copyCommands = graphicsProgressiveCopies(w, h, copies, !scratchActive)
+						scratchActive = true
+						*progressive.asyncGPU().deferred = append(*progressive.asyncGPU().deferred, func() ([][]byte, error) { return nil, nil })
+					}
+					var err error
+					if surface {
+						_, err = progressive.encodeSurfaceWindow(w, h, rects, id)
+					} else {
+						_, err = progressive.encodeWindow(pixels, w, h, rects, id, pixelFormat)
+					}
+					if err != nil {
+						return err
+					}
+					// Refine unchanged tiles even under continuous capture;
+					// a queued fresh picture must not starve static detail.
+					if progressive.hasRefinements() && !c.captureRefinementBlocked(0) {
+						limit := c.captureRefinementLimit(progressive, processingStarted)
+						extra := progressive.captureRefinementRects(rects, copies, limit)
+						if len(extra) > 0 {
+							if _, err := progressive.prepareUpgrade(extra, id); err != nil {
+								return err
+							}
+							progressive.commitUpgrade(extra)
+							refinementTiles += int64(len(extra))
+						}
+					}
+					return nil
+				})
+				if err != nil {
+					return err
+				}
+				timing := f.Timing
+				writer := &progressiveFrameWriter{c: c, id: id, timestamp: timestamp, picture: true, copyAt: copyAt, copies: copyCommands}
+				flights.stream(jobs, writer.emit, func() {
+					firstWrite, sent := writer.started, writer.ended
+					if firstWrite.IsZero() {
+						return
+					}
+					if !lastPictureSent.IsZero() {
+						pictureGapMax = max(pictureGapMax, sent.Sub(lastPictureSent))
+					}
+					lastPictureSent = sent
+					sendTime := writer.sendTime
+					timing.SentRDP("rdp-bitmap", firstWrite, firstWrite.Sub(processingStarted)-lateAckWait, sendTime, frameAckWait)
+					sendMax = max(sendMax, sendTime)
+				})
+				if surface {
+					if err := progressive.commitSurface(); err != nil {
+						return err
+					}
+					previous = nil
+				} else {
+					if prepared != nil && c.cpuPreprocessor == nil {
+						previous = nil
+					} else {
+						previous = append(previous[:0], pixels...)
+					}
+				}
+				progressive.invalidateMovedTiles(copies, width)
+				copyTiles += int64(len(copies))
+				damageState.Commit(damage)
+				previousSurface = surface
+				tileMotion.commit(damage)
+				frames++
+				tiles += int64(len(rects))
+				encodeMax = max(encodeMax, time.Since(processingStarted)-lateAckWait)
+				continue
+			}
+
+			batch := graphicsStartFrame(id, timestamp)
 			encodeTime := prepareTime
 			var sendTime time.Duration
 			var firstWrite time.Time
 			frameComplete := false
+			var readyWindow graphicsReadyWindow
+			batchTiles := 0
 			sendBatch := func(p []byte) error {
 				writeStarted := time.Now()
-				c.recordGraphicsWrite(id, len(p), frameComplete, writeStarted)
 				if firstWrite.IsZero() {
 					firstWrite = writeStarted
+					if c.codec == codecProgressive {
+						c.refinementClock.begin(timestamp, writeStarted)
+					}
 				}
-				err := c.sendGFX(p)
+				err := c.sendGraphicsFrame(p, id, frameComplete)
 				sendTime += time.Since(writeStarted)
+				if err == nil {
+					readyWindow.sent(c, batchTiles, frameComplete)
+					batchTiles = 0
+				}
 				return err
 			}
 			if len(copies) > 0 {
 				// Preserve the old source coefficients until their final UPGRADE
 				// has been generated, before any current-frame FIRST replaces them.
-				refinements := progressive.moveSourceRefinements(copies, w, h)
+				var refinements []bitmapRect
+				if progressive != nil {
+					refinements = progressive.moveSourceRefinements(copies, w, h)
+				}
 				for i := 0; i < len(refinements); {
 					end := progressiveBatchEnd(refinements, i)
 					encodeStarted := time.Now()
@@ -549,38 +1029,52 @@ func (c *client) bitmapLoopWithEncoder(progressive *progressiveEncoder) error {
 							batch = batch[:0]
 						}
 						batch = appendGraphicsProgressive(batch, encoded)
+						if logging.DebugEnabled() {
+							batchTiles += progressiveEncodedTileCount(encoded)
+						}
 					}
 					i = end
 				}
 				batch = append(batch, graphicsProgressiveCopies(w, h, copies, !scratchActive)...)
 				scratchActive = true
 			}
+			for color, rectangles := range fills {
+				batch = append(batch, graphicsSolidFill(1, color, rectangles)...)
+			}
+			if len(copies) != 0 || len(fills) != 0 {
+				if err := sendBatch(batch); err != nil {
+					return err
+				}
+				batch = batch[:0]
+			}
 			var progressivePackets [][]byte
 			for index := 0; index < len(rects); {
 				r := rects[index]
 				index++
 				encodeStarted := time.Now()
-				if c.codec == codecClear {
+				encodeSendTime := sendTime
+				if c.codec == codecClear && !gpuPrepared {
 					r = trimBitmapRect(pixels, previous, w, r)
 					if r.w == 0 || r.h == 0 {
 						continue
 					}
 				}
-				var update, progressiveData []byte
+				recordStart := len(batch)
+				var progressiveData []byte
 				if c.codec == codecProgressive {
 					end := progressiveBatchEnd(rects, index-1)
 					var encoded []byte
 					var err error
-					if surface {
-						encoded, err = progressive.encodeSurface(w, h, rects[index-1:end], id)
-					} else {
-						if len(progressivePackets) == 0 {
-							windowEnd := progressiveWindowEnd(rects, index-1)
+					if len(progressivePackets) == 0 {
+						windowEnd := progressive.windowEnd(rects, index-1)
+						if surface {
+							progressivePackets, err = progressive.encodeSurfaceWindow(w, h, rects[index-1:windowEnd], id)
+						} else {
 							progressivePackets, err = progressive.encodeWindow(pixels, w, h, rects[index-1:windowEnd], id, pixelFormat)
 						}
-						if err == nil {
-							encoded, progressivePackets = progressivePackets[0], progressivePackets[1:]
-						}
+					}
+					if err == nil {
+						encoded, progressivePackets = progressivePackets[0], progressivePackets[1:]
 					}
 					if err != nil {
 						return err
@@ -588,30 +1082,68 @@ func (c *client) bitmapLoopWithEncoder(progressive *progressiveEncoder) error {
 					index = end
 					progressiveData = encoded
 				} else if c.codec == codecPlanar {
-					encoded := planar.encodeRect(pixels, w, h, r, pixelFormat)
-					update = graphicsBitmap(encoded, r, c.codec)
+					// Raw size is exact, so flush before writing instead of relocating a record.
+					if !RLEEnabled() && len(batch)+graphicsBitmapHeaderSize+pixelconv.Size420(r.w, r.h)+2 > 256<<10 {
+						if err := sendBatch(batch); err != nil {
+							return err
+						}
+						batch = batch[:0]
+						recordStart = 0
+					}
+					batch = appendGraphicsBitmapHeader(batch, r, c.codec)
+					if planarTiles != nil {
+						var err error
+						batch, err = planar.appendPrepared(batch, planarTiles, r)
+						if err != nil {
+							return err
+						}
+					} else {
+						batch = planar.appendRect(batch, pixels, w, h, r, pixelFormat)
+					}
+					finishGraphicsBitmap(batch[recordStart:])
 				} else {
 					tile := bitmapTile(pixels, w, r)
 					encoded := clear.encode(tile, r.w, r.h)
-					update = graphicsBitmap(encoded, r, c.codec)
+					if len(batch)+graphicsBitmapHeaderSize+len(encoded) > 256<<10 {
+						if err := sendBatch(batch); err != nil {
+							return err
+						}
+						batch = batch[:0]
+						recordStart = 0
+					}
+					batch = appendGraphicsBitmap(batch, encoded, r, c.codec)
 				}
-				encodeTime += time.Since(encodeStarted)
-				updateSize := len(update)
+				encodeTime += time.Since(encodeStarted) - (sendTime - encodeSendTime)
 				if progressiveData != nil {
-					updateSize = graphicsProgressiveHeaderSize + len(progressiveData)
+					if len(batch)+graphicsProgressiveHeaderSize+len(progressiveData) > 256<<10 {
+						if err := sendBatch(batch); err != nil {
+							return err
+						}
+						batch = batch[:0]
+					}
+					packing := time.Now()
+					batch = appendGraphicsProgressive(batch, progressiveData)
+					if logging.DebugEnabled() {
+						batchTiles += progressiveEncodedTileCount(progressiveData)
+					}
+					encodeTime += time.Since(packing)
+				} else if len(batch) > 256<<10 && recordStart > 0 {
+					// Flush the previous records before this update, preserving the old batch
+					// boundaries even when RLE's final size is unknown before encoding.
+					if err := sendBatch(batch[:recordStart]); err != nil {
+						return err
+					}
+					batch = append(batch[:0], batch[recordStart:]...)
 				}
-				if len(batch)+updateSize > 256<<10 {
+				if progressiveData == nil {
+					batchTiles += progressiveRectTiles(r)
+				}
+				// Do not keep an encoded record while the next one is computed.
+				if len(batch) != 0 {
 					if err := sendBatch(batch); err != nil {
 						return err
 					}
 					batch = batch[:0]
-				}
-				if progressiveData != nil {
-					packing := time.Now()
-					batch = appendGraphicsProgressive(batch, progressiveData)
-					encodeTime += time.Since(packing)
-				} else {
-					batch = append(batch, update...)
 				}
 			}
 			refining := time.Now()
@@ -622,12 +1154,20 @@ func (c *client) bitmapLoopWithEncoder(progressive *progressiveEncoder) error {
 			}
 			if len(refined) != 0 {
 				batch = appendGraphicsProgressive(batch, extra)
+				if logging.DebugEnabled() {
+					batchTiles += progressiveEncodedTileCount(extra)
+				}
 			}
 			batch = append(batch, gfxPDU(0xc, u32(id))...)
 			frameComplete = true
 			if err := sendBatch(batch); err != nil {
 				return err
 			}
+			pictureSent := time.Now()
+			if !lastPictureSent.IsZero() {
+				pictureGapMax = max(pictureGapMax, pictureSent.Sub(lastPictureSent))
+			}
+			lastPictureSent = pictureSent
 			if len(refined) != 0 {
 				progressive.commitUpgrade(refined)
 				refinementTiles += int64(len(refined))
@@ -642,16 +1182,40 @@ func (c *client) bitmapLoopWithEncoder(progressive *progressiveEncoder) error {
 				encodeTime += time.Since(committing)
 				previous = nil
 			} else {
-				previous = append(previous[:0], pixels...)
+				if prepared != nil && c.cpuPreprocessor == nil {
+					previous = nil
+				} else if gpuPrepared {
+					// Apply owns the reconstructed image; retain it without another full copy.
+					previous = pixels
+				} else {
+					previous = append(previous[:0], pixels...)
+				}
 			}
 			if progressive != nil && len(copies) > 0 {
 				progressive.invalidateMovedTiles(copies, width)
 			}
 			damageState.Commit(damage)
 			previousSurface = surface
+			tileMotion.commit(damage)
 			frames++
 			tiles += int64(len(rects))
+			copyTiles += int64(len(copies))
 			encodeMax, sendMax = max(encodeMax, encodeTime), max(sendMax, sendTime)
 		}
 	}
+}
+
+func unchangedProgressiveCapture(state jpegcodec.DesktopDamageState, damage *jpegcodec.DesktopDamage, surface *gpuconv.Surface, w, h int) bool {
+	if surface == nil || surface.Rotation != 0 || surface.Width != w || surface.Height != h || damage == nil || damage.SourceWidth != w || damage.SourceHeight != h || len(damage.Rects) != 0 || len(damage.Moves) != 0 {
+		return false
+	}
+	if damage.TileMotion != nil {
+		for _, offset := range damage.TileMotion.Offsets {
+			if offset.DX != 0 || offset.DY != 0 {
+				return false
+			}
+		}
+	}
+	tiles, valid := state.CandidateTiles(damage, w, h, 0)
+	return valid && len(tiles) == 0
 }

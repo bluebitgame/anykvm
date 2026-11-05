@@ -6,6 +6,14 @@
 // a fake unlock notification to other applications.
 int main(void) {
  @autoreleasepool {
+  // Native virtual pixels ignore both output overrides and physical-source
+  // ceilings, preserving odd rows through chroma padding rather than scaling.
+  for (int codec = 0; codec <= 3; codec++) {
+   CGSize native = bk_screen_output_size(2560, 1369, 640, 480, codec, YES, YES, 1920, 1080);
+   assert(native.width == 2560 && native.height == (codec ? 1370 : 1369));
+   CGSize physical = bk_screen_output_size(2560, 1440, 3840, 2160, codec, YES, NO, 1920, 1080);
+   assert(physical.width == 1920 && physical.height == 1080);
+  }
   for (NSString *name in @[@"com.apple.screenIsUnlocked", NSWorkspaceDidWakeNotification, NSWorkspaceSessionDidBecomeActiveNotification]) {
    BKScreen *s = [[BKScreen alloc] init];
    s->lastStatus = SCFrameStatusIdle; s->completeFrames = 1;

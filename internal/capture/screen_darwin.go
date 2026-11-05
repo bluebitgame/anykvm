@@ -6,12 +6,14 @@ package capture
 #cgo LDFLAGS: -framework ScreenCaptureKit -framework VideoToolbox
 #include <stdlib.h>
 #include "screen_damage_darwin.h"
+#include "screen_startup_darwin.h"
+#include "../videoenc/session_darwin.h"
+#include "../h26x/nal.h"
 void bk_screen_list_displays(char *out, int outlen);
-void *bk_screen_open(int index, unsigned int display_id, int width, int height, int fps, int codec, int bitrate, int hide, int preserve_aspect, int disable_low_latency, int h264_profile, int encoder_buffer_frames, int rdp_full_range, int capture_audio, int downscale_only, int max_w, int max_h, char *error, int error_size);
+void *bk_screen_open(int index, unsigned int display_id, int width, int height, int fps, int codec, int bitrate, int hide, int preserve_aspect, int disable_low_latency, int h264_profile, int encoder_buffer_frames, int rdp_full_range, int capture_audio, int downscale_only, int native_pixels, int gpu_surface, int max_w, int max_h, bk_vt_creation_info *creation, bk_screen_startup_info *startup, void *preparation, void *enumeration, char *error, int error_size);
 int bk_screen_audio_read(void *screen, void *out, int capacity, char *error, int error_size);
-int bk_screen_take_geometry(void *screen, void **lease, void **data, void **pixel, int *size, int *w, int *h, int *sw, int *sh, int *content_rect, long long *age_ns, char *error, int error_size);
+int bk_screen_take_geometry_info(void *screen, void **lease, void **data, void **pixel, int *size, int *w, int *h, int *sw, int *sh, int *content_rect, long long *age_ns, long long *pts_us, const bk_h26x_nal **nals, size_t *nal_count, char *error, int error_size);
 void bk_screen_release(void *lease);
-long long bk_screen_lease_pts(void *lease);
 void bk_screen_lease_timing(void *lease, long long *present, long long *display, long long *acquired, long long *submitted, long long *completed, long long *now, int *repeated);
 void bk_screen_lease_texture_timing(void *lease, long long *ready_start, long long *ready_end, long long *imported);
 int bk_screen_copy_pixel(void *pixel, int nv12, unsigned char *dest, size_t size);
@@ -22,11 +24,6 @@ int bk_screen_idle_status(void *screen, char *detail, int size);
 import "C"
 
 import (
-	"anykvm/internal/framebuf"
-	"anykvm/internal/jpegcodec"
-	"anykvm/internal/logging"
-	"anykvm/internal/videoenc"
-	"anykvm/internal/videotiming"
 	"encoding/binary"
 	"fmt"
 	"image"
@@ -36,6 +33,14 @@ import (
 	"sync"
 	"time"
 	"unsafe"
+
+	"anykvm/internal/framebuf"
+	"anykvm/internal/gpuconv"
+	"anykvm/internal/h26x"
+	"anykvm/internal/jpegcodec"
+	"anykvm/internal/logging"
+	"anykvm/internal/videoenc"
+	"anykvm/internal/videotiming"
 )
 
 // screenDevice keeps capture and hardware encoding in process. No raw pixels
@@ -45,16 +50,23 @@ type screenDevice struct {
 	index                   int
 	session                 unsafe.Pointer
 	ready                   chan struct{}
+	audioReady              chan struct{}
+	audioNotification       uintptr
 	notification            uintptr
+	restoreTransparency     func()
 	hideCursor, decodeImage bool
 	jpegRegions             bool
+	desktopDamage           bool
+	gpuSurface              bool
 	codec                   string
-	encoderBufferFrames     int
 	quality, fps            int
 	bitrate                 int
 	bitrateAuto             bool
 	streamOptions           *VideoStreamOptions
-	display                 unsafe.Pointer // retained across capture restarts
+	virtual                 bool
+	virtualDisplay          *virtualDisplaySession // lease on the shared display until RestoreDesktopSize
+	virtualMode             Mode
+	virtualCreateError      error // latch creation failures until session cleanup
 	desktopRequest          *DesktopSize
 	preserveAspect          bool
 	contentRect             image.Rectangle
@@ -101,21 +113,53 @@ func ListScreens() []Screen {
 }
 
 func newScreenDevice(id string) Device {
-	return &screenDevice{index: screenIndex(id), decodeImage: true}
+	return &screenDevice{index: screenIndex(id), virtual: IsVirtualScreenDevice(id), decodeImage: true}
 }
+
+func (d *screenDevice) screenSelector() string {
+	if d.virtual {
+		return "screen:virtual"
+	}
+	return fmt.Sprintf("screen:%d", d.index)
+}
+
+func (d *screenDevice) IsVirtualDesktop() bool { return d.virtual }
 
 // SetJPEGRegions defers VNC JPEG encoding until after candidate tile comparison.
 func (d *screenDevice) SetJPEGRegions(v bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.jpegRegions = v
+	d.updateDamageLocked()
+}
+
+// SetDesktopDamage enables RDP's move hints independently of VNC JPEG regions.
+func (d *screenDevice) SetDesktopDamage(v bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.desktopDamage = v
+	d.updateDamageLocked()
+}
+
+func (d *screenDevice) updateDamageLocked() {
 	enabled := C.int(0)
-	if v {
+	if d.jpegRegions || d.desktopDamage {
 		enabled = 1
 	}
 	if d.session != nil {
 		C.bk_screen_set_damage(d.session, enabled)
+		moves := C.int(0)
+		if d.desktopDamage {
+			moves = 1
+		}
+		C.bk_screen_set_window_moves(d.session, moves)
 	}
+}
+
+func (d *screenDevice) SetGPUSurface(v bool) {
+	d.mu.Lock()
+	d.gpuSurface = v
+	d.mu.Unlock()
 }
 
 func (d *screenDevice) SetHideCursor(v bool)                        { d.hideCursor = v }
@@ -134,12 +178,6 @@ func (d *screenDevice) SetVideoBitrateAuto(auto bool) {
 	defer d.mu.Unlock()
 	d.bitrateAuto = auto
 }
-func (d *screenDevice) SetEncoderBufferFrames(frames int) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.encoderBufferFrames = frames
-}
-
 func (d *screenDevice) SetOutputSize(w, h int) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -148,12 +186,15 @@ func (d *screenDevice) SetOutputSize(w, h int) {
 func (d *screenDevice) SetOutputScale(scale float64) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.virtual && scale != 0 && scale != 1 {
+		return fmt.Errorf("screen:virtual does not scale output; select a desktop resolution with video.mode")
+	}
 	d.outputScale = scale
 	return nil
 }
 func (d *screenDevice) SetOutputDownscaleOnly(v bool) {
 	d.mu.Lock()
-	d.outputDownscaleOnly = v
+	d.outputDownscaleOnly = v && !d.virtual
 	d.mu.Unlock()
 }
 func (d *screenDevice) SetOutputSizeLimit(w, h int) {
@@ -250,10 +291,25 @@ func screenAudioPCM(data []byte) []byte {
 }
 
 func (d *screenDevice) OpenWithFormat(w, h, fps int) error {
+	return d.OpenWithDesktopSize(nil, w, h, fps)
+}
+
+func (d *screenDevice) OpenWithDesktopSize(requested *DesktopSize, w, h, fps int) error {
+	started := time.Now()
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.session != nil {
 		return fmt.Errorf("ScreenCaptureKit: device already open")
+	}
+	if requested != nil {
+		if !d.virtual {
+			return fmt.Errorf("physical screen mode changes are disabled; use screen:virtual")
+		}
+		size := requested.WithScaleProtection()
+		if err := validateVirtualDesktopSize(size); err != nil {
+			return err
+		}
+		requested = &size
 	}
 	if d.outputW > 0 && d.outputH > 0 {
 		w, h = d.outputW, d.outputH
@@ -274,8 +330,8 @@ func (d *screenDevice) OpenWithFormat(w, h, fps int) error {
 	if !d.SupportsVideoCodec(d.codec) {
 		return fmt.Errorf("unsupported screen codec %q", d.codec)
 	}
-	if d.outputScale > 0 && d.outputScale != 1 {
-		physical, _, err := d.displayModesLocked()
+	if !d.virtual && d.outputScale > 0 && d.outputScale != 1 {
+		physical, err := d.currentDisplayModeLocked()
 		if err != nil {
 			return err
 		}
@@ -309,12 +365,9 @@ func (d *screenDevice) OpenWithFormat(w, h, fps int) error {
 	} else if d.codec == "nv12" {
 		codec = 3 // Native video-range NV12 pixels, without VideoToolbox encoding.
 	}
-	encoderFrames, err := screenEncoderFrameLimit(d.codec, d.encoderBufferFrames)
-	if err != nil {
-		return err
-	}
+	encoderFrames := screenEncoderFrameLimit(d.codec)
 	preserveAspect := 0
-	if d.streamOptions != nil || d.desktopRequest != nil || d.outputW > 0 {
+	if !d.virtual && (d.streamOptions != nil || d.desktopRequest != nil || d.outputW > 0) {
 		preserveAspect = 1
 	}
 	hide := 0
@@ -322,7 +375,7 @@ func (d *screenDevice) OpenWithFormat(w, h, fps int) error {
 		hide = 1
 	}
 	disableLowLatency := C.int(0)
-	if d.streamOptions != nil && d.streamOptions.DisableLowLatencyRateControl {
+	if !videoenc.LowLatencyEncodingEnabled() || (d.streamOptions != nil && d.streamOptions.DisableLowLatencyRateControl) {
 		disableLowLatency = 1
 	}
 	profileIndex := C.int(0)
@@ -341,10 +394,54 @@ func (d *screenDevice) OpenWithFormat(w, h, fps int) error {
 	default:
 		return fmt.Errorf("invalid H.264 profile %q", profile)
 	}
+	releaseTransparency := screenTransparency.acquire()
+	keepTransparency := false
+	defer func() {
+		if !keepTransparency {
+			releaseTransparency()
+		}
+	}()
 	var message [1024]C.char
+	var creation C.bk_vt_creation_info
 	fullRange := C.int(0)
 	if d.rdpAVC420 && codec == 1 && d.streamOptions == nil && !d.fullRangeDisabled {
 		fullRange = 1
+	}
+	var preparation unsafe.Pointer
+	defer func() { C.bk_screen_cancel_preparation(preparation) }()
+	if d.virtual {
+		if d.virtualDisplay == nil && d.virtualCreateError != nil {
+			return d.virtualCreateError
+		}
+		if requested != nil || d.virtualDisplay == nil {
+			size := d.virtualDefaultSize()
+			if requested != nil {
+				size = *requested
+			}
+			// Target backing pixels are known before WindowServer creates the
+			// display; preparing VT needs neither its ID nor its logical scale.
+			preparation = C.bk_screen_prepare_virtual(C.int(size.Width), C.int(size.Height), C.int(fps), C.int(codec), C.int(bitrate), disableLowLatency, profileIndex, C.int(encoderFrames), fullRange)
+		}
+		if requested != nil {
+			if _, err := d.setVirtualDesktopSizeLocked(*requested); err != nil {
+				return err
+			}
+		} else if err := d.ensureVirtualDisplayLocked(); err != nil {
+			return err
+		}
+	}
+	var enumeration unsafe.Pointer
+	defer func() { C.bk_screen_cancel_enumeration(enumeration) }()
+	if d.virtual {
+		// Enumerate while WindowServer takes over the desktop, but create the
+		// filter/stream only after that topology change is confirmed. Starting
+		// SCStream during reconfiguration can serialize slow system rebuilds.
+		done := make(chan error, 1)
+		go func() { done <- d.activateVirtualDesktopLocked() }()
+		enumeration = C.bk_screen_begin_enumeration()
+		if err := <-done; err != nil {
+			return err
+		}
 	}
 	open := func(full C.int) unsafe.Pointer {
 		audio := C.int(0)
@@ -355,7 +452,22 @@ func (d *screenDevice) OpenWithFormat(w, h, fps int) error {
 		if d.outputDownscaleOnly {
 			downscaleOnly = 1
 		}
-		return C.bk_screen_open(C.int(d.index), C.uint(screenDisplayID(d.display)), C.int(w), C.int(h), C.int(fps), C.int(codec), C.int(bitrate), C.int(hide), C.int(preserveAspect), disableLowLatency, profileIndex, C.int(encoderFrames), full, audio, downscaleOnly, C.int(d.outputMaxW), C.int(d.outputMaxH), &message[0], C.int(len(message)))
+		nativePixels := C.int(0)
+		gpuSurface := C.int(0)
+		if d.gpuSurface && (codec == 0 || codec == 3) {
+			gpuSurface = 1
+		}
+		if d.virtual {
+			nativePixels = 1
+		}
+		var startup C.bk_screen_startup_info
+		session := C.bk_screen_open(C.int(d.index), C.uint(d.displayIDLocked()), C.int(w), C.int(h), C.int(fps), C.int(codec), C.int(bitrate), C.int(hide), C.int(preserveAspect), disableLowLatency, profileIndex, C.int(encoderFrames), full, audio, downscaleOnly, nativePixels, gpuSurface, C.int(d.outputMaxW), C.int(d.outputMaxH), &creation, &startup, preparation, enumeration, &message[0], C.int(len(message)))
+		preparation, enumeration = nil, nil // Consumed, including on failure.
+		logging.Infof("capture: ScreenCaptureKit %s enumerate_ms=%.1f prepare_ms=%.1f stream_start_ms=%.1f", d.screenSelector(), float64(startup.enumeration_ms), float64(startup.prepare_ms), float64(startup.stream_ms))
+		if detail := C.GoString(&creation.diagnostics[0]); detail != "" {
+			logging.Infof("capture: %s %s", d.screenSelector(), detail)
+		}
+		return session
 	}
 	d.session = open(fullRange)
 	if d.session == nil && fullRange != 0 {
@@ -366,18 +478,21 @@ func (d *screenDevice) OpenWithFormat(w, h, fps int) error {
 		d.fullRangeDisabled = d.session != nil
 	}
 	if d.session == nil {
+		if err := d.restoreVirtualDesktopLocked(); err != nil {
+			logging.Infof("capture: restore after startup failure: %v", err)
+		}
 		return fmt.Errorf("ScreenCaptureKit: %s", C.GoString(&message[0]))
 	}
+	d.restoreTransparency = releaseTransparency
+	keepTransparency = true
 	d.attachFrameReadyLocked()
 	d.preserveAspect = preserveAspect != 0
 	d.contentRect = image.Rectangle{}
 	d.fps = fps
 	if codec == 1 || codec == 2 {
-		logging.Infof("capture: native buffer_frames=%d (configured=%d)", encoderFrames, d.encoderBufferFrames)
+		logging.Infof("capture: native %s encoder in-flight limit=%d", d.codec, encoderFrames)
 	}
-	if d.jpegRegions {
-		C.bk_screen_set_damage(d.session, 1)
-	}
+	d.updateDamageLocked()
 	d.statsAt = time.Now()
 	encoder := jpegcodec.Backend()
 	switch d.codec {
@@ -386,6 +501,9 @@ func (d *screenDevice) OpenWithFormat(w, h, fps int) error {
 	case "rawvideo", "nv12":
 		encoder = "none (pixels)"
 	}
+	if (codec == 0 || codec == 3) && d.gpuSurface {
+		encoder = "passthrough (IOSurface / Metal)"
+	}
 	if codec == 0 && d.jpegRegions {
 		encoder = "VNC dirty JPEG rectangles"
 	}
@@ -393,12 +511,12 @@ func (d *screenDevice) OpenWithFormat(w, h, fps int) error {
 	if fps > 0 {
 		cadence = strconv.Itoa(fps)
 	}
-	logging.Infof("capture: ScreenCaptureKit screen:%d codec=%s encoder=%q fps=%s", d.index, d.codec, encoder, cadence)
+	logging.Infof("capture: ScreenCaptureKit %s codec=%s encoder=%q fps=%s open_ms=%.1f", d.screenSelector(), d.codec, encoder, cadence, float64(time.Since(started))/float64(time.Millisecond))
 	if d.codec == "h264" {
 		if bitrate == 0 {
-			logging.Infof("capture: encoder bitrate=auto lowdelay=%t profile=%s", disableLowLatency == 0, profile)
+			logging.Infof("capture: encoder bitrate=auto lowdelay=%t profile=%s", creation.low_latency != 0, profile)
 		} else {
-			logging.Infof("capture: encoder bitrate=%d kbps lowdelay=%t profile=%s", bitrate, disableLowLatency == 0, profile)
+			logging.Infof("capture: encoder bitrate=%d kbps lowdelay=%t profile=%s", bitrate, creation.low_latency != 0, profile)
 		}
 	}
 	return nil
@@ -411,18 +529,20 @@ func (d *screenDevice) Capture() (*Frame, error) {
 	}
 	// Include native counters even while frames are arriving: idle-only
 	// diagnostics cannot distinguish a low source rate from encoder drops.
-	if time.Since(d.statsAt) >= 5*time.Second {
-		var detail [512]C.char
+	if time.Since(d.statsAt) >= logging.StatsInterval {
+		var detail [1024]C.char
 		C.bk_screen_idle_status(d.session, &detail[0], C.int(len(detail)))
-		logging.Debugf("capture: screen:%d counters (cumulative): %s", d.index, C.GoString(&detail[0]))
+		logging.Debugf("capture: %s counters (cumulative): %s", d.screenSelector(), C.GoString(&detail[0]))
 		d.statsAt = time.Now()
 	}
 	var lease, data, pixel unsafe.Pointer
 	var size, w, h, sw, sh C.int
 	var rect [4]C.int
-	var age C.longlong
+	var age, pts C.longlong
+	var nals *C.bk_h26x_nal
+	var nalCount C.size_t
 	var message [1024]C.char
-	result := C.bk_screen_take_geometry(d.session, &lease, &data, &pixel, &size, &w, &h, &sw, &sh, &rect[0], &age, &message[0], C.int(len(message)))
+	result := C.bk_screen_take_geometry_info(d.session, &lease, &data, &pixel, &size, &w, &h, &sw, &sh, &rect[0], &age, &pts, &nals, &nalCount, &message[0], C.int(len(message)))
 	// Translate the host-clock PTS into Go's monotonic clock before copying pixels.
 	capturedAt := time.Now().Add(-time.Duration(age))
 	if result < 0 {
@@ -445,13 +565,26 @@ func (d *screenDevice) Capture() (*Frame, error) {
 	if size <= 0 || size > 256*1024*1024 {
 		return nil, fmt.Errorf("ScreenCaptureKit: invalid frame size")
 	}
-	f := &Frame{CapturedAt: capturedAt, PresentationPTS: int64(C.bk_screen_lease_pts(lease)), Width: int(w), Height: int(h), SourceWidth: int(sw), SourceHeight: int(sh), Format: FormatRaw}
-	if pixel != nil && d.jpegRegions && d.codec != "nv12" {
+	f := &Frame{CapturedAt: capturedAt, PresentationPTS: int64(pts), Width: int(w), Height: int(h), SourceWidth: int(sw), SourceHeight: int(sh), Format: FormatRaw}
+	if pixel != nil && (d.jpegRegions || d.desktopDamage) {
 		var damage C.bk_screen_damage
 		if C.bk_screen_lease_damage(lease, &damage) != 0 {
-			f.Damage = &jpegcodec.DesktopDamage{Stream: uint64(damage.stream), Previous: uint64(damage.previous), Sequence: uint64(damage.sequence), SourceWidth: int(w), SourceHeight: int(h), Valid: damage.valid != 0}
+			f.Damage = &jpegcodec.DesktopDamage{Stream: uint64(damage.stream), Previous: uint64(damage.previous), Sequence: uint64(damage.sequence), SourceWidth: int(w), SourceHeight: int(h), Valid: damage.valid != 0, Coalesced: damage.coalesced != 0}
+			if damage.tile_count == C.int(((int(w)+63)/64)*((int(h)+63)/64)) && damage.tile_previous != 0 {
+				offsets := make([]jpegcodec.DesktopTileOffset, int(damage.tile_count))
+				for i, v := range unsafe.Slice(damage.tiles, int(damage.tile_count)) {
+					offsets[i] = jpegcodec.DesktopTileOffset{DX: int32(v.dx), DY: int32(v.dy)}
+				}
+				f.Damage.TileMotion = &jpegcodec.DesktopTileMotion{Previous: uint64(damage.tile_previous), Offsets: offsets}
+			}
 			for _, r := range unsafe.Slice(damage.rects, int(damage.count)) {
 				f.Damage.Rects = append(f.Damage.Rects, image.Rect(int(r.x0), int(r.y0), int(r.x1), int(r.y1)))
+			}
+			for _, m := range unsafe.Slice(damage.moves, int(damage.move_count)) {
+				f.Damage.Moves = append(f.Damage.Moves, jpegcodec.DesktopMove{
+					Source:      image.Rect(int(m.source.x0), int(m.source.y0), int(m.source.x1), int(m.source.y1)),
+					Destination: image.Rect(int(m.destination.x0), int(m.destination.y0), int(m.destination.x1), int(m.destination.y1)),
+				})
 			}
 		}
 	}
@@ -469,6 +602,9 @@ func (d *screenDevice) Capture() (*Frame, error) {
 			return anchor.Add(time.Duration(ns - now))
 		}
 		path := "ScreenCaptureKit/pixels"
+		if d.gpuSurface {
+			path = "ScreenCaptureKit/Metal surface"
+		}
 		if d.codec == "h264" || d.codec == "hevc" {
 			path = "ScreenCaptureKit/VideoToolbox/" + d.codec
 		}
@@ -482,11 +618,28 @@ func (d *screenDevice) Capture() (*Frame, error) {
 	f.ContentRect = image.Rect(int(rect[0]), int(rect[1]), int(rect[0]+rect[2]), int(rect[1]+rect[3]))
 	actualContent := !f.ContentRect.Empty()
 	if !actualContent {
-		f.ContentRect = screenContentRect(f.Width, f.Height, f.SourceWidth, f.SourceHeight, d.preserveAspect)
+		if d.virtual {
+			f.ContentRect = image.Rect(0, 0, min(f.Width, f.SourceWidth), min(f.Height, f.SourceHeight))
+		} else {
+			f.ContentRect = screenContentRect(f.Width, f.Height, f.SourceWidth, f.SourceHeight, d.preserveAspect)
+		}
 	}
 	if f.ContentRect != d.contentRect {
-		logging.Infof("capture: screen:%d frame=%dx%d source=%dx%d content=%v metadata=%t", d.index, f.Width, f.Height, f.SourceWidth, f.SourceHeight, f.ContentRect, actualContent)
+		logging.Infof("capture: %s frame=%dx%d source=%dx%d content=%v metadata=%t", d.screenSelector(), f.Width, f.Height, f.SourceWidth, f.SourceHeight, f.ContentRect, actualContent)
 		d.contentRect = f.ContentRect
+	}
+	if pixel != nil && d.gpuSurface && (d.codec == "rawvideo" || d.codec == "nv12") {
+		// The native lease retains the original CVPixelBuffer/IOSurface. No
+		// pixel lock, CPU copy, upload or additional snapshot allocation.
+		f.Surface = &gpuconv.Surface{PixelBuffer: uintptr(pixel), Width: f.Width, Height: f.Height, NV12: d.codec == "nv12"}
+		if err := f.Surface.Validate(); err != nil {
+			return nil, err
+		}
+		owned := lease
+		f.Buffer = framebuf.New(nil, func() { C.bk_screen_release(owned) })
+		f.Format = FormatSurface
+		lease = nil
+		return f, nil
 	}
 	if pixel != nil && !d.jpegRegions && !d.decodeImage && d.codec != "rawvideo" && d.codec != "nv12" {
 		bytes, err := jpegcodec.EncodePixelBufferOwned(pixel, d.quality)
@@ -511,8 +664,9 @@ func (d *screenDevice) Capture() (*Frame, error) {
 			return nil, fmt.Errorf("ScreenCaptureKit: missing frame data")
 		}
 		f.Data = unsafe.Slice((*byte)(data), int(size))
+		info := h26x.FromNative(d.codec, f.Data, unsafe.Pointer(nals), uint64(nalCount))
 		owned := lease
-		f.Buffer = framebuf.New(f.Data, func() { C.bk_screen_release(owned) })
+		f.Buffer = framebuf.NewVideo(f.Data, func() { C.bk_screen_release(owned) }, info)
 		lease = nil
 	}
 	if f.Buffer == nil {
@@ -531,12 +685,24 @@ func (d *screenDevice) Capture() (*Frame, error) {
 func (d *screenDevice) Close() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.closeScreenLocked()
+	return nil
+}
+
+func (d *screenDevice) closeScreenLocked() {
 	if d.session != nil {
+		started := time.Now()
 		d.detachFrameReadyLocked()
 		C.bk_screen_close(d.session)
 		d.session = nil
+		if d.virtual {
+			logging.Infof("capture: ScreenCaptureKit screen:virtual close_ms=%.1f", float64(time.Since(started))/float64(time.Millisecond))
+		}
 	}
-	return nil
+	if d.restoreTransparency != nil {
+		d.restoreTransparency()
+		d.restoreTransparency = nil
+	}
 }
 
 // CaptureIdleStatus distinguishes a static desktop from an encoder that has

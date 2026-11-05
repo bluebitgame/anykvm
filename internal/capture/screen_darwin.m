@@ -7,7 +7,11 @@
 #include <stdlib.h>
 #include "pixels_darwin.h"
 #include "screen_damage_darwin.h"
+#include "screen_window_moves_darwin.h"
+#include "screen_startup_darwin.h"
 #include "../videoenc/reference_darwin.h"
+#include "../videoenc/session_darwin.h"
+#include "../videoenc/annexb_darwin.h"
 
 void bk_screen_list_displays(char *out, int outlen) {
     if (!out || outlen <= 0)
@@ -155,6 +159,8 @@ static bk_screen_frame_context bk_screen_sample_timing(CMSampleBufferRef sample,
     dispatch_source_t idleTimer;
     void (*frameReady)(uintptr_t);
     uintptr_t frameReadyContext;
+    void (*audioReady)(uintptr_t);
+    uintptr_t audioReadyContext;
     NSLock *lock;
     NSMutableArray *frames;
     NSString *failure;
@@ -162,11 +168,24 @@ static bk_screen_frame_context bk_screen_sample_timing(CMSampleBufferRef sample,
     NSString *audioFailure;
     BOOL audioEnabled;
     BOOL closed, forceIDR, awaitingIDR, disableLowLatency, nativeCadence;
+    bk_vt_creation_info encoderCreation;
     BOOL rdpFullRange, rangeRejected, rangeVerified;
     BOOL timingEnabled;
     BOOL damageEnabled;
     uint64_t damageStream, damageSequence;
     NSArray *damageGeometry;
+    BOOL windowMovesEnabled;
+    CGDirectDisplayID damageDisplay;
+    NSData *damageWindows;
+    NSData *windowSnapshot;
+    CGRect windowSnapshotBounds;
+    BOOL windowQueryPending;
+    dispatch_queue_t windowQueue;
+    CGRect damageWindowDisplayBounds, damageWindowContentRect;
+    uint64_t damageWindowSequence, damageWindowGeneration;
+    unsigned long long windowQueries, windowQueryNS, windowQueryMaxNS, windowCandidates;
+    unsigned long long damageValidFrames, damageInvalidFrames, dirtyDictRects, dirtyValueRects, dirtyBadRects;
+    unsigned long long windowMoveChecks;
     bk_screen_frame_context lastCaptureTiming;
     CMFormatDescriptionRef verifiedRangeFormat;
     int h264Profile, encoderBufferFrames;
@@ -180,15 +199,54 @@ static bk_screen_frame_context bk_screen_sample_timing(CMSampleBufferRef sample,
 - (void)desktopResumed:(NSNotification *)notification;
 - (void)startIdleTimer;
 - (void)stopIdleTimer;
+- (void)requestWindowSnapshot;
 - (void)encodePixel:(CVPixelBufferRef)pixel atTime:(CMTime)pts repeat:(BOOL)repeat;
 - (void)scheduleEncoderLocked;
 - (void)drainPending;
 @end
 
+// SCK supplies CGRect dictionaries on shipping systems, although SDK headers
+// describe NSValue entries. Accept both; rejecting dictionaries also suppresses
+// all window move hints because they require valid acquisition metadata.
+static BOOL bk_screen_dirty_rect_value(id value, CGRect *rect) {
+    if ([value isKindOfClass:[NSDictionary class]]) {
+        // CoreGraphics assumes numeric members and may throw on a wrong type.
+        if (![value[@"X"] isKindOfClass:[NSNumber class]] || ![value[@"Y"] isKindOfClass:[NSNumber class]] ||
+            ![value[@"Width"] isKindOfClass:[NSNumber class]] || ![value[@"Height"] isKindOfClass:[NSNumber class]])
+            return NO;
+        return CGRectMakeWithDictionaryRepresentation((CFDictionaryRef)value, rect);
+    }
+    if ([value isKindOfClass:[NSValue class]] && strcmp([value objCType], @encode(CGRect)) == 0) {
+        *rect = [value rectValue];
+        return YES;
+    }
+    return NO;
+}
+
+static BOOL bk_screen_dirty_rect_finite(CGRect r) {
+    return isfinite(r.origin.x) && isfinite(r.origin.y) &&
+        isfinite(r.size.width) && isfinite(r.size.height) &&
+        isfinite(r.origin.x + r.size.width) && isfinite(r.origin.y + r.size.height) &&
+        r.size.width >= 0 && r.size.height >= 0;
+}
+
+// An unchanged complete frame may carry [CGRectZero] instead of an empty array.
+// Unknown/malformed metadata still requests a query and a full pixel comparison.
+static BOOL bk_screen_has_dirty_rects(id raw) {
+    if (![raw isKindOfClass:[NSArray class]]) return YES;
+    for (id value in raw) {
+        CGRect r;
+        if (!bk_screen_dirty_rect_value(value, &r) || !bk_screen_dirty_rect_finite(r) ||
+            (r.size.width > 0 && r.size.height > 0)) return YES;
+    }
+    return NO;
+}
+
 // DirtyRects are surface pixels, unlike ContentRect (points). Never apply
 // ScaleFactor again. A changed/missing geometry signature invalidates filtering.
 // Called under the capture lock; the returned dictionary owns all rect storage.
-static NSDictionary *bk_frame_damage(BKScreen *s, NSDictionary *info, CVPixelBufferRef pixel) {
+static NSDictionary *bk_frame_damage(BKScreen *s, NSDictionary *info, CVPixelBufferRef pixel,
+    NSData *windows, CGRect displayBounds, CGRect pixelContent, uint64_t windowGeneration) {
     id raw = info[SCStreamFrameInfoDirtyRects];
     id scale = info[SCStreamFrameInfoScaleFactor];
     id contentScale = info[SCStreamFrameInfoContentScale];
@@ -206,29 +264,68 @@ static NSDictionary *bk_frame_damage(BKScreen *s, NSDictionary *info, CVPixelBuf
     NSArray *geometry = geometryOK ? @[scale, contentScale, content,
         @(CVPixelBufferGetWidth(pixel)), @(CVPixelBufferGetHeight(pixel)),
         @(s->sourceWidth), @(s->sourceHeight)] : nil;
-    BOOL valid = geometry && [geometry isEqual:s->damageGeometry] && [raw isKindOfClass:[NSArray class]];
+    BOOL sameGeometry = geometry && [geometry isEqual:s->damageGeometry];
+    BOOL valid = sameGeometry && [raw isKindOfClass:[NSArray class]];
     [s->damageGeometry release];
     s->damageGeometry = [geometry copy];
     NSMutableData *rects = [NSMutableData data];
     if (valid) {
         for (id value in raw) {
-            if (![value isKindOfClass:[NSValue class]] || strcmp([value objCType], @encode(CGRect)) != 0) {
+            CGRect r;
+            if (!bk_screen_dirty_rect_value(value, &r) || !bk_screen_dirty_rect_finite(r)) {
+                s->dirtyBadRects++;
                 valid = NO; break;
             }
-            CGRect r = [value rectValue];
+            if ([value isKindOfClass:[NSDictionary class]]) s->dirtyDictRects++;
+            else s->dirtyValueRects++;
+            if (r.size.width == 0 || r.size.height == 0) continue;
             double x0 = floor(r.origin.x), y0 = floor(r.origin.y);
             double x1 = ceil(r.origin.x + r.size.width), y1 = ceil(r.origin.y + r.size.height);
-            if (!isfinite(x0) || !isfinite(y0) || !isfinite(x1) || !isfinite(y1) ||
-                r.size.width <= 0 || r.size.height <= 0 || x0 < 0 || y0 < 0 ||
+            if (x0 < 0 || y0 < 0 ||
                 x1 > CVPixelBufferGetWidth(pixel) || y1 > CVPixelBufferGetHeight(pixel)) {
+                s->dirtyBadRects++;
                 valid = NO; break;
             }
             bk_screen_dirty_rect rect = {(int)x0, (int)y0, (int)x1, (int)y1};
             [rects appendBytes:&rect length:sizeof(rect)];
         }
     }
+    if (valid) s->damageValidFrames++;
+    else s->damageInvalidFrames++;
+    NSData *moves = [NSData data];
+    NSData *tileOffsets = nil;
+    uint64_t tilePrevious = 0;
+    if (s->windowMovesEnabled && s->damageWindowGeneration == windowGeneration) {
+        if (sameGeometry && s->damageWindows && windows &&
+            CGRectEqualToRect(displayBounds, s->damageWindowDisplayBounds) &&
+            CGRectEqualToRect(pixelContent, s->damageWindowContentRect)) {
+            s->windowMoveChecks++;
+            NSData *hints = bk_window_move_candidates(s->damageWindows, windows, displayBounds, pixelContent,
+                (int)CVPixelBufferGetWidth(pixel), (int)CVPixelBufferGetHeight(pixel));
+            tileOffsets = bk_window_tile_offsets(hints, (int)CVPixelBufferGetWidth(pixel), (int)CVPixelBufferGetHeight(pixel));
+            tilePrevious = s->damageWindowSequence;
+            // Preserve the legacy adjacent-acquisition rectangle contract.
+            if (valid && s->damageWindowSequence + 1 == s->damageSequence) moves = hints;
+        }
+        [windows retain];
+        [s->damageWindows release];
+        s->damageWindows = windows;
+        s->damageWindowSequence = s->damageSequence;
+        s->damageWindowDisplayBounds = displayBounds;
+        s->damageWindowContentRect = pixelContent;
+    }
+    // CG and SCK are asynchronous: include both ends even if SCK's dirty list
+    // did not report them. Queue coalescing must retain this conservative damage.
+    const bk_screen_move *items = moves.bytes;
+    size_t count = moves.length / sizeof(*items);
+    s->windowCandidates += count;
+    for (size_t i = 0; i < count; i++) {
+        [rects appendBytes:&items[i].source length:sizeof(items[i].source)];
+        [rects appendBytes:&items[i].destination length:sizeof(items[i].destination)];
+    }
     return @{@"stream": @(s->damageStream), @"previous": @(s->damageSequence-1), @"sequence": @(s->damageSequence),
-        @"valid": @(valid), @"rects": rects};
+        @"valid": @(valid), @"rects": rects, @"moves": moves, @"coalesced": @NO,
+        @"tile_previous": @(tilePrevious), @"tile_offsets": tileOffsets ?: [NSData data]};
 }
 
 // Merge the replaceable native queue slot before releasing its old pixels.
@@ -237,6 +334,11 @@ static NSDictionary *bk_merge_frame_damage(NSDictionary *previous, NSDictionary 
     NSMutableDictionary *result = [[next mutableCopy] autorelease];
     result[@"valid"] = @NO;
     result[@"rects"] = [NSData data];
+    result[@"moves"] = [NSData data];
+    result[@"coalesced"] = @YES;
+    NSData *tileOffsets = bk_merge_tile_offsets(previous, next, width, height);
+    result[@"tile_offsets"] = tileOffsets ?: [NSData data];
+    result[@"tile_previous"] = tileOffsets ? previous[@"tile_previous"] : @0;
     if (!previous || ![previous[@"valid"] boolValue] || ![next[@"valid"] boolValue] ||
         ![previous[@"stream"] isEqual:next[@"stream"]] ||
         ![previous[@"sequence"] isEqual:next[@"previous"]] ||
@@ -261,7 +363,6 @@ static NSDictionary *bk_merge_frame_damage(NSDictionary *previous, NSDictionary 
         }
         if (!valid) break;
     }
-    long long area = 0;
     NSMutableData *rects = [NSMutableData data];
     if (valid) {
         for (int y=0; y<rows; y++) {
@@ -270,13 +371,12 @@ static NSDictionary *bk_merge_frame_damage(NSDictionary *previous, NSDictionary 
                 int start=x;
                 while (x<cols && tiles[y*cols+x]) x++;
                 bk_screen_dirty_rect r = {start*64, y*64, MIN(width,x*64), MIN(height,(y+1)*64)};
-                area += (long long)(r.x1-r.x0)*(r.y1-r.y0);
                 [rects appendBytes:&r length:sizeof(r)];
             }
         }
     }
     free(tiles);
-    if (valid && area*5 < (long long)width*height*4) {
+    if (valid) {
         result[@"valid"] = @YES;
         result[@"rects"] = rects;
     }
@@ -286,9 +386,29 @@ static NSDictionary *bk_merge_frame_damage(NSDictionary *previous, NSDictionary 
 void bk_screen_set_damage(void *handle, int enabled) {
     BKScreen *s = handle;
     [s->lock lock];
+    if (s->damageEnabled == (enabled != 0)) { [s->lock unlock]; return; }
     s->damageEnabled = enabled != 0;
     [s->damageGeometry release];
     s->damageGeometry = nil;
+    [s->damageWindows release];
+    s->damageWindows = nil;
+    [s->windowSnapshot release];
+    s->windowSnapshot = nil;
+    s->damageWindowGeneration++;
+    [s->lock unlock];
+}
+
+void bk_screen_set_window_moves(void *handle, int enabled) {
+    BKScreen *s = handle;
+    [s->lock lock];
+    if (s->windowMovesEnabled != (enabled != 0)) {
+        s->windowMovesEnabled = enabled != 0;
+        [s->damageWindows release];
+        s->damageWindows = nil;
+        [s->windowSnapshot release];
+        s->windowSnapshot = nil;
+        s->damageWindowGeneration++;
+    }
     [s->lock unlock];
 }
 
@@ -302,6 +422,14 @@ int bk_screen_lease_damage(void *lease, bk_screen_damage *out) {
     out->valid = [d[@"valid"] boolValue];
     out->count = (int)(rects.length / sizeof(bk_screen_dirty_rect));
     out->rects = rects.bytes;
+    NSData *moves = d[@"moves"];
+    out->coalesced = [d[@"coalesced"] boolValue];
+    out->move_count = (int)(moves.length / sizeof(bk_screen_move));
+    out->moves = moves.bytes;
+    NSData *tiles = d[@"tile_offsets"];
+    out->tile_previous = [d[@"tile_previous"] unsignedLongLongValue];
+    out->tile_count = (int)(tiles.length / sizeof(bk_screen_tile_offset));
+    out->tiles = tiles.bytes;
     return 1;
 }
 
@@ -319,6 +447,14 @@ void bk_screen_set_frame_ready(void *handle, void (*notify)(uintptr_t), uintptr_
     s->frameReadyContext = context;
     if (s->failure || s->frames.count)
         bk_screen_notify_ready(s);
+    [s->lock unlock];
+}
+
+void bk_screen_set_audio_ready(void *handle, void (*notify)(uintptr_t), uintptr_t context) {
+    BKScreen *s = handle;
+    [s->lock lock];
+    s->audioReady = notify; s->audioReadyContext = context;
+    if (notify && s->audio.length) notify(context);
     [s->lock unlock];
 }
 
@@ -446,10 +582,7 @@ static void bk_encode_output(void *ref, void *frameRef, OSStatus status, VTEncod
                     "capture: RDP VideoToolbox output verified: full_range=1 matrix=BT.709 primaries=BT.709\n");
             }
         }
-        CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sample, false);
-        BOOL key = !attachments || !CFArrayGetCount(attachments) ||
-                   !CFDictionaryContainsKey(CFArrayGetValueAtIndex(attachments, 0),
-                                            kCMSampleAttachmentKey_NotSync);
+        BOOL key = bk_sample_is_keyframe(sample);
         // Never discard a P frame and then deliver frames depending on it. On queue
         // overflow discard the chain and request a fresh IDR before resuming delivery.
         int outputLimit = s->encoderBufferFrames > 0 ? s->encoderBufferFrames : (s->codec == 2 ? 4 : 2);
@@ -465,58 +598,9 @@ static void bk_encode_output(void *ref, void *frameRef, OSStatus status, VTEncod
         }
         if (key)
             s->awaitingIDR = NO;
-        NSMutableData *out = [NSMutableData data];
-        const uint8_t start[] = {0, 0, 0, 1};
-        CMFormatDescriptionRef format = CMSampleBufferGetFormatDescription(sample);
-        int lengthBytes = 0;
-        size_t count = 0;
         OSStatus err;
-        if (s->codec == 1)
-            err = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, 0, NULL, NULL, &count,
-                                                                     &lengthBytes);
-        else
-            err = CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, 0, NULL, NULL, &count,
-                                                                     &lengthBytes);
-        if (key && !err)
-            for (size_t i = 0; i < count; i++) {
-                const uint8_t *p = NULL;
-                size_t n = 0;
-                if (s->codec == 1)
-                    err = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, i, &p, &n,
-                                                                             NULL, NULL);
-                else
-                    err = CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, i, &p, &n,
-                                                                             NULL, NULL);
-                if (err)
-                    break;
-                [out appendBytes:start length:4];
-                [out appendBytes:p length:n];
-            }
-        CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sample);
-        size_t size = block ? CMBlockBufferGetDataLength(block) : 0;
-        NSMutableData *avcc = [NSMutableData dataWithLength:size];
-        if (!size || CMBlockBufferCopyDataBytes(block, 0, size, [avcc mutableBytes]))
-            err = -1;
-        const uint8_t *bytes = [avcc bytes];
-        size_t pos = 0;
-        if (lengthBytes < 1 || lengthBytes > 4)
-            err = -1;
-        while (!err && pos < size) {
-            if (size - pos < (size_t)lengthBytes) {
-                err = -1;
-                break;
-            }
-            uint32_t n = 0;
-            for (int i = 0; i < lengthBytes; i++)
-                n = (n << 8) | bytes[pos++];
-            if (!n || n > size - pos) {
-                err = -1;
-                break;
-            }
-            [out appendBytes:start length:4];
-            [out appendBytes:bytes + pos length:n];
-            pos += n;
-        }
+        NSData *metadata = nil;
+        NSData *out = bk_annexb_sample(sample, s->codec == 2, key, &metadata, &err);
         if (err) {
             if (!s->failure)
                 s->failure = [@"VideoToolbox produced an invalid access unit" copy];
@@ -524,6 +608,7 @@ static void bk_encode_output(void *ref, void *frameRef, OSStatus status, VTEncod
             s->encoded++;
             NSDictionary *entry = @{
                 @"data" : out,
+                @"nals" : metadata ?: [NSData data],
                 @"rect" : contentRect ?: [NSValue valueWithRect:NSZeroRect],
                 @"pts" : @(CMTimeConvertScale(CMSampleBufferGetPresentationTimeStamp(sample),
                                               NSEC_PER_SEC, kCMTimeRoundingMethod_Default)
@@ -601,6 +686,7 @@ static void bk_screen_buffer_audio(BKScreen *s, CMSampleBufferRef sample) {
         if (!s->closed && s->audioEnabled) {
             // At most 100ms of 48kHz stereo Float32; retain the live edge.
             [s->audio appendData:pcm];
+            if (s->audioReady) s->audioReady(s->audioReadyContext);
             if (s->audio.length > 38400)
                 [s->audio replaceBytesInRange:NSMakeRange(0, s->audio.length - 38400)
                                     withBytes:NULL
@@ -639,8 +725,9 @@ int bk_screen_audio_read(void *handle, void *out, int capacity, char *error, int
         lock = [NSLock new];
         frames = [NSMutableArray new];
         audio = [NSMutableData new];
-        queue = dispatch_queue_create("anykvm.screen", DISPATCH_QUEUE_SERIAL);
-        encodeQueue = dispatch_queue_create("anykvm.screen.encode", DISPATCH_QUEUE_SERIAL);
+        queue = dispatch_queue_create("anykvm.screen", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+        encodeQueue = dispatch_queue_create("anykvm.screen.encode", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+        windowQueue = dispatch_queue_create("anykvm.screen.windows", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
         forceIDR = YES;
         lastStatus = -1;
         lastPTS = kCMTimeInvalid;
@@ -682,6 +769,43 @@ int bk_screen_audio_read(void *handle, void *out, int capacity, char *error, int
                                         error.domain, (long)error.code] copy];
     bk_screen_notify_ready(self);
     [lock unlock];
+}
+- (void)requestWindowSnapshot {
+    [lock lock];
+    if (closed || !damageEnabled || !windowMovesEnabled || !damageDisplay || windowQueryPending) {
+        [lock unlock];
+        return;
+    }
+    windowQueryPending = YES;
+    uint64_t generation = damageWindowGeneration;
+    CGDirectDisplayID display = damageDisplay;
+    [lock unlock];
+    // WindowServer may take hundreds of milliseconds. Hints are advisory;
+    // capture and shutdown must never wait for this query. The block retains self.
+    dispatch_async(windowQueue, ^{
+        @autoreleasepool {
+            long long begin = bk_screen_host_ns();
+            CFArrayRef list = CGWindowListCopyWindowInfo(
+                kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+            NSData *snapshot = bk_window_snapshot((NSArray *)list);
+            if (list) CFRelease(list);
+            CGRect bounds = CGDisplayBounds(display);
+            long long elapsed = bk_screen_host_ns() - begin;
+            [lock lock];
+            windowQueryPending = NO;
+            if (!closed && damageEnabled && windowMovesEnabled &&
+                generation == damageWindowGeneration && display == damageDisplay) {
+                [snapshot retain];
+                [windowSnapshot release];
+                windowSnapshot = snapshot;
+                windowSnapshotBounds = bounds;
+                windowQueries++;
+                windowQueryNS += elapsed;
+                windowQueryMaxNS = MAX(windowQueryMaxNS, (unsigned long long)elapsed);
+            }
+            [lock unlock];
+        }
+    });
 }
 - (void)stream:(SCStream *)sourceStream
     didOutputSampleBuffer:(CMSampleBufferRef)sample
@@ -785,11 +909,22 @@ int bk_screen_audio_read(void *handle, void *out, int capacity, char *error, int
                 CVPixelBufferGetHeight(pixel) != (size_t)height)
                 return;
             BKScreenPixel *lease = [[[BKScreenPixel alloc] initWithPixel:pixel] autorelease];
+            // Capture consumes the latest completed advisory snapshot. Dirty
+            // rectangles and codec pixel checks remain authoritative.
+            [lock lock];
+            BOOL collectWindows = damageEnabled && windowMovesEnabled && damageDisplay != 0;
+            uint64_t generation = damageWindowGeneration;
+            NSData *windows = collectWindows ? [[windowSnapshot retain] autorelease] : nil;
+            CGRect displayBounds = collectWindows ? windowSnapshotBounds : CGRectZero;
+            [lock unlock];
+            id dirty = a[0][SCStreamFrameInfoDirtyRects];
+            if (collectWindows && (!windows || bk_screen_has_dirty_rects(dirty)))
+                [self requestWindowSnapshot];
             [lock lock];
             if (!closed) {
                 NSDictionary *damage = nil;
                 if (damageEnabled) {
-                    damage = bk_frame_damage(self, a[0], pixel);
+                    damage = bk_frame_damage(self, a[0], pixel, windows, displayBounds, contentRect, generation);
                     if (frames.count) damage = bk_merge_frame_damage(frames[0][@"damage"], damage, width, height);
                 }
                 [frames removeAllObjects];
@@ -1004,6 +1139,8 @@ int bk_screen_audio_read(void *handle, void *out, int capacity, char *error, int
 }
 - (void)dealloc {
     [damageGeometry release];
+    [damageWindows release];
+    [windowSnapshot release];
     if (verifiedRangeFormat)
         CFRelease(verifiedRangeFormat);
     [audio release];
@@ -1013,6 +1150,7 @@ int bk_screen_audio_read(void *handle, void *out, int capacity, char *error, int
     [failure release];
     dispatch_release(queue);
     dispatch_release(encodeQueue);
+    dispatch_release(windowQueue);
     [super dealloc];
 }
 @end
@@ -1039,19 +1177,10 @@ static void bk_prepare_encoder(BKScreen *s, int bitrate, NSString **message) {
         h264Profile = kVTProfileLevel_H264_High_AutoLevel;
         break;
     }
-    NSMutableDictionary *spec = [NSMutableDictionary
-        dictionaryWithObject:@YES
-                      forKey:
-                          (id)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder];
-    if (s->codec == 1 && !s->disableLowLatency)
-        spec[(id)kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = @YES;
-    NSDictionary *attrs = @{
-        (id)kCVPixelBufferPixelFormatTypeKey : @(bk_screen_encoder_format(s)),
-        (id)kCVPixelBufferIOSurfacePropertiesKey : @{}
-    };
-    OSStatus status = VTCompressionSessionCreate(
-        NULL, s->width, s->height, s->codec == 1 ? kCMVideoCodecType_H264 : kCMVideoCodecType_HEVC,
-        (CFDictionaryRef)spec, (CFDictionaryRef)attrs, NULL, bk_encode_output, s, &s->encoder);
+    OSStatus status = bk_vt_create_hardware_session(
+        s->width, s->height, s->codec == 1 ? kCMVideoCodecType_H264 : kCMVideoCodecType_HEVC,
+        bk_screen_encoder_format(s), !s->disableLowLatency, bk_encode_output, s, &s->encoder,
+        &s->encoderCreation);
     if (status)
         *message =
             [NSString stringWithFormat:@"hardware VideoToolbox creation failed: %d", (int)status];
@@ -1078,7 +1207,7 @@ static void bk_prepare_encoder(BKScreen *s, int bitrate, NSString **message) {
                         message) &&
             bk_property(s, kVTCompressionPropertyKey_MaxKeyFrameInterval, (CFNumberRef) @(s->fps),
                         message)) {
-            if (s->codec == 1 && !s->disableLowLatency) {
+            if (s->encoderCreation.low_latency) {
                 // GameStream has no VT LTR acknowledgement or temporal-layer negotiation.
                 // Keep low-latency rate control, but generate a single temporal layer with
                 // short-term references for Windows hardware decoder interoperability.
@@ -1109,7 +1238,12 @@ static void bk_prepare_encoder(BKScreen *s, int bitrate, NSString **message) {
 }
 
 static CGSize bk_screen_output_size(int sw, int sh, int w, int h, int codec, BOOL downscaleOnly,
-                                    int maxW, int maxH) {
+                                    BOOL nativePixels, int maxW, int maxH) {
+    if (nativePixels) {
+        // Virtual desktops change their mode before capture. Chroma alignment
+        // adds padding; it must never shrink or resample the source pixels.
+        return CGSizeMake(codec ? (sw + 1) & ~1 : sw, codec ? (sh + 1) & ~1 : sh);
+    }
     if (downscaleOnly) {
         // AVC420 padding must fit even when the Target ceiling is odd.
         if (codec == 1) { maxW &= ~1; maxH &= ~1; }
@@ -1133,35 +1267,205 @@ static CGSize bk_screen_output_size(int sw, int sh, int w, int h, int codec, BOO
     return CGSizeMake(w, h);
 }
 
-void *bk_screen_open(int index, unsigned int display_id, int w, int h, int fps, int codec,
-                     int bitrate, int hide, int preserve_aspect, int disable_low_latency,
-                     int h264_profile, int encoder_buffer_frames, int rdp_full_range,
-                     int capture_audio, int downscale_only, int max_w, int max_h,
-                     char *error, int error_size) {
+// Virtual display geometry is already verified before open. Preparing its
+// encoder needs no SCDisplay object, so it can overlap SCK's asynchronous
+// enumeration. No stream or callbacks exist until both operations finish.
+static BKScreen *bk_screen_prepare_geometry(int source_width, int source_height, int w, int h, int fps, int codec,
+    int bitrate, int disable_low_latency, int h264_profile, int encoder_buffer_frames,
+    int rdp_full_range, int downscale_only, int native_pixels, int max_w, int max_h,
+    bk_vt_creation_info *creation, NSString **message) {
+    BKScreen *s = [BKScreen new];
+    s->codec = codec;
+    const char *timingFlag = getenv("ANYKVM_VIDEO_TIMING");
+    s->timingEnabled = timingFlag && timingFlag[0] == '1' && timingFlag[1] == '\0';
+    s->nativeCadence = fps == 0;
+    // A nominal rate is needed for encoder hints and idle repeats.
+    // Motion is driven directly by SCK callbacks, without this cap.
+    s->fps = fps > 0 ? fps : 60;
+    s->rdpFullRange = rdp_full_range != 0 && codec == 1;
+    s->encoderBufferFrames = encoder_buffer_frames;
+    s->sourceWidth = source_width;
+    s->sourceHeight = source_height;
+    CGSize output = bk_screen_output_size(s->sourceWidth, s->sourceHeight,
+                                         w, h, codec, downscale_only, native_pixels, max_w, max_h);
+    s->width = (int)output.width;
+    s->height = (int)output.height;
+    if (s->width < 2 || s->height < 2 || s->width > 8192 || s->height > 8192)
+        *message = @"unsupported output dimensions";
+    if ((codec == 1 || codec == 2) && !*message) {
+        s->disableLowLatency = disable_low_latency != 0;
+        s->h264Profile = h264_profile;
+        bk_prepare_encoder(s, bitrate, message);
+        if (creation)
+            *creation = s->encoderCreation;
+    }
+    return s;
+}
+
+static BKScreen *bk_screen_prepare_source(unsigned int display_id, int w, int h, int fps, int codec,
+    int bitrate, int disable_low_latency, int h264_profile, int encoder_buffer_frames,
+    int rdp_full_range, int downscale_only, int native_pixels, int max_w, int max_h,
+    bk_vt_creation_info *creation, NSString **message) {
+    int source_width, source_height;
+    // CGDisplayPixelsWide/High report logical size on Retina. Preserve the
+    // source's backing pixels when no output dimensions were configured.
+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(display_id);
+    source_width = mode ? (int)CGDisplayModeGetPixelWidth(mode)
+                          : (int)CGDisplayPixelsWide(display_id);
+    source_height = mode ? (int)CGDisplayModeGetPixelHeight(mode)
+                           : (int)CGDisplayPixelsHigh(display_id);
+    if (mode)
+        CGDisplayModeRelease(mode);
+    return bk_screen_prepare_geometry(source_width, source_height, w, h, fps, codec,
+        bitrate, disable_low_latency, h264_profile, encoder_buffer_frames,
+        rdp_full_range, downscale_only, native_pixels, max_w, max_h, creation, message);
+}
+
+// If a display fails to open, the unclaimed future shuts down its own encoder.
+// A dispatched block retains this holder until preparation has finished, even
+// when Go has already cancelled its reference. No Go pointers escape the call.
+@interface BKScreenPreparation : BKScreenResult {
+  @public
+    double prepareMS;
+    BOOL cancelled;
+}
+@end
+@implementation BKScreenPreparation
+- (void)dealloc {
+    if (value) [(BKScreen *)value shutdown];
+    [super dealloc];
+}
+@end
+
+void *bk_screen_prepare_virtual(int source_width, int source_height, int fps, int codec,
+    int bitrate, int disable_low_latency, int h264_profile, int encoder_buffer_frames,
+    int rdp_full_range) {
+    BKScreenPreparation *result = [BKScreenPreparation new];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+        @autoreleasepool {
+            [result->condition lock];
+            BOOL cancelled = result->cancelled;
+            [result->condition unlock];
+            if (cancelled) return;
+            long long begin = bk_screen_host_ns();
+            NSString *message = nil;
+            BKScreen *screen = bk_screen_prepare_geometry(source_width, source_height,
+                0, 0, fps, codec, bitrate, disable_low_latency, h264_profile,
+                encoder_buffer_frames, rdp_full_range, 0, 1, 0, 0, NULL, &message);
+            result->prepareMS = (bk_screen_host_ns() - begin) / 1e6;
+            NSError *error = message ? [NSError errorWithDomain:@"AnyKVM.ScreenPreparation" code:1
+                userInfo:@{NSLocalizedDescriptionKey: message}] : nil;
+            [result finish:screen error:error];
+            [screen release];
+        }
+    });
+    return result;
+}
+
+void bk_screen_cancel_preparation(void *preparation) {
+    if (!preparation) return;
+    BKScreenPreparation *result = preparation;
+    [result->condition lock];
+    result->cancelled = YES;
+    [result->condition unlock];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+        @autoreleasepool { [(BKScreenPreparation *)preparation release]; }
+    });
+}
+
+static BKScreen *bk_screen_take_preparation(void *preparation, bk_vt_creation_info *creation,
+    bk_screen_startup_info *startup, NSString **message) {
+    BKScreenPreparation *result = preparation;
+    BKScreen *screen = nil;
+    if (![result wait]) {
+        *message = @"virtual encoder preparation timed out";
+        bk_screen_cancel_preparation(result);
+        return nil;
+    } else {
+        // Transfer the holder's +1 reference, preventing its destructor from
+        // shutting down the encoder now owned by the capture session.
+        screen = result->value;
+        result->value = nil;
+        if (result->error) *message = [[result->error.localizedDescription copy] autorelease];
+        if (startup) startup->prepare_ms = result->prepareMS;
+        if (creation && screen) *creation = screen->encoderCreation;
+    }
+    [result release];
+    return screen;
+}
+
+@interface BKScreenEnumeration : BKScreenResult {
+  @public
+    long long startedNS, elapsedNS;
+}
+@end
+@implementation BKScreenEnumeration
+@end
+
+void *bk_screen_begin_enumeration(void) {
     @autoreleasepool {
-        NSString *message = nil;
         if (@available(macOS 12.3, *)) {
-            BKScreenResult *result = [[[BKScreenResult alloc] init] autorelease];
+            BKScreenEnumeration *result = [BKScreenEnumeration new];
+            result->startedNS = bk_screen_host_ns();
             [SCShareableContent
                 getShareableContentExcludingDesktopWindows:YES
                                        onScreenWindowsOnly:YES
-                                         completionHandler:^(SCShareableContent *content,
-                                                             NSError *err) {
-                                           [result finish:content error:err];
-                                         }];
-            if (![result wait])
+                                         completionHandler:^(SCShareableContent *content, NSError *error) {
+                    result->elapsedNS = bk_screen_host_ns() - result->startedNS;
+                    [result finish:content error:error];
+                }];
+            return result;
+        }
+        return NULL;
+    }
+}
+
+void bk_screen_cancel_enumeration(void *enumeration) {
+    @autoreleasepool { [(BKScreenEnumeration *)enumeration release]; }
+}
+
+void *bk_screen_open(int index, unsigned int display_id, int w, int h, int fps, int codec,
+                     int bitrate, int hide, int preserve_aspect, int disable_low_latency,
+                     int h264_profile, int encoder_buffer_frames, int rdp_full_range,
+                     int capture_audio, int downscale_only, int native_pixels, int gpu_surface, int max_w, int max_h,
+                     bk_vt_creation_info *creation, bk_screen_startup_info *startup, void *preparation, void *enumeration, char *error, int error_size) {
+    @autoreleasepool {
+        if (creation)
+            *creation = (bk_vt_creation_info){0};
+        if (startup) *startup = (bk_screen_startup_info){0};
+        NSString *message = nil;
+        BKScreen *s = nil;
+        if (@available(macOS 12.3, *)) {
+            BKScreenEnumeration *result = [(BKScreenEnumeration *)(enumeration
+                ?: bk_screen_begin_enumeration()) autorelease];
+            enumeration = NULL; // Transfer the caller's reference to this pool.
+            if (preparation) {
+                s = bk_screen_take_preparation(preparation, creation, startup, &message);
+                preparation = NULL;
+            } else if (native_pixels && display_id) {
+                long long prepareBegin = bk_screen_host_ns();
+                s = bk_screen_prepare_source(display_id, w, h, fps, codec, bitrate,
+                    disable_low_latency, h264_profile, encoder_buffer_frames, rdp_full_range,
+                    downscale_only, native_pixels, max_w, max_h, creation, &message);
+                if (startup) startup->prepare_ms = (bk_screen_host_ns() - prepareBegin) / 1e6;
+            }
+            BOOL enumerated = [result wait];
+            if (startup && result) startup->enumeration_ms =
+                (enumerated ? result->elapsedNS : bk_screen_host_ns() - result->startedNS) / 1e6;
+            if (!enumerated)
                 message = @"display enumeration timed out; check Screen Recording permission";
             else if (result->error)
                 message = [result->error localizedDescription];
-            else {
+            else if (!message) {
                 SCShareableContent *content = result->value;
                 // Use CoreGraphics active display order, consistent with screen:N and cursor mapping.
                 CGDirectDisplayID ids[32];
                 uint32_t count = 0;
-                CGGetActiveDisplayList(32, ids, &count);
+                if (!display_id) {
+                    CGGetActiveDisplayList(32, ids, &count);
+                    if (index >= 0 && (uint32_t)index < count) display_id = ids[index];
+                }
                 SCDisplay *display = nil;
-                if (!display_id && index >= 0 && (uint32_t)index < count)
-                    display_id = ids[index];
                 for (SCDisplay *d in content.displays)
                     if (d.displayID == display_id) {
                         display = d;
@@ -1170,37 +1474,15 @@ void *bk_screen_open(int index, unsigned int display_id, int w, int h, int fps, 
                 if (!display)
                     message = @"display index is unavailable";
                 else {
-                    BKScreen *s = [BKScreen new];
-                    s->codec = codec;
-                    const char *timingFlag = getenv("ANYKVM_VIDEO_TIMING");
-                    s->timingEnabled = timingFlag && timingFlag[0] == '1' && timingFlag[1] == '\0';
-                    s->nativeCadence = fps == 0;
-                    // A nominal rate is needed for encoder hints and idle repeats.
-                    // Motion is driven directly by SCK callbacks, without this cap.
-                    s->fps = fps > 0 ? fps : 60;
-                    s->rdpFullRange = rdp_full_range != 0 && codec == 1;
-                    s->encoderBufferFrames = encoder_buffer_frames;
-                    // CGDisplayPixelsWide/High report logical size on Retina. Preserve the
-                    // source's backing pixels when no output dimensions were configured.
-                    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(display.displayID);
-                    s->sourceWidth = mode ? (int)CGDisplayModeGetPixelWidth(mode)
-                                          : (int)CGDisplayPixelsWide(display.displayID);
-                    s->sourceHeight = mode ? (int)CGDisplayModeGetPixelHeight(mode)
-                                           : (int)CGDisplayPixelsHigh(display.displayID);
-                    if (mode)
-                        CGDisplayModeRelease(mode);
-                    CGSize output = bk_screen_output_size(s->sourceWidth, s->sourceHeight,
-                                                          w, h, codec, downscale_only, max_w, max_h);
-                    s->width = (int)output.width;
-                    s->height = (int)output.height;
-                    if (s->width < 2 || s->height < 2 || s->width > 8192 || s->height > 8192)
-                        message = @"unsupported output dimensions";
-                    if ((codec == 1 || codec == 2) && !message) {
-                        s->disableLowLatency = disable_low_latency != 0;
-                        s->h264Profile = h264_profile;
-                        bk_prepare_encoder(s, bitrate, &message);
+                    if (!s) {
+                        long long prepareBegin = bk_screen_host_ns();
+                        s = bk_screen_prepare_source(display_id, w, h, fps, codec, bitrate,
+                            disable_low_latency, h264_profile, encoder_buffer_frames, rdp_full_range,
+                            downscale_only, native_pixels, max_w, max_h, creation, &message);
+                        if (startup) startup->prepare_ms = (bk_screen_host_ns() - prepareBegin) / 1e6;
                     }
                     if (!message) {
+                        s->damageDisplay = display_id;
                         SCContentFilter *filter =
                             [[[SCContentFilter alloc] initWithDisplay:display
                                                      excludingWindows:@[]] autorelease];
@@ -1210,6 +1492,10 @@ void *bk_screen_open(int index, unsigned int display_id, int w, int h, int fps, 
                         config.height = s->height;
                         config.minimumFrameInterval = fps > 0 ? CMTimeMake(1, fps) : kCMTimeZero;
                         config.queueDepth = codec == 2 ? 6 : 3;
+                        // Direct GPU consumers can retain an active frame, the
+                        // latest handoff, one pending native sample, and the previous
+                        // comparison snapshot. Reserve one replacement surface.
+                        if (gpu_surface && codec==0) config.queueDepth=5;
                         if (codec == 1 || codec == 2) {
                             int limit = encoder_buffer_frames > 0 ? encoder_buffer_frames : (codec == 2 ? 4 : 2);
                             // Reserve IOSurfaces for in-flight encoding, the latest
@@ -1223,12 +1509,16 @@ void *bk_screen_open(int index, unsigned int display_id, int w, int h, int fps, 
                         if (s->rdpFullRange)
                             config.colorSpaceName = kCGColorSpaceSRGB;
                         config.showsCursor = !hide;
-                        config.scalesToFit = YES;
+                        config.scalesToFit = !native_pixels;
                         // GameStream maps input using the padded source aspect. VNC/raw consumers
                         // retain their previous full-canvas scaling and coordinate mapping.
-                        if (@available(macOS 14.0, *))
-                            config.preservesAspectRatio = preserve_aspect;
-                        if (preserve_aspect) {
+                        if (@available(macOS 14.0, *)) {
+                            config.preservesAspectRatio = !native_pixels && preserve_aspect;
+                            if (native_pixels) config.captureResolution = SCCaptureResolutionBest;
+                        }
+                        if (native_pixels) {
+                            config.destinationRect = CGRectMake(0, 0, s->sourceWidth, s->sourceHeight);
+                        } else if (preserve_aspect) {
                             double scale = fmin((double)s->width / s->sourceWidth,
                                                 (double)s->height / s->sourceHeight);
                             int dw = (int)(s->sourceWidth * scale) & ~1,
@@ -1264,6 +1554,7 @@ void *bk_screen_open(int index, unsigned int display_id, int w, int h, int fps, 
                                         s->audioFailure = [[err localizedDescription] copy];
                                 }
                             BKScreenResult *started = [[[BKScreenResult alloc] init] autorelease];
+                            long long streamBegin = bk_screen_host_ns();
                             [s->stream startCaptureWithCompletionHandler:^(NSError *err) {
                               [started finish:nil error:err];
                             }];
@@ -1271,6 +1562,7 @@ void *bk_screen_open(int index, unsigned int display_id, int w, int h, int fps, 
                                 message = @"starting screen capture timed out";
                             else if (started->error)
                                 message = [started->error localizedDescription];
+                            if (startup) startup->stream_ms = (bk_screen_host_ns() - streamBegin) / 1e6;
                         }
                     }
                     if (!message) {
@@ -1279,23 +1571,35 @@ void *bk_screen_open(int index, unsigned int display_id, int w, int h, int fps, 
                         });
                         return s;
                     }
-                    // Keep error text alive while shutdown waits for asynchronous completions.
-                    message = [[message copy] autorelease];
-                    [s shutdown];
-                    [s release];
                 }
             }
         } else
             message = @"macOS 12.3 or later is required";
+        bk_screen_cancel_enumeration(enumeration);
+        bk_screen_cancel_preparation(preparation);
+        // Prepared encoders also need cleanup if enumeration fails or the
+        // requested display has not appeared in SCK's list.
+        message = [[message copy] autorelease];
+        [s shutdown];
+        [s release];
         snprintf(error, error_size, "%s", [message UTF8String] ?: "cannot start screen capture");
         return NULL;
     }
 }
 
-int bk_screen_take_geometry(void *handle, void **lease, void **data, void **pixel, int *size,
+int bk_screen_take_geometry_info(void *handle, void **lease, void **data, void **pixel, int *size,
                             int *w, int *h, int *sw, int *sh, int *content_rect, long long *age_ns,
+                            long long *pts_us, const bk_h26x_nal **nals, size_t *nal_count,
                             char *error, int error_size) {
     @autoreleasepool {
+        // Empty/error reads never return a previous frame's borrowed storage.
+        *lease = NULL;
+        *data = NULL;
+        *pixel = NULL;
+        *size = 0;
+        if (pts_us) *pts_us = 0;
+        if (nals) *nals = NULL;
+        if (nal_count) *nal_count = 0;
         BKScreen *s = handle;
         [s->lock lock];
         if (s->failure) {
@@ -1311,6 +1615,10 @@ int bk_screen_take_geometry(void *handle, void **lease, void **data, void **pixe
         NSDictionary *entry = [s->frames[0] retain];
         [s->frames removeObjectAtIndex:0];
         *lease = entry;
+        if (pts_us) *pts_us = [entry[@"pts"] longLongValue] / 1000;
+        NSData *metadata = entry[@"nals"];
+        if (nals) *nals = metadata.bytes;
+        if (nal_count) *nal_count = metadata.length / sizeof(bk_h26x_nal);
         if (content_rect) {
             CGRect rect = [entry[@"rect"] rectValue];
             content_rect[0] = (int)rect.origin.x;
@@ -1336,6 +1644,12 @@ int bk_screen_take_geometry(void *handle, void **lease, void **data, void **pixe
         [s->lock unlock];
         return 1;
     }
+}
+int bk_screen_take_geometry(void *handle, void **lease, void **data, void **pixel, int *size,
+                            int *w, int *h, int *sw, int *sh, int *content_rect, long long *age_ns,
+                            char *error, int error_size) {
+    return bk_screen_take_geometry_info(handle, lease, data, pixel, size, w, h, sw, sh,
+        content_rect, age_ns, NULL, NULL, NULL, error, error_size);
 }
 void bk_screen_release(void *lease) {
     [(id)lease release];
@@ -1442,6 +1756,16 @@ int bk_screen_idle_status(void *handle, char *detail, int size) {
                 snprintf(detail + used, size - used, " encode_api_ms=%.3f/%.3f(mean/max)",
                          (double)s->encodeCallTotalNS / s->encodeCallCount / NSEC_PER_MSEC,
                          (double)s->encodeCallMaxNS / NSEC_PER_MSEC);
+        }
+        if (s->windowMovesEnabled && s->windowQueries) {
+            size_t used = strlen(detail);
+            if (used < (size_t)size)
+                snprintf(detail + used, size - used, " window_queries=%llu window_ms=%.3f/%.3f(mean/max) move_candidates=%llu window_count=%ld move_checks=%llu damage_valid=%llu damage_invalid=%llu dirty_rects=%llu/%llu/%llu(dict/value/bad)",
+                    s->windowQueries, (double)s->windowQueryNS / s->windowQueries / NSEC_PER_MSEC,
+                    (double)s->windowQueryMaxNS / NSEC_PER_MSEC, s->windowCandidates,
+                    s->damageWindows ? (long)(s->damageWindows.length / sizeof(bk_screen_window)) : -1L,
+                    s->windowMoveChecks, s->damageValidFrames, s->damageInvalidFrames,
+                    s->dirtyDictRects, s->dirtyValueRects, s->dirtyBadRects);
         }
         [s->lock unlock];
         return expected;

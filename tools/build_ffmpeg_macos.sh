@@ -1,5 +1,6 @@
 #!/bin/bash
-# Build the FFmpeg 9 runtime used by AnyKVM, with x264/Opus linked statically.
+# Build the FFmpeg 9 runtime used by AnyKVM, with x264/Opus and optional x265 linked statically.
+# ANYKVM_FFMPEG_X265_PREFIX enables the HEVC444 software encoder.
 # Usage: bash tools/build_ffmpeg_macos.sh FFMPEG_SOURCE X264_PREFIX OPUS_PREFIX [OUTPUT_PREFIX]
 set -euo pipefail
 
@@ -59,6 +60,21 @@ Version: $(pkg-config --modversion "$opus_prefix/lib/pkgconfig/opus.pc")
 Libs: -L\${prefix}/lib -lopus -lm
 Cflags: -I\${prefix}/include/opus
 EOF
+x265_options=(--disable-libx265)
+if [[ -n ${ANYKVM_FFMPEG_X265_PREFIX:-} ]]; then
+    x265_prefix=$ANYKVM_FFMPEG_X265_PREFIX
+    cp "$x265_prefix/lib/libx265.a" "$static_prefix/lib/"
+    cp "$x265_prefix/include/x265.h" "$x265_prefix/include/x265_config.h" "$static_prefix/include/"
+    cat > "$static_prefix/lib/pkgconfig/x265.pc" <<EOF
+prefix=$static_prefix
+Name: x265
+Description: Static x265 for AnyKVM
+Version: $(pkg-config --modversion "$x265_prefix/lib/pkgconfig/x265.pc")
+Libs: -L\${prefix}/lib -lx265 -lc++ -lpthread -lm
+Cflags: -I\${prefix}/include
+EOF
+    x265_options=(--enable-libx265 --enable-encoder=libx265)
+fi
 export PKG_CONFIG_LIBDIR="$static_prefix/lib/pkgconfig"
 export PKG_CONFIG_PATH=""
 cd "$build_dir"
@@ -69,7 +85,7 @@ cd "$build_dir"
     --disable-doc --disable-debug --disable-static \
     --enable-network --enable-securetransport --disable-sdl2 --disable-xlib \
     --enable-shared --enable-gpl --enable-pthreads \
-    --enable-libx264 --enable-libopus --enable-zlib \
+    --enable-libx264 --enable-libopus --enable-zlib "${x265_options[@]}" \
     --enable-avfoundation --enable-videotoolbox --enable-audiotoolbox \
     --enable-encoder=libx264,h264_videotoolbox,hevc_videotoolbox,mjpeg,libopus,rawvideo,pcm_s16le \
     --enable-decoder=h264,hevc,mjpeg,mjpegb,rawvideo,wrapped_avframe,png,libopus,pcm_s16le,pcm_f32le,aac,alac \

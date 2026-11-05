@@ -13,14 +13,15 @@ import cross_toolchain
 ROOT = Path(__file__).resolve().parent.parent
 JPEG_SOURCE = ROOT / "internal/jpegcodec/shaders/jpeg420.hlsl"
 JPEG_DECODE_SOURCE = ROOT / "internal/jpegcodec/shaders/jpeg_decode.hlsl"
-PROGRESSIVE_SOURCE = ROOT / "internal/rdp/shaders/progressive.hlsl"
-PROGRESSIVE_SURFACE_SOURCE = ROOT / "internal/rdp/shaders/progressive_surface.hlsl"
+PROGRESSIVE_SOURCE = ROOT / "internal/gpuconv/shaders/progressive.hlsl"
+PROGRESSIVE_SURFACE_SOURCE = ROOT / "internal/gpuconv/shaders/frame_surface.hlsl"
 SOURCES = (
     ROOT / "internal/gpuconv/shaders/desktop.hlsl",
     JPEG_SOURCE,
     JPEG_DECODE_SOURCE,
     PROGRESSIVE_SOURCE,
     PROGRESSIVE_SURFACE_SOURCE,
+    PROGRESSIVE_SURFACE_SOURCE.with_name("frame_surface_nv12.hlsl"),
 )
 GLSLANG_VERSION = "16.6.0"
 GLSLANG_OPTIMIZATION = ("-O",)
@@ -63,11 +64,37 @@ def shader_output(source, entry):
 
 def shader_source(source):
     text = source.read_bytes().decode("utf-8")
+    text=text.replace("// ANYKVM_FRAME_SURFACE", PROGRESSIVE_SURFACE_SOURCE.read_text())
+    if "// ANYKVM_PLANAR_" in text:
+        module = (ROOT / "internal/gpuconv/planar_export.h").read_text()
+        for section in module.split("BK_PLANAR_SHADER(")[1:]:
+            name, body = section.split(",\n", 1)
+            text = text.replace("// ANYKVM_PLANAR_" + name, body.split("\n)", 1)[0])
+    if "// ANYKVM_FRAME_EXPORT" in text:
+        body = (ROOT / "internal/gpuconv/frame_export.h").read_text().split("BK_FRAME_EXPORT_SHADER(", 1)[1].strip().removesuffix(")")
+        text = text.replace("// ANYKVM_FRAME_EXPORT", body)
+    if "// ANYKVM_FRAME_" in text:
+        module = (ROOT / "internal/gpuconv/frame_analyzer_shader.h").read_text()
+        for section in module.split("BK_FRAME_SHADER(")[1:]:
+            name, body = section.split(",\n", 1)
+            text = text.replace("// ANYKVM_FRAME_" + name, body.split("\n)", 1)[0])
+    if "// ANYKVM_TILE_SOLID" in text:
+        solid = (ROOT / "internal/gpuconv/shaders/tile_solid.h").read_text()
+        solid = solid.split("BK_TILE_SOLID_SHADER(", 1)[1].strip().removesuffix(")")
+        text = text.replace("// ANYKVM_TILE_SOLID", solid)
     if "// ANYKVM_TILE_COMPARE" in text:
         kernel = (ROOT / "internal/gpuconv/shaders/tile_compare.hlsl").read_bytes().decode("utf-8")
         entry = "compareTiles" if source == JPEG_SOURCE else "main"
         kernel = kernel.replace("void compareTile(", "void " + entry + "(", 1)
         text = text.replace("// ANYKVM_TILE_COMPARE", kernel)
+    if "ANYKVM_COMPARE_BODY" in text:
+        body = (ROOT / "internal/gpuconv/tile_compare.h").read_text()
+        body = body.split("BK_TILE_COMPARE_SHADER(", 1)[1].strip().removesuffix(")")
+        text = text.replace("// ANYKVM_COMPARE_BODY", body).replace("ANYKVM_COMPARE_BODY", body)
+    if "// ANYKVM_PIXEL_SAMPLER" in text:
+        body = (ROOT / "internal/gpuconv/pixel_sampler.h").read_text()
+        body = body.split("BK_PIXEL_SAMPLER_SHADER(", 1)[1].strip().removesuffix(")")
+        text = text.replace("// ANYKVM_PIXEL_SAMPLER", body)
     return text.encode()
 
 
@@ -95,7 +122,8 @@ def current(source, entry="main"):
 
 def prepare(compiler=None, dry_run=False, allow_download=True):
     jobs = [(source, entry) for source in SOURCES
-            for entry in (("compareTiles", "prepareWork", "main", "selectEntropy", "prepareEntropy", "encodeMCUs", "indexSegments", "scanSegmentGroups", "addSegmentOffsets", "packJPEG") if source == JPEG_SOURCE else ("main", "inverseDCT", "packNV12") if source == JPEG_DECODE_SOURCE else ("main", "encodeTiles", "indexSegments", "packSegments") if source == PROGRESSIVE_SOURCE else ("main",))]
+            for entry in (("compareTiles", "prepareWork", "main", "selectEntropy", "prepareEntropy", "encodeMCUs", "indexSegments", "scanSegmentGroups", "addSegmentOffsets", "packJPEG") if source == JPEG_SOURCE else ("main", "inverseDCT", "packNV12") if source == JPEG_DECODE_SOURCE else ("main", "encodeTiles", "indexSegments", "packSegments", "encodeIndependent", "encodeIndependentSparse", "prepareUpgrade", "encodeUpgrade", "encodeUpgradeSparse") if source == PROGRESSIVE_SOURCE else ("main", "framePlan", "idlePlan", "selectTiles", "exportTiles", "exportPlanarTiles") if source == PROGRESSIVE_SURFACE_SOURCE else ("main", "framePlan", "idlePlan", "selectTiles", "exportTiles") if source == PROGRESSIVE_SURFACE_SOURCE.with_name("frame_surface_nv12.hlsl") else ("main",))]
+    prepare_progressive_variants(compiler, dry_run, allow_download)
     pending = [(source, entry) for source, entry in jobs if compiler is not None or not current(source, entry)]
     if not pending:
         return
@@ -130,6 +158,60 @@ def compile_shader(source, compiler, entry="main"):
                 "source_sha256": hashlib.sha256(shader_source(source)).hexdigest(),
                 "spirv_sha256": hashlib.sha256(output.read_bytes()).hexdigest()}
     output.with_suffix(".json").write_text(json.dumps(manifest, indent=2) + "\n")
+
+
+# Fixed RemoteFX variants share the HLSL implementation and descriptor ABI.
+PROGRESSIVE_NATIVE_ENTRIES = ("main", "encodeTiles", "indexSegments", "packSegments", None,
+                              "mainResident", "encodeIndependent", "encodeIndependentSparse",
+                              "prepareUpgrade", "encodeUpgrade", "encodeUpgradeSparse")
+
+def progressive_variants():
+    for reduce in range(2):
+        for quality, (pass_, bits) in enumerate(((0, 0), (1, 256), (2, 257), (2, 258))):
+            for index, entry in enumerate(PROGRESSIVE_NATIVE_ENTRIES):
+                if entry is None or (quality >= 2 and index in (0, 5)):
+                    continue
+                yield (PROGRESSIVE_SOURCE, entry, f"r{reduce}q{quality}_{entry}",
+                       {"BK_COEFFICIENT_TILED": 1, "BK_STAGE_PASS": pass_, "BK_QUALITY_STAGE": bits,
+                        "BK_PROGRESSIVE_REDUCE": reduce, "BK_RESIDENT_FLOAT": 1,
+                        "BK_TRANSFORM_INPUT": 0, "BK_FIRST_SEGMENT_BYTES": 16384})
+    for entry in ("main", "framePlan", "idlePlan", "selectTiles"):
+        yield (PROGRESSIVE_SURFACE_SOURCE, entry, "float_" + entry, {"BK_FRAME_FLOAT_PIXELS": 1})
+    yield (PROGRESSIVE_SURFACE_SOURCE, "framePlan", "float_direct_framePlan",
+           {"BK_FRAME_FLOAT_PIXELS": 1, "BK_SAMPLE_DIRECT": 1})
+
+
+def prepare_progressive_variants(compiler=None, dry_run=False, allow_download=True):
+    jobs = [job for job in progressive_variants() if job[0] in SOURCES]
+    pending = []
+    for source, entry, key, macros in jobs:
+        output = shader_output(source, key)
+        expanded = ("".join(f"#define {k} {v}\n" for k,v in macros.items()).encode() + shader_source(source))
+        try:
+            manifest = json.loads(output.with_suffix(".json").read_text())
+            valid = (manifest["source_sha256"] == hashlib.sha256(expanded).hexdigest()
+                     and manifest["spirv_sha256"] == hashlib.sha256(output.read_bytes()).hexdigest())
+        except (OSError, ValueError, KeyError):
+            valid = False
+        if compiler or not valid: pending.append((source, entry, key, expanded))
+    if not pending: return
+    if dry_run:
+        print(f"  Would generate {len(pending)} fixed Float CS SPIR-V variants.")
+        return
+    compiler = compiler or shutil.which("dxc") or shutil.which("glslangValidator") or shutil.which("glslang") or pinned_compiler(allow_download)
+    backend = "dxc" if Path(compiler).stem.lower() == "dxc" else "glslang"
+    options = compiler_options(backend)
+    entry_flag, output_flag = ("-E", "-Fo") if backend == "dxc" else ("-e", "-o")
+    with tempfile.TemporaryDirectory() as directory:
+        for source, entry, key, expanded in pending:
+            temporary = Path(directory) / source.name
+            temporary.write_bytes(expanded)
+            output = shader_output(source, key)
+            subprocess.run([compiler, *options, entry_flag, entry, output_flag, str(output), str(temporary)], check=True)
+            manifest = {"entry_point": entry, "compiler_backend": backend, "compiler_options": list(options),
+                        "source_sha256": hashlib.sha256(expanded).hexdigest(),
+                        "spirv_sha256": hashlib.sha256(output.read_bytes()).hexdigest()}
+            output.with_suffix(".json").write_text(json.dumps(manifest, indent=2) + "\n")
 
 
 def main():

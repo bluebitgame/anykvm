@@ -17,9 +17,12 @@ type Frame struct {
 	Codec         string // empty for decoded pixels/PCM; h264/hevc for Annex-B access units
 }
 type VideoOptions struct {
-	Rate                        framerate.Rate // Exact rate; takes precedence over the integer FPS fallback.
-	Width, Height, FPS, Bitrate int
-	Codec, Device               string
+	DisableLowLatencyRateControl bool           // Disable video encoder latency tuning; preserve streaming frame order.
+	Chroma444                    bool           // Native HEVC 4:4:4 (NVENC or libx265); never silently subsample.
+	FullRange                    bool           // Full-range RGB conversion, default limited-range BT.709.
+	Rate                         framerate.Rate // Exact rate; takes precedence over the integer FPS fallback.
+	Width, Height, FPS, Bitrate  int
+	Codec, Device                string
 }
 
 func (f *Frame) Release() {

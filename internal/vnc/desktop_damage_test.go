@@ -158,12 +158,12 @@ func TestDesktopDamageQueueCoalescing(t *testing.T) {
 		c.latest.release()
 		c.latest = nil
 	}
-	// Geometry change and large accumulated coverage also force full comparison.
+	// Full coverage remains a valid tile set; only geometry changes invalidate it.
 	old := frame(4, 5, image.Rect(0, 0, 192, 256))
 	c.offerFrame(old)
 	c.offerFrame(frame(5, 6, image.Rect(192, 0, 256, 256)))
-	if c.latest.damage.Valid {
-		t.Fatal("full-screen accumulation accepted")
+	if !c.latest.damage.Valid {
+		t.Fatal("full-screen accumulation lost validity")
 	}
 	c.latest.release()
 	c.latest = nil

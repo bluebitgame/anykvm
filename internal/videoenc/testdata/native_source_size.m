@@ -22,7 +22,7 @@ static void dimensions(const uint8_t *bytes, size_t count, int w, int h) {
 
 static void encode(int w, int h) {
  char error[512] = {0};
- bk_encoder *e = bk_encoder_open("videotoolbox", "", w, h, 30, 1, 24000, 0, 0, 0, error, sizeof(error));
+ bk_encoder *e = bk_encoder_open("videotoolbox", "", w, h, 30, 1, 24000, 0, 0, 0, NULL, error, sizeof(error));
  if (!e) { fprintf(stderr, "%s\n", error); abort(); }
  assert(e->transfer == NULL);
  CVPixelBufferRef source = NULL;

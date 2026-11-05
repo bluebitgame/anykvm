@@ -1,13 +1,15 @@
 package gamestream
 
 import (
-	"anykvm/internal/av1"
 	"errors"
 	"time"
 
+	"anykvm/internal/av1"
 	"anykvm/internal/bridge"
 	"anykvm/internal/capture"
+	"anykvm/internal/h26x"
 	"anykvm/internal/logging"
+	"anykvm/internal/videoclock"
 )
 
 // streamEncodedVideo forwards capture access units without decoding or re-encoding.
@@ -16,9 +18,10 @@ func (x *streamSession) streamEncodedVideo(first bridge.Frame, v *videoPacketize
 	if first.Width != x.options.Width || first.Height != x.options.Height {
 		logging.Infof("gamestream: source is %dx%d, client requested %dx%d; preserving encoded source (match client resolution if decoding fails)", first.Width, first.Height, x.options.Width, x.options.Height)
 	}
+	var chroma chromaGuard
 	current := first
 	framePacer := sourceFramePacer{fps: x.options.FPS}
-	countedCurrent := false
+	var countedCurrent, idr bool
 	waitingIDR := true
 	wantIDR := false
 	nativePending := false
@@ -58,9 +61,13 @@ func (x *streamSession) streamEncodedVideo(first bridge.Frame, v *videoPacketize
 	defer tick.Stop()
 	for {
 		if current.Data != nil {
+			if err := chroma.check(x.options, current.Data); err != nil {
+				return current, err
+			}
 			if !countedCurrent {
 				received++
-				if isRecoveryFrame(current.Data, current.Format) {
+				idr = isRecoveryFrameInfo(current.Data, current.Format, current.Buffer.Video())
+				if idr {
 					recoverySeen++
 				}
 				countedCurrent = true
@@ -79,7 +86,6 @@ func (x *streamSession) streamEncodedVideo(first bridge.Frame, v *videoPacketize
 			x.mu.Lock()
 			peer := x.videoPeer
 			x.mu.Unlock()
-			idr := isRecoveryFrame(current.Data, current.Format)
 			if peer == nil {
 				if allowed := x.server.cfg.OnVideoRestartAllowed; allowed != nil && !allowed() {
 					// The phone can already be mirroring when PLAY opens capture.
@@ -120,12 +126,7 @@ func (x *streamSession) streamEncodedVideo(first bridge.Frame, v *videoPacketize
 				if err != nil {
 					return current, err
 				}
-				batch, err := v.packBatch(current.Data, idr, timestamp, x.options.PacketSize, x.options.MinFEC)
-				if err != nil {
-					return current, err
-				}
-				err = v.pacer.send(x.ctx, x.server.videoSocket, peer, batch.packets)
-				batch.Release()
+				err = v.sendBlocks(x.ctx, x.server.videoSocket, peer, current.Data, idr, timestamp, x.options.PacketSize, x.options.MinFEC)
 				if err != nil {
 					return current, err
 				}
@@ -230,20 +231,7 @@ func (x *streamSession) streamEncodedVideo(first bridge.Frame, v *videoPacketize
 // Keep encoding and sender scheduling jitter out of the client's playback clock.
 // RTP timestamps wrap at 32 bits, including captures before epoch.
 func captureRTPTimestamp(capturedAt, epoch, fallback time.Time) uint32 {
-	if capturedAt.IsZero() {
-		capturedAt = fallback
-	}
-	elapsed := capturedAt.Sub(epoch)
-	// Split seconds before multiplication and round the fractional tick. This
-	// preserves NTSC intervals without overflow during long sessions.
-	ticks := int64(elapsed/time.Second) * 90000
-	fraction := int64(elapsed%time.Second) * 90000
-	if fraction >= 0 {
-		ticks += (fraction + int64(time.Second)/2) / int64(time.Second)
-	} else {
-		ticks += (fraction - int64(time.Second)/2) / int64(time.Second)
-	}
-	return uint32(ticks)
+	return videoclock.CaptureRTP(capturedAt, epoch, fallback)
 }
 
 func isRecoveryFrame(data []byte, format capture.VideoFormat) bool {
@@ -275,4 +263,15 @@ func isRecoveryFrame(data []byte, format capture.VideoFormat) bool {
 		}
 	}
 	return vps && sps && pps && irap
+}
+
+func isRecoveryFrameInfo(data []byte, format capture.VideoFormat, info *h26x.AccessUnit) bool {
+	codec := h26x.H264
+	if format == capture.FormatHEVC {
+		codec = h26x.HEVC
+	}
+	if (format == capture.FormatH264 || format == capture.FormatHEVC) && info.Matches(data, codec) {
+		return info.Recovery()
+	}
+	return isRecoveryFrame(data, format)
 }

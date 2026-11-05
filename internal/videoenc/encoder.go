@@ -18,6 +18,8 @@ import (
 var ErrUnavailable = errors.New("native hardware encoder unavailable")
 
 type Options struct {
+	H264444 bool // Native hardware High 4:4:4, 8-bit only.
+	HEVC444 bool // Native hardware Main444-8 only; no software or 4:2:0 fallback.
 	// Windows desktop output identity. Set distinguishes an exact zero LUID
 	// from unconstrained device/camera encoding. Value fields keep Options comparable.
 	WindowsAdapter WindowsAdapter
@@ -25,7 +27,7 @@ type Options struct {
 	// Vulkan select a device; screen capture always supplies an exact match.
 	DRMDeviceMajor, DRMDeviceMinor uint32
 	H264Profile                    string         // Native VideoToolbox: empty/constrained_baseline, baseline, main or high.
-	DisableLowLatencyRateControl   bool           // Native VideoToolbox H.264 only; zero keeps low-latency rate control enabled.
+	DisableLowLatencyRateControl   bool           // Disable encoder latency tuning; global disable takes precedence.
 	Rate                           framerate.Rate // Exact rate; takes precedence over the integer FPS fallback.
 	Width, Height, FPS, Bitrate    int            // bitrate in kbps; zero is allowed when OmitBitrate is true
 	OmitBitrate                    bool           // do not set a target bitrate; let the platform encoder choose
@@ -131,6 +133,18 @@ func New(o Options) (Encoder, error) {
 	}
 	if o.Codec != "h264" && o.Codec != "hevc" && o.Codec != "av1" {
 		return nil, fmt.Errorf("unsupported codec %q", o.Codec)
+	}
+	if o.H264444 {
+		if o.Codec != "h264" || o.HEVC444 {
+			return nil, fmt.Errorf("H264444 requires H.264 only")
+		}
+		return newHardwareH264444(o)
+	}
+	if o.HEVC444 {
+		if o.Codec != "hevc" {
+			return nil, fmt.Errorf("HEVC444 requires HEVC")
+		}
+		return newHardwareHEVC444(o)
 	}
 	return newPlatformEncoder(o)
 }

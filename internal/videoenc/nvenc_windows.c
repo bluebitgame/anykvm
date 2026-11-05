@@ -101,7 +101,7 @@ int bk_nvenc_supports(int codec) {
     int supported = 0;
     if (bk_nvenc_session(e, &options, error, sizeof(error)) < 0)
         goto done;
-    GUID wanted = codec == 1 ? NV_ENC_CODEC_HEVC_GUID : NV_ENC_CODEC_AV1_GUID;
+    GUID wanted = codec == 4 ? NV_ENC_CODEC_H264_GUID : (codec == 1 || codec == 3) ? NV_ENC_CODEC_HEVC_GUID : NV_ENC_CODEC_AV1_GUID;
     GUID guids[32];
     uint32_t count = 0;
     if (e->api.nvEncGetEncodeGUIDs(e->session, guids, 32, &count) != NV_ENC_SUCCESS || count > 32)
@@ -114,9 +114,16 @@ int bk_nvenc_supports(int codec) {
         if (e->api.nvEncGetInputFormats(e->session, wanted, formats, 64, &n) != NV_ENC_SUCCESS || n > 64)
             break;
         for (uint32_t j = 0; j < n; j++)
-            if (formats[j] == NV_ENC_BUFFER_FORMAT_NV12)
+            if (formats[j] == (codec >= 3 ? NV_ENC_BUFFER_FORMAT_ARGB : NV_ENC_BUFFER_FORMAT_NV12))
                 supported = 1;
         break;
+    }
+    if (supported && codec >= 3) {
+        NV_ENC_CAPS_PARAM caps = {0};
+        caps.version = NV_ENC_CAPS_PARAM_VER;
+        caps.capsToQuery = NV_ENC_CAPS_SUPPORT_YUV444_ENCODE;
+        int value = 0;
+        supported = e->api.nvEncGetEncodeCaps(e->session, wanted, &caps, &value) == NV_ENC_SUCCESS && value;
     }
 done:
     bk_nvenc_close(e);
@@ -131,21 +138,54 @@ static void *bk_nvenc_open(const bk_vendor_options *o, char *error, size_t capac
     }
     e->options = *o;
     HRESULT hr;
-    if (bk_nvenc_session(e, o, error, capacity) < 0) goto failed;
-    GUID codec = o->codec == 2 ? NV_ENC_CODEC_AV1_GUID : o->codec == 1 ? NV_ENC_CODEC_HEVC_GUID : NV_ENC_CODEC_H264_GUID;
+    if (bk_nvenc_session(e, o, error, capacity) < 0)
+        goto failed;
+    GUID codec = o->codec == 2                      ? NV_ENC_CODEC_AV1_GUID
+                 : (o->codec == 1 || o->codec == 3) ? NV_ENC_CODEC_HEVC_GUID
+                                                    : NV_ENC_CODEC_H264_GUID;
+    if (o->codec >= 3) {
+        NV_ENC_CAPS_PARAM caps = {0};
+        caps.version = NV_ENC_CAPS_PARAM_VER;
+        caps.capsToQuery = NV_ENC_CAPS_SUPPORT_YUV444_ENCODE;
+        int supported = 0;
+        NV_TRY(e->api.nvEncGetEncodeCaps(e->session, codec, &caps, &supported));
+        if (!supported) {
+            snprintf(error, capacity, "NVIDIA hardware does not support 444");
+            goto failed;
+        }
+        NV_ENC_BUFFER_FORMAT formats[64];
+        uint32_t count = 0;
+        int found = 0;
+        NV_TRY(e->api.nvEncGetInputFormats(e->session, codec, formats, 64, &count));
+        if (count > 64)
+            goto failed;
+        for (uint32_t i = 0; i < count; i++)
+            if (formats[i] == NV_ENC_BUFFER_FORMAT_ARGB)
+                found = 1;
+        if (!found) {
+            snprintf(error, capacity, "NVIDIA 444 requires BGRA input support");
+            goto failed;
+        }
+    }
     NV_ENC_PRESET_CONFIG preset = {0};
     preset.version = NV_ENC_PRESET_CONFIG_VER;
     preset.presetCfg.version = NV_ENC_CONFIG_VER;
+    NV_ENC_TUNING_INFO tuning = o->low_latency ? NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY : NV_ENC_TUNING_INFO_HIGH_QUALITY;
     NV_TRY(e->api.nvEncGetEncodePresetConfigEx(e->session, codec, NV_ENC_PRESET_P1_GUID,
-                                               NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, &preset));
+                                               tuning, &preset));
     NV_ENC_CONFIG config = preset.presetCfg;
     config.version = NV_ENC_CONFIG_VER;
     config.gopLength = (uint32_t)(((uint64_t)o->num * 2 + o->den - 1) / o->den);
     config.frameIntervalP = 1;
     config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
     config.rcParams.averageBitRate = config.rcParams.maxBitRate = (uint32_t)o->bitrate * 1000;
-    config.rcParams.vbvBufferSize = (uint32_t)(((uint64_t)o->bitrate * 1000 * o->den + o->num - 1) / o->num);
-    config.rcParams.vbvInitialDelay = config.rcParams.vbvBufferSize;
+    if (o->low_latency) {
+        config.rcParams.vbvBufferSize = (uint32_t)(((uint64_t)o->bitrate * 1000 * o->den + o->num - 1) / o->num);
+        config.rcParams.vbvInitialDelay = config.rcParams.vbvBufferSize;
+    } else {
+        // Let the ordinary rate-control preset choose its VBV size.
+        config.rcParams.vbvBufferSize = config.rcParams.vbvInitialDelay = 0;
+    }
     config.rcParams.enableLookahead = 0;
     config.rcParams.lookaheadDepth = 0;
     config.rcParams.zeroReorderDelay = 1;
@@ -157,16 +197,36 @@ static void *bk_nvenc_open(const bk_vendor_options *o, char *error, size_t capac
         config.encodeCodecConfig.av1Config.outputAnnexBFormat = 0;
         config.encodeCodecConfig.av1Config.idrPeriod = config.gopLength;
         config.encodeCodecConfig.av1Config.chromaFormatIDC = 1;
-    } else if (o->codec == 1) {
-        config.profileGUID = NV_ENC_HEVC_PROFILE_MAIN_GUID;
+    } else if (o->codec == 1 || o->codec == 3) {
+        config.profileGUID = o->codec == 3 ? NV_ENC_HEVC_PROFILE_FREXT_GUID : NV_ENC_HEVC_PROFILE_MAIN_GUID;
         config.encodeCodecConfig.hevcConfig.repeatSPSPPS = 1;
         config.encodeCodecConfig.hevcConfig.idrPeriod = config.gopLength;
-        config.encodeCodecConfig.hevcConfig.chromaFormatIDC = 1;
+        config.encodeCodecConfig.hevcConfig.chromaFormatIDC = o->codec == 3 ? 3 : 1;
+        if (o->codec >= 3) {
+            NV_ENC_CONFIG_HEVC_VUI_PARAMETERS *vui = &config.encodeCodecConfig.hevcConfig.hevcVUIParameters;
+            vui->videoSignalTypePresentFlag = 1;
+            vui->videoFormat = 5;
+            vui->videoFullRangeFlag = 1;
+            vui->colourDescriptionPresentFlag = 1;
+            vui->colourPrimaries = (NV_ENC_VUI_COLOR_PRIMARIES)1;
+            vui->transferCharacteristics = (NV_ENC_VUI_TRANSFER_CHARACTERISTIC)13;
+            vui->colourMatrix = (NV_ENC_VUI_MATRIX_COEFFS)1;
+        }
     } else {
-        config.profileGUID = NV_ENC_H264_PROFILE_BASELINE_GUID;
+        config.profileGUID = o->codec == 4 ? NV_ENC_H264_PROFILE_HIGH_444_GUID : NV_ENC_H264_PROFILE_BASELINE_GUID;
         config.encodeCodecConfig.h264Config.repeatSPSPPS = 1;
         config.encodeCodecConfig.h264Config.idrPeriod = config.gopLength;
-        config.encodeCodecConfig.h264Config.chromaFormatIDC = 1;
+        config.encodeCodecConfig.h264Config.chromaFormatIDC = o->codec == 4 ? 3 : 1;
+        if (o->codec == 4) {
+            NV_ENC_CONFIG_H264_VUI_PARAMETERS *vui = &config.encodeCodecConfig.h264Config.h264VUIParameters;
+            vui->videoSignalTypePresentFlag = 1;
+            vui->videoFormat = 5;
+            vui->videoFullRangeFlag = 1;
+            vui->colourDescriptionPresentFlag = 1;
+            vui->colourPrimaries = (NV_ENC_VUI_COLOR_PRIMARIES)1;
+            vui->transferCharacteristics = (NV_ENC_VUI_TRANSFER_CHARACTERISTIC)13;
+            vui->colourMatrix = (NV_ENC_VUI_MATRIX_COEFFS)1;
+        }
     }
     NV_ENC_INITIALIZE_PARAMS init = {0};
     init.version = NV_ENC_INITIALIZE_PARAMS_VER;
@@ -178,17 +238,17 @@ static void *bk_nvenc_open(const bk_vendor_options *o, char *error, size_t capac
     init.frameRateDen = o->den;
     init.enablePTD = 1;
     init.enableEncodeAsync = 0;
-    init.tuningInfo = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
+    init.tuningInfo = tuning;
     init.encodeConfig = &config;
     NV_TRY(e->api.nvEncInitializeEncoder(e->session, &init));
     D3D11_TEXTURE2D_DESC desc = {0};
     desc.Width = o->width;
     desc.Height = o->height;
     desc.MipLevels = desc.ArraySize = 1;
-    desc.Format = DXGI_FORMAT_NV12;
+    desc.Format = o->codec >= 3 ? DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_NV12;
     desc.SampleDesc.Count = 1;
     desc.Usage = D3D11_USAGE_DEFAULT;
-    desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+    desc.BindFlags = o->codec >= 3 ? 0 : D3D11_BIND_RENDER_TARGET;
     hr = ID3D11Device_CreateTexture2D(e->device, &desc, NULL, &e->texture);
     if (FAILED(hr)) {
         snprintf(error, capacity, "NVIDIA NV12 texture failed: 0x%08lx", (unsigned long)hr);
@@ -200,7 +260,7 @@ static void *bk_nvenc_open(const bk_vendor_options *o, char *error, size_t capac
     resource.resourceToRegister = e->texture;
     resource.width = o->width;
     resource.height = o->height;
-    resource.bufferFormat = NV_ENC_BUFFER_FORMAT_NV12;
+    resource.bufferFormat = o->codec >= 3 ? NV_ENC_BUFFER_FORMAT_ARGB : NV_ENC_BUFFER_FORMAT_NV12;
     resource.bufferUsage = NV_ENC_INPUT_IMAGE;
     NV_TRY(e->api.nvEncRegisterResource(e->session, &resource));
     e->resource = resource.registeredResource;
@@ -269,14 +329,17 @@ failed:
 static int bk_nvenc_encode(void *opaque, const uint8_t *input, int force, uint8_t **output, size_t *size, char *error,
                            size_t capacity) {
     bk_nvenc *e = opaque;
-    ID3D11DeviceContext_UpdateSubresource(e->context, (ID3D11Resource *)e->texture, 0, NULL, input, e->options.width,
-                                          0);
+    ID3D11DeviceContext_UpdateSubresource(e->context, (ID3D11Resource *)e->texture, 0, NULL, input,
+                                          e->options.width * (e->options.codec >= 3 ? 4 : 1), 0);
     return bk_nvenc_encode_current(e, force, output, size, error, capacity);
 }
 
 static int bk_nvenc_encode_texture(void *opaque, uintptr_t handle, int rotation, int force, uint8_t **output,
                                    size_t *size, char *error, size_t capacity) {
     bk_nvenc *e = opaque;
+    // The existing D3D converter produces NV12. Never silently subsample 444.
+    if (e->options.codec >= 3)
+        return 1;
     bk_vendor_phase(&e->options, "D3D11 texture conversion");
     int status = bk_d3d_convert(&e->converter, e->device, e->context, e->texture, &e->options, handle, rotation, error,
                                 capacity);

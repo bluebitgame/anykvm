@@ -6,7 +6,12 @@ import (
 	"fmt"
 	"log"
 	"sync/atomic"
+	"time"
 )
+
+// StatsInterval is the reporting window for periodic capture and RDP diagnostics.
+// It does not control protocol probes, pacing, or timeout deadlines.
+const StatsInterval = 30 * time.Second
 
 var verbosity atomic.Int32
 

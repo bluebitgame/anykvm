@@ -8,7 +8,6 @@ import "C"
 
 import (
 	"fmt"
-	"strings"
 	"unsafe"
 )
 
@@ -20,7 +19,9 @@ func ListVideoModes(device string) ([]VideoMode, error) {
 }
 
 func queryWindowsVideoModes(device string) ([]VideoMode, error) {
-	if strings.TrimSpace(device) == "" || IsScreenDevice(device) {
+	// An empty selector means the first Media Foundation video input, as it
+	// does when opening capture. Only desktop selectors lack camera modes.
+	if IsScreenDevice(device) {
 		return nil, fmt.Errorf("capture modes require a local video input device")
 	}
 	name := C.CString(device)

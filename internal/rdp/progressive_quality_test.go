@@ -45,7 +45,7 @@ func assertProgressiveQualityWire(t *testing.T, packet []byte, stage int) {
 }
 
 func TestProgressiveOfficialThreeStages(t *testing.T) {
-	for _, backend := range []string{"go", "native-scalar", "native-sse2", "native-avx2"} {
+	for _, backend := range []string{"go", "native-scalar", "native-sse2", "native-ssse3", "native-sse41", "native-sse42", "native-avx2", "native-avx512"} {
 		t.Run(backend, func(t *testing.T) {
 			e := &progressiveEncoder{first: true, quantization: 6, refineBits: 2, required: true}
 			defer e.close()
@@ -98,10 +98,60 @@ func TestProgressiveOfficialThreeStages(t *testing.T) {
 	}
 }
 
+func TestProgressiveDirectCompletion(t *testing.T) {
+	for _, backend := range []string{"go", "native-scalar", "native-sse2", "native-ssse3", "native-sse41", "native-sse42", "native-avx2", "native-avx512"} {
+		t.Run(backend, func(t *testing.T) {
+			e := &progressiveEncoder{first: true, quantization: 6, refineBits: 2, required: true}
+			defer e.close()
+			if backend != "go" {
+				var err error
+				e.native, err = newNativeProgressive(backend, 6)
+				if errors.Is(err, errProgressiveSIMDUnavailable) || errors.Is(err, errProgressiveNativeUnavailable) {
+					t.Skip(err)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			rects := []bitmapRect{{0, 0, 64, 64}}
+			pixels := progressivePixels(64, 64, "noise")
+			if _, err := e.encode(pixels, 64, 64, rects, 1); err != nil {
+				t.Fatal(err)
+			}
+			packet, err := e.prepareUpgradePass(rects, 2, progressiveUpgradeDirect100)
+			if err != nil || !e.pending[0] || e.tileStage(0) != 1 {
+				t.Fatal("preparing direct completion changed the committed precision", err)
+			}
+			want := encodeProgressivePass(nil, 64, 64, rects, 2, false, 6, progressiveBGRA, progressiveUpgradeDirect100, true, e.coefficients)
+			if !bytes.Equal(packet, want) {
+				t.Fatal("direct completion differs from the Go reference")
+			}
+			assertProgressiveQualityWire(t, packet, 2)
+			packets, err := e.finishUpgrades(rects, 2)
+			if err != nil || len(packets) != 1 || !bytes.Equal(packets[0], packet) || e.pending[0] || e.stages[0] != 0 {
+				t.Fatal("FIRST did not finish in one committed UPGRADE", err)
+			}
+			if _, err := e.encode(pixels, 64, 64, rects, 3); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.upgrade(rects, 4); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.prepareUpgradePass(rects, 5, progressiveUpgradeDirect100); err == nil || e.tileStage(0) != 2 {
+				t.Fatal("direct completion accepted a 75% reference")
+			}
+			packets, err = e.finishUpgrades(rects, 5)
+			if err != nil || len(packets) != 1 || e.pending[0] {
+				t.Fatal("75% tile did not retain its ordinary final upgrade", err)
+			}
+		})
+	}
+}
+
 func TestProgressiveOfficialGPUStages(t *testing.T) {
 	gpu := &progressiveEncoder{native: &gpuProgressiveCodec{compute: startShader(t, shaderExecutable(t)), quantization: 6}, required: true, first: true, quantization: 6, refineBits: 2}
 	defer gpu.close()
-	oracle := &progressiveEncoder{first: true, quantization: 6, refineBits: 2}
+	oracle := &progressiveEncoder{native: &gpuProgressiveCodec{compute: &floatEntropyReference{startShader(t, shaderExecutable(t)).(*shaderCompute)}, quantization: 6}, required: true, first: true, quantization: 6, refineBits: 2}
 	defer oracle.close()
 	pixels := progressivePixels(64, 64, "noise")
 	rects := []bitmapRect{{0, 0, 64, 64}}

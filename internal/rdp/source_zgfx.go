@@ -39,6 +39,12 @@ func zgfxToken(b *liteBits) (liteToken, int, error) {
 	return liteToken{}, 0, errProtocol
 }
 func (d *zgfxDecoder) segment(p []byte) ([]byte, error) {
+	return d.appendSegment(nil, p)
+}
+
+// Multipart segments append directly to their final buffer. A single raw
+// segment borrows its immutable packet; the history always owns its bytes.
+func (d *zgfxDecoder) appendSegment(out, p []byte) ([]byte, error) {
 	if len(p) < 1 || len(p) > 66536 || p[0]&15 != 4 {
 		return nil, fmt.Errorf("invalid RDP ZGFX segment")
 	}
@@ -47,7 +53,7 @@ func (d *zgfxDecoder) segment(p []byte) ([]byte, error) {
 	}
 	compressed := p[0]&0x20 != 0
 	p = p[1:]
-	var out []byte
+	start := len(out)
 	if !compressed {
 		if len(p) > 65535 {
 			return nil, errProtocol
@@ -55,7 +61,10 @@ func (d *zgfxDecoder) segment(p []byte) ([]byte, error) {
 		for _, v := range p {
 			d.record(v)
 		}
-		return append([]byte(nil), p...), nil
+		if out == nil {
+			return p, nil
+		}
+		return append(out, p...), nil
 	}
 	if len(p) == 0 || p[len(p)-1] > 7 {
 		return nil, errProtocol
@@ -70,7 +79,7 @@ func (d *zgfxDecoder) segment(p []byte) ([]byte, error) {
 			return nil, e
 		}
 		if token.literal {
-			if len(out) >= 65535 {
+			if len(out)-start >= 65535 {
 				return nil, errProtocol
 			}
 			out = append(out, byte(value))
@@ -83,7 +92,7 @@ func (d *zgfxDecoder) segment(p []byte) ([]byte, error) {
 				return nil, e
 			}
 			bits.pos = (bits.pos + 7) &^ 7
-			if n > 65535-len(out) || bits.pos > bits.end || n*8 > bits.end-bits.pos {
+			if n > 65535-(len(out)-start) || bits.pos > bits.end || n*8 > bits.end-bits.pos {
 				return nil, errProtocol
 			}
 			for _, v := range bits.data[bits.pos/8 : bits.pos/8+n] {
@@ -122,7 +131,7 @@ func (d *zgfxDecoder) segment(p []byte) ([]byte, error) {
 				}
 			}
 		}
-		if count > 65535-len(out) {
+		if count > 65535-(len(out)-start) {
 			return nil, errProtocol
 		}
 		for i := 0; i < count; i++ {
@@ -158,14 +167,14 @@ func (d *zgfxDecoder) decode(p []byte) ([]byte, error) {
 		if n < 1 || n > len(p) {
 			return nil, errProtocol
 		}
-		part, e := d.segment(p[:n])
+		next, e := d.appendSegment(out, p[:n])
 		if e != nil {
 			return nil, e
 		}
-		if len(part) > total-len(out) {
+		if len(next) > total {
 			return nil, errProtocol
 		}
-		out = append(out, part...)
+		out = next
 		p = p[n:]
 	}
 	if len(p) != 0 || len(out) != total {

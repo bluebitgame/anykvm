@@ -11,6 +11,7 @@ import "C"
 
 import (
 	"anykvm/internal/av1"
+	"anykvm/internal/framebuf"
 	"fmt"
 	"runtime"
 	"sync"
@@ -41,7 +42,11 @@ func openMediaFoundation(o Options, hardware bool) (Encoder, error) {
 	}
 	rate := o.Rate.Or(o.FPS)
 	var msg [512]C.char
-	ptr := C.bk_mf_open(C.int(o.Width), C.int(o.Height), C.int(rate.Num), C.int(rate.Den), C.int(o.Bitrate), codec, useHardware, &msg[0], C.size_t(len(msg)))
+	lowLatency := C.int(0)
+	if o.lowLatencyEnabled() {
+		lowLatency = 1
+	}
+	ptr := C.bk_mf_open(C.int(o.Width), C.int(o.Height), C.int(rate.Num), C.int(rate.Den), C.int(o.Bitrate), codec, useHardware, lowLatency, &msg[0], C.size_t(len(msg)))
 	if ptr == nil {
 		return nil, fmt.Errorf("Media Foundation: %s", C.GoString(&msg[0]))
 	}
@@ -51,7 +56,7 @@ func openMediaFoundation(o Options, hardware bool) (Encoder, error) {
 	var size, headerSize C.size_t
 	probe := C.bk_mf_probe(ptr, &size)
 	header := C.bk_mf_header(ptr, &headerSize)
-	packet, err := mediaFoundationPacket(C.GoBytes(unsafe.Pointer(probe), C.int(size)), C.GoBytes(unsafe.Pointer(header), C.int(headerSize)), o.Codec)
+	packet, err := mediaFoundationPacket(unsafe.Slice((*byte)(unsafe.Pointer(probe)), int(size)), unsafe.Slice((*byte)(unsafe.Pointer(header)), int(headerSize)), o.Codec)
 	if err == nil && !mediaFoundationRecovery(packet, o.Codec) {
 		err = fmt.Errorf("encoder did not produce a recovery frame")
 	}
@@ -69,7 +74,7 @@ func openMediaFoundation(o Options, hardware bool) (Encoder, error) {
 
 func (e *mediaFoundationEncoder) Name() string { return e.name }
 
-func (e *mediaFoundationEncoder) Encode(nv12 []byte, forceIDR bool) ([]byte, error) {
+func (e *mediaFoundationEncoder) EncodeOwned(nv12 []byte, forceIDR bool) (*framebuf.Buffer, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.ptr == nil {
@@ -91,25 +96,31 @@ func (e *mediaFoundationEncoder) Encode(nv12 []byte, forceIDR bool) ([]byte, err
 	result := C.bk_mf_encode(e.ptr, (*C.uint8_t)(unsafe.Pointer(&nv12[0])), C.size_t(len(nv12)), force, &output, &size, &msg[0], C.size_t(len(msg)))
 	runtime.KeepAlive(nv12)
 	if result < 0 {
+		C.free(unsafe.Pointer(output))
 		e.failed = fmt.Errorf("%s: %s", e.name, C.GoString(&msg[0]))
 		return nil, e.failed
 	}
-	defer C.free(unsafe.Pointer(output))
 	if output == nil || size == 0 || size > 32*1024*1024 {
+		C.free(unsafe.Pointer(output))
 		e.failed = fmt.Errorf("%s: invalid output size %d", e.name, size)
 		return nil, e.failed
 	}
 	return e.packet(output, size, force != 0)
 }
 
-func (e *mediaFoundationEncoder) packet(output *C.uint8_t, size C.size_t, force bool) ([]byte, error) {
+func (e *mediaFoundationEncoder) packet(output *C.uint8_t, size C.size_t, force bool) (*framebuf.Buffer, error) {
+	defer func() { C.free(unsafe.Pointer(output)) }()
+	if output == nil || size == 0 || size > 32*1024*1024 {
+		return nil, fmt.Errorf("invalid native video output size")
+	}
+
 	var headerSize C.size_t
 	header := C.bk_mf_header(e.ptr, &headerSize)
-	parameters := C.GoBytes(unsafe.Pointer(header), C.int(headerSize))
+	parameters := unsafe.Slice((*byte)(unsafe.Pointer(header)), int(headerSize))
 	if len(parameters) == 0 {
 		parameters = e.header
 	}
-	data, err := mediaFoundationPacket(C.GoBytes(unsafe.Pointer(output), C.int(size)), parameters, e.options.Codec)
+	data, err := mediaFoundationPacketView(unsafe.Slice((*byte)(unsafe.Pointer(output)), int(size)), parameters, e.options.Codec)
 	if err == nil && force {
 		if !mediaFoundationRecovery(data, e.options.Codec) {
 			err = fmt.Errorf("%s: encoder did not honor the recovery-frame request", e.name)
@@ -123,7 +134,12 @@ func (e *mediaFoundationEncoder) packet(output *C.uint8_t, size C.size_t, force 
 		e.header = header
 	}
 	e.first = false
-	return data, nil
+	if len(data) > 0 && unsafe.Pointer(unsafe.SliceData(data)) == unsafe.Pointer(output) {
+		buffer := framebuf.NewMalloc(unsafe.Pointer(output), int(size))
+		output = nil
+		return buffer, nil
+	}
+	return framebuf.New(data, nil), nil
 }
 
 func mediaFoundationRecovery(data []byte, codec string) bool {
@@ -157,7 +173,7 @@ func (e *mediaFoundationEncoder) Close() {
 	}
 }
 
-func (e *mediaFoundationEncoder) EncodeMediaFoundationSample(sample unsafe.Pointer, key bool) ([]byte, bool, error) {
+func (e *mediaFoundationEncoder) EncodeMediaFoundationSampleOwned(sample unsafe.Pointer, key bool) (*framebuf.Buffer, bool, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.sampleUnavailable {
@@ -178,18 +194,45 @@ func (e *mediaFoundationEncoder) EncodeMediaFoundationSample(sample unsafe.Point
 	}
 	result := C.bk_mf_encode_sample(e.ptr, sample, force, &output, &size, &msg[0], 512)
 	if result > 0 {
+		C.free(unsafe.Pointer(output))
 		e.sampleUnavailable = true
 		return nil, false, nil
 	}
 	if result < 0 {
+		C.free(unsafe.Pointer(output))
 		e.failed = fmt.Errorf("%s borrowed sample: %s", e.name, C.GoString(&msg[0]))
 		return nil, true, e.failed
 	}
-	defer C.free(unsafe.Pointer(output))
 	if output == nil || size == 0 || size > 32*1024*1024 {
+		C.free(unsafe.Pointer(output))
 		e.failed = fmt.Errorf("invalid borrowed-sample output")
 		return nil, true, e.failed
 	}
 	data, err := e.packet(output, size, force != 0)
 	return data, true, err
+}
+
+func (e *mediaFoundationEncoder) Encode(pixels []byte, key bool) ([]byte, error) {
+	b, err := e.EncodeOwned(pixels, key)
+	if err != nil {
+		return nil, err
+	}
+	defer b.Release()
+	return append([]byte(nil), b.Bytes()...), nil
+}
+
+func (e *mediaFoundationEncoder) EncodeMediaFoundationSample(sample unsafe.Pointer, key bool) ([]byte, bool, error) {
+	b, handled, err := e.EncodeMediaFoundationSampleOwned(sample, key)
+	if err != nil || !handled {
+		return nil, handled, err
+	}
+	defer b.Release()
+	return append([]byte(nil), b.Bytes()...), true, nil
+}
+func (e *mediaFoundationEncoder) EncodePixelsOwned(data []byte, w, h int, format string, key bool) (*framebuf.Buffer, error) {
+	pixels, err := pixelsNV12(data, w, h, format, e.options.Width, e.options.Height)
+	if err != nil {
+		return nil, err
+	}
+	return e.EncodeOwned(pixels, key)
 }

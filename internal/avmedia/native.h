@@ -5,6 +5,7 @@
 typedef struct bm_session bm_session;
 typedef struct bm_media bm_media;
 bm_media *bm_media_alloc(void);
+void bm_media_set_http(bm_media*,uintptr_t);
 int bm_media_available(void);
 int bm_has_encoder(const char *);
 int bm_media_open(bm_media*,const char*,char*,size_t);
@@ -27,4 +28,5 @@ void bm_source_rate(bm_session*,int*,int*);
 void bm_interrupt(bm_session*);
 void bm_close(bm_session*);
 char *bm_devices(const char *format);
+bm_session *bm_video_encoder(const char *name,const char *device,int w,int h,int fps_num,int fps_den,int bitrate,int chroma444,int full_range,int low_latency,char *err,size_t len);
 #endif

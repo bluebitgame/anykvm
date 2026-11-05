@@ -1,6 +1,7 @@
 package rdp
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -109,5 +110,82 @@ func TestFrameWindowReleasesOldCaptureBeforeAck(t *testing.T) {
 	}
 	if <-freed != 3 {
 		t.Fatal("latest snapshot lost its owner")
+	}
+}
+
+// The full window consists of unwritten GPU work. Replacing captures must
+// remain possible while that work is blocked; an empty result releases its
+// reservation without a client ACK, and must wake the waiting owner itself.
+func TestFrameWindowSelectsCaptureWhileGPUBlocked(t *testing.T) {
+	c := &client{done: make(chan struct{}), frames: make(chan bridge.Frame, 1), ack: make(chan struct{}, 1)}
+	c.nextGraphicsFrame()
+	empty := c.nextGraphicsFrame()
+	var q progressiveFlights
+	gate := make(chan struct{})
+	entered := make(chan struct{})
+	q.start(func() error {
+		close(entered)
+		<-gate
+		c.ackMu.Lock()
+		delete(c.pendingFrames, empty)
+		c.ackMu.Unlock()
+		return nil
+	}, nil)
+	<-entered
+	defer q.close()
+	defer close(c.done)
+	freed := make(chan byte, 4)
+	frame := func(id byte) bridge.Frame {
+		data := []byte{id}
+		return bridge.Frame{Data: data, Buffer: framebuf.New(data, func() { freed <- id })}
+	}
+	result := make(chan bridge.Frame, 1)
+	failure := make(chan error, 1)
+	go func() {
+		f, _, err := c.waitCaptureWindowFlights(frame(1), &q)
+		if err != nil {
+			failure <- err
+			return
+		}
+		result <- f
+	}()
+	// These are received and released before the GPU result is ready.
+	for id := byte(2); id <= 3; id++ {
+		c.frames <- frame(id)
+		select {
+		case old := <-freed:
+			if old != id-1 {
+				t.Errorf("released capture %d, want %d", old, id-1)
+			}
+		case <-time.After(time.Second):
+			close(gate)
+			t.Fatal("GPU completion pinned the previous capture")
+		}
+	}
+	close(gate)
+	select {
+	case f := <-result:
+		if f.Data[0] != 3 {
+			t.Error("resumed with stale capture")
+		}
+		f.Release()
+	case err := <-failure:
+		t.Fatal(err)
+	case <-time.After(time.Second):
+		t.Fatal("NONE completion waited for a client ACK")
+	}
+}
+
+func TestFrameWindowPropagatesGPUFailure(t *testing.T) {
+	c := &client{done: make(chan struct{}), frames: make(chan bridge.Frame), ack: make(chan struct{}, 1)}
+	c.nextGraphicsFrame()
+	c.nextGraphicsFrame()
+	var q progressiveFlights
+	defer q.close()
+	failed := errors.New("GPU completion failed")
+	q.start(func() error { return failed }, nil)
+	_, _, err := c.waitCaptureWindowFlights(bridge.Frame{}, &q)
+	if !errors.Is(err, failed) {
+		t.Fatalf("lost GPU failure: %v", err)
 	}
 }

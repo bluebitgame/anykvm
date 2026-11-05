@@ -41,10 +41,10 @@ int main(){
  // Dirty data outside candidate tiles must neither be sampled nor overwrite
  // the resident baseline. Only the sparse group mapping may pick screen tiles.
  source[1]=7;source[65*193+65]=9;source[130*193+192]=11;
- candidates({5});if(samples!=4096||flags[5]!=1||previous[65*193+65]!=9||previous[1]!=0||previous.back()!=0)return 1;
- candidates({11});if(samples!=4099||flags[11]!=1||previous.back()!=11)return 2;
+ candidates({5});if(samples!=4096||(flags[5]&1)!=1||previous[65*193+65]!=9||previous[1]!=0||previous.back()!=0)return 1;
+ candidates({11});if(samples!=4099||(flags[11]&1)!=1||previous.back()!=11)return 2;
  samples=0;candidates({});if(samples!=0||previous[1]!=0)return 3;
- candidates({5,11});if(samples!=4099||flags[5]!=0||flags[11]!=0)return 4;
+ candidates({5,11});if(samples!=4099||(flags[5]&1)!=0||(flags[11]&1)!=0)return 4;
  for(uint i=0;i<flags.size();i++)if(i!=5&&i!=11&&flags[i]!=77)return 5;
  return 0;
 }

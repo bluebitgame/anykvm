@@ -13,7 +13,6 @@ import (
 
 	"anykvm/internal/airplay"
 	"anykvm/internal/avmedia"
-	"anykvm/internal/awdl"
 	"anykvm/internal/bridge"
 	"anykvm/internal/capture"
 	"anykvm/internal/discovery"
@@ -35,6 +34,11 @@ const (
 )
 
 func runConfiguredApplication(opts *serverOptions, configPath string, cfg Config) {
+	tlsconfig.SetRequireTLS13(cfg.ForceTLS13)
+	configureLocalEncoding(cfg)
+	capture.SetVirtualDisplayReuse(cfg.ReuseVirtualDisplay)
+	capture.SetReduceTransparency(cfg.ReduceTransparency)
+	defer capture.SetReduceTransparency(false)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	discovery.StartConfigDeviceDiscovery()
@@ -58,8 +62,10 @@ func runConfiguredApplication(opts *serverOptions, configPath string, cfg Config
 	}
 
 	log.Printf("AnyKVM: JPEG backend %s", jpegcodec.Backend())
-	if err := jpegcodec.PrepareD3D11Shaders(); err != nil {
-		log.Fatalf("AnyKVM: prepare D3D11 JPEG shaders: %v", err)
+	if cfg.GPUJPEGEncoding {
+		if err := jpegcodec.PrepareD3D11Shaders(); err != nil {
+			log.Fatalf("AnyKVM: prepare D3D11 JPEG shaders: %v", err)
+		}
 	}
 	log.Printf("AnyKVM: pixel operations %s (dirty blocks=%dx%d)", pixelops.Backend(), pixelops.BlockSize, pixelops.BlockSize)
 	if !avmedia.Enabled {
@@ -107,12 +113,6 @@ func runConfiguredApplication(opts *serverOptions, configPath string, cfg Config
 	b.SetWebBitrate(cfg.Web.Bitrate)
 	b.SetWebJPEGQuality(cfg.Web.JPEGQuality)
 	b.SetVNCBitrate(cfg.VNC.Bitrate)
-	b.SetRDPEncoderBufferFrames(cfg.RDP.BufferFrames)
-	if cfg.DisableAWDL {
-		guard := awdl.New()
-		b.SetClientActivityHandler(guard.SetActive)
-		defer guard.Close()
-	}
 
 	var gsSrv *gamestream.Server
 	if cfg.GameStream.Addr != "" {
@@ -121,6 +121,7 @@ func runConfiguredApplication(opts *serverOptions, configPath string, cfg Config
 			log.Fatalf("GameStream config: %v", err)
 		}
 		gsCfg.SupportsHEVC = b.SupportsGameStreamHEVC
+		gsCfg.Supports444 = b.SupportsGameStream444
 		gsCfg.SupportsAV1 = b.SupportsGameStreamAV1
 		gsCfg.OnVideoRestart = b.RestartGameStreamVideo
 		gsCfg.OnVideoKeyframe = b.RequestGameStreamKeyframe
@@ -184,21 +185,23 @@ func runConfiguredApplication(opts *serverOptions, configPath string, cfg Config
 		if err != nil {
 			log.Fatalf("RDP TLS certificate: %v", err)
 		}
+		allowedCodecs := cfg.RDP.Codecs.options(cfg.YUV444)
 		rdpSrv, err = rdp.NewServer(rdp.Config{
 			DriveRedirection: cfg.RDP.Drive,
 			Addr:             cfg.RDP.Addr, Username: cfg.RDP.Username, Password: cfg.RDP.Password,
 			TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}},
-			Bitrate:   cfg.RDP.Bitrate, AllowedCodecs: &cfg.RDP.Codecs, HID: b,
-			EnableHEVC:                 cfg.RDP.Codecs.HEVC,
+			Bitrate:   cfg.RDP.Bitrate, AllowedCodecs: &allowedCodecs, HID: b,
 			DisableClipboard:           !cfg.RDP.Clipboard,
 			ClipboardOptions:           &cfg.RDP.ClipboardOptions,
 			DisableAutoShortcutMapping: !cfg.RDP.AutoShortcutMapping,
 			ProgressiveQuantization:    cfg.RDP.ProgressiveQuantization,
-			ProgressiveRefinement:      cfg.RDP.ProgressiveRefinement,
+			ProgressiveRefinement:      cfg.RDP.progressiveRefinement(),
 			CursorCapture:              b.NewCursorCapture(capture.NewCursorCapture()),
-			OnSessionStart:             b.StartRDPWithDesktop, OnDisconnected: b.OnClientDisconnected,
-			OnDesktopResize: b.ResizeRDPDesktopWithOptions,
-			OnKeyframe:      b.RequestRDPKeyframe,
+			OnSessionStartResult:       b.TryStartRDPWithDesktop, OnDisconnected: b.OnClientDisconnected,
+			GraphicsPassthrough: b.RDPGraphicsPassthrough,
+			OnCodecFallback:     b.FallbackRDPCodec,
+			OnDesktopResize:     b.ResizeRDPDesktopWithOptions,
+			OnKeyframe:          b.RequestRDPKeyframe,
 		})
 		if err != nil {
 			log.Fatalf("RDP config: %v", err)
@@ -212,6 +215,15 @@ func runConfiguredApplication(opts *serverOptions, configPath string, cfg Config
 			AdminPassword: cfg.AdminPassword,
 			AdminHandler: newWebConfigHandler(configPath, persistedCfg, func(previous, next Config) configSaveResult {
 				result := configSaveResult{RestartReasons: restartReasons(previous, next)}
+				result.Applied = append(result.Applied, applyLocalEncoding(previous, next)...)
+				if previous.ReuseVirtualDisplay != next.ReuseVirtualDisplay {
+					capture.SetVirtualDisplayReuse(next.ReuseVirtualDisplay)
+					result.Applied = append(result.Applied, "Virtual display reuse")
+				}
+				if previous.ReduceTransparency != next.ReduceTransparency {
+					capture.SetReduceTransparency(next.ReduceTransparency)
+					result.Applied = append(result.Applied, "Screen transparency")
+				}
 				if previous.Web.Username != next.Web.Username || previous.Web.Password != next.Web.Password || previous.AdminPassword != next.AdminPassword {
 					wsSrv.UpdateAccess(next.Web.Username, next.Web.Password, next.AdminPassword)
 					result.Applied = append(result.Applied, "Web authentication")
@@ -242,10 +254,10 @@ func runConfiguredApplication(opts *serverOptions, configPath string, cfg Config
 					vncSrv.UpdateCodecs(next.VNC.Codecs)
 					result.Applied = append(result.Applied, "VNC encoding (new connections)")
 				}
-				if rdpSrv != nil && (previous.RDP.Username != next.RDP.Username || previous.RDP.Password != next.RDP.Password || previous.RDP.Codecs != next.RDP.Codecs || previous.RDP.Bitrate != next.RDP.Bitrate || previous.RDP.BufferFrames != next.RDP.BufferFrames || previous.RDP.ProgressiveQuantization != next.RDP.ProgressiveQuantization || previous.RDP.ProgressiveRefinement != next.RDP.ProgressiveRefinement) {
-					rdpSrv.UpdateRuntime(rdp.RuntimeConfig{Username: next.RDP.Username, Password: next.RDP.Password, AllowedCodecs: &next.RDP.Codecs, Bitrate: next.RDP.Bitrate, ProgressiveQuantization: next.RDP.ProgressiveQuantization, ProgressiveRefinement: next.RDP.ProgressiveRefinement})
+				if rdpSrv != nil && (previous.RDP.Username != next.RDP.Username || previous.RDP.Password != next.RDP.Password || previous.RDP.Codecs != next.RDP.Codecs || previous.YUV444 != next.YUV444 || previous.RDP.Bitrate != next.RDP.Bitrate || previous.RDP.ProgressiveQuantization != next.RDP.ProgressiveQuantization || previous.RDP.RemoteFXProfile != next.RDP.RemoteFXProfile) {
+					allowedCodecs := next.RDP.Codecs.options(next.YUV444)
+					rdpSrv.UpdateRuntime(rdp.RuntimeConfig{Username: next.RDP.Username, Password: next.RDP.Password, AllowedCodecs: &allowedCodecs, Bitrate: next.RDP.Bitrate, ProgressiveQuantization: next.RDP.ProgressiveQuantization, ProgressiveRefinement: next.RDP.progressiveRefinement()})
 					b.SetRDPBitrate(next.RDP.Bitrate)
-					b.SetRDPEncoderBufferFrames(next.RDP.BufferFrames)
 					result.Applied = append(result.Applied, "RDP settings (new connections)")
 				}
 				if !reflect.DeepEqual(previous.Targets, next.Targets) && gsSrv == nil {
@@ -325,6 +337,7 @@ func runConfiguredApplication(opts *serverOptions, configPath string, cfg Config
 	if err := b.Start(); err != nil {
 		log.Fatalf("start error: %v", err)
 	}
+	defer b.Stop() // Also restores an owned desktop on an early normal return.
 	if gsSrv != nil {
 		if err := gsSrv.Start(); err != nil {
 			log.Fatalf("GameStream start: %v", err)

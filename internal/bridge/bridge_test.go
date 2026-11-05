@@ -244,6 +244,45 @@ func TestRDPPlanarPrefersNativeNV12(t *testing.T) {
 	b.OnClientDisconnected()
 }
 
+func TestRDPGPUPlanarPrefersBGRA(t *testing.T) {
+	first, second := &nv12RDPCapture{supported: true}, &nv12RDPCapture{supported: true}
+	b := NewBridge([]*MachineSession{{Capture: first}, {Capture: second}}, "alt", 30, 0, 0)
+	if err := b.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer b.Stop()
+	if err := b.TryStartRDPWithDesktop("planar", capture.DesktopSize{}, true); err != nil {
+		t.Fatal(err)
+	}
+	first.waitForRead(t)
+	first.mu.Lock()
+	codec := first.codec
+	first.mu.Unlock()
+	if codec != "rawvideo" || b.wantNV12 || !b.wantSurface {
+		t.Fatalf("GPU Planar capture selected %q, NV12=%v surface=%v", codec, b.wantNV12, b.wantSurface)
+	}
+	b.SwitchMachine(1)
+	second.waitForRead(t)
+	second.mu.Lock()
+	codec = second.codec
+	second.mu.Unlock()
+	if codec != "rawvideo" {
+		t.Fatal("machine switch lost BGRA preference")
+	}
+	// An unavailable GPU preprocessor must retain the existing CPU NV12 path.
+	if err := b.FallbackRDPCodec("planar", false); err != nil {
+		t.Fatal(err)
+	}
+	second.waitForRead(t)
+	second.mu.Lock()
+	codec = second.codec
+	second.mu.Unlock()
+	if codec != "nv12" || !b.wantNV12 || b.wantSurface {
+		t.Fatal("CPU fallback did not restore native NV12 preference")
+	}
+	b.OnClientDisconnected()
+}
+
 func TestRDPBitmapCaptureAndMachineSwitch(t *testing.T) {
 	for _, codec := range []string{"clearcodec", "planar"} {
 		t.Run(codec, func(t *testing.T) {

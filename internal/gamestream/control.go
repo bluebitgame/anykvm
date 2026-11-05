@@ -1,6 +1,7 @@
 package gamestream
 
 import (
+	"anykvm/internal/threadqos"
 	"crypto/aes"
 	"crypto/cipher"
 	"encoding/binary"
@@ -91,7 +92,7 @@ func (w *replayWindow) accept(seq uint32) bool {
 }
 
 func (s *Server) controlLoop() {
-	restorePriority := prioritizeInputThread()
+	restorePriority := threadqos.UserInteractive()
 	defer restorePriority()
 	defer s.control.Close()
 	var current *streamSession

@@ -300,3 +300,26 @@ func TestGameStreamH264Profile(t *testing.T) {
 		})
 	}
 }
+
+func TestGameStream444Config(t *testing.T) {
+	for _, yuv444 := range []bool{false, true} {
+		for _, hevc := range []bool{false, true} {
+			cfg := DefaultConfig()
+			cfg.GameStream.Addr = ":47989"
+			cfg.YUV444 = yuv444
+			cfg.GameStream.Codecs.HEVC = hevc
+			g, err := gamestreamConfig(cfg, false)
+			if err != nil || g.EnableH264444 != yuv444 || g.EnableHEVC444 != (yuv444 && hevc) || g.EnableHEVC != hevc {
+				t.Fatalf("444 flags: %+v %v", g, err)
+			}
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if err := SaveConfig(path, cfg); err != nil {
+				t.Fatal(err)
+			}
+			loaded, err := LoadConfig(path)
+			if err != nil || loaded.GameStream.Codecs != cfg.GameStream.Codecs || loaded.YUV444 != yuv444 {
+				t.Fatalf("444 round trip: %+v %v", loaded, err)
+			}
+		}
+	}
+}

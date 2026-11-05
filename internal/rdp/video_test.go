@@ -6,6 +6,7 @@ import (
 	"image/jpeg"
 	"io"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -311,5 +312,12 @@ func TestH264DisplayControlResizeWithoutConversion(t *testing.T) {
 	}
 	if conn.creates != 4 || conn.deletes != 3 {
 		t.Fatalf("surface lifecycle: creates=%d deletes=%d", conn.creates, conn.deletes)
+	}
+}
+
+func TestAnnexNALsSkipsEmptyUnits(t *testing.T) {
+	nals := slices.Collect(annexNALs([]byte{0, 0, 1, 0, 0, 0, 1, 66, 1, 0, 0, 1}))
+	if len(nals) != 1 || len(nals[0]) != 2 || nals[0][0] != 66 {
+		t.Fatalf("unexpected NALs: %x", nals)
 	}
 }

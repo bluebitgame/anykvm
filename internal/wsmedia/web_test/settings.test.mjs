@@ -3,6 +3,48 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 
+test('Behaviour and Encoder toggles preserve explicit false and can be re-enabled', () => {
+  const source=readFileSync(new URL('../settings_page.go',import.meta.url),'utf8');
+  const script=source.split('<script>')[1].split('\nbindFields();')[0];
+  const fields=['ReduceTransparency','LowLatencyEncoding','YUV444','CPUGPUPreprocessing','GPUJPEGEncoding','GPUProgressiveEncoding'];
+  const toggles=fields.map(path=>({type:'checkbox',dataset:{path},handlers:{},addEventListener(k,v){this.handlers[k]=v}}));
+  const config={ReduceTransparency:true,CPUGPUPreprocessing:true,GPUJPEGEncoding:true,GPUProgressiveEncoding:true,LowLatencyEncoding:true,YUV444:true,VNC:{},Web:{}};
+  const context={config,document:{getElementById:()=>({}),querySelectorAll:s=>s==='[data-path]'?toggles:[]}};
+  runInNewContext(script+'\ncfg=config;fillFields();bindFields();',context);
+  for(const toggle of toggles){
+  const field=toggle.dataset.path;
+  assert.equal(toggle.checked,true);
+  toggle.checked=false;toggle.handlers.change();
+  assert.equal(config[field],false);
+  runInNewContext('fillFields()',context);
+  assert.equal(toggle.checked,false);
+  toggle.checked=true;toggle.handlers.change();
+  assert.equal(config[field],true);
+  }
+});
+
+test('ZRLE and RDP RLE toggles preserve explicit false independently', () => {
+  const source=readFileSync(new URL('../settings_page.go',import.meta.url),'utf8');
+  const script=source.split('<script>')[1].split('\nbindFields();')[0];
+  const fields=['VNC.Codecs.ZRLE','RDP.RLE'];
+  for(const field of fields) assert.equal(source.split(`data-path="${field}"`).length-1,1);
+  const toggles=fields.map(path=>({type:'checkbox',dataset:{path},handlers:{},addEventListener(k,v){this.handlers[k]=v}}));
+  const config={VNC:{Codecs:{ZRLE:true}},RDP:{RLE:true},Web:{}};
+  const context={config,document:{getElementById:()=>({}),querySelectorAll:s=>s==='[data-path]'?toggles:[]}};
+  runInNewContext(script+'\ncfg=config;fillFields();bindFields();',context);
+  for(const toggle of toggles){
+    const path=toggle.dataset.path.split('.');
+    const object=path.slice(0,-1).reduce((value,key)=>value[key],config),key=path.at(-1);
+    assert.equal(toggle.checked,true);
+    toggle.checked=false;toggle.handlers.change();
+    runInNewContext('fillFields()',context);
+    assert.equal(object[key],false);
+    assert.equal(toggle.checked,false);
+    toggle.checked=true;toggle.handlers.change();
+    assert.equal(object[key],true);
+  }
+});
+
 test('wheel scale slider ranges from -1 to 1 and updates the displayed value and config', () => {
   const source=readFileSync(new URL('../settings_page.go',import.meta.url),'utf8');
   const script=source.split('<script>')[1].split('\nbindFields();')[0];
@@ -106,7 +148,7 @@ test('codec-specific fields follow selections without clearing values', () => {
   const fields = [...source.matchAll(/data-visible-when="([^"]+)"/g)].filter(match=>!match[1].startsWith('Web.')).map(match => ({dataset:{visibleWhen:match[1]}}));
   assert.equal(fields.length, 6);
   const toggle = {type:'checkbox', dataset:{path:'VNC.Codecs.H264'}, handlers:{}, addEventListener(name, fn){this.handlers[name]=fn}};
-  const config = { VNC:{Codecs:{JPEG:false,Tight:false,H264:false},Bitrate:12000,JPEGQuality:75}, RDP:{Clipboard:false,Codecs:{H264:false},Bitrate:12000,BufferFrames:2},Web:{} };
+  const config = { VNC:{Codecs:{JPEG:false,Tight:false,H264:false},Bitrate:12000,JPEGQuality:75}, RDP:{Clipboard:false,Codecs:{AVC:false},Bitrate:12000},Web:{} };
   const context = {config, document:{getElementById:()=>({}),querySelectorAll:selector=>selector==='[data-visible-when]'?fields:[toggle]}};
   runInNewContext(script+'\ncfg=config;fillFields();bindFields();',context);
   assert.ok(fields.every(field=>field.hidden));
@@ -116,21 +158,20 @@ test('codec-specific fields follow selections without clearing values', () => {
   assert.equal(fields.find(field=>field.dataset.visibleWhen==='VNC.Codecs.JPEG VNC.Codecs.Tight').hidden,true);
   assert.ok(source.indexOf('id="vncJPEGQuality"')<source.indexOf('data-path="VNC.Bitrate"'));
   config.VNC.Codecs.Tight=true;
-  config.RDP.Codecs.H264=true;
+  config.RDP.Codecs.AVC=true;config.RDP.Codecs.Progressive=true;
   config.RDP.Clipboard=true;
   config.RDP.Drive={Permissions:3};
   runInNewContext('renderConditionalFields()',context);
   assert.ok(fields.every(field=>!field.hidden));
   config.VNC.Codecs.H264=false;
   config.VNC.Codecs.Tight=false;
-  config.RDP.Codecs.H264=false;
+  config.RDP.Codecs.AVC=false;config.RDP.Codecs.Progressive=false;
   config.RDP.Clipboard=false;
   config.RDP.Drive.Permissions=0;
   runInNewContext('fillFields()',context);
   assert.ok(fields.every(field=>field.hidden));
   assert.equal(config.VNC.Bitrate,12000);
   assert.equal(config.VNC.JPEGQuality,75);
-  assert.equal(config.RDP.BufferFrames,2);
 });
 
 test('clipboard direction checkboxes round-trip all permission masks independently', () => {
@@ -272,6 +313,9 @@ test('Windows device names with colons still discover capture modes', () => {
     targetModeEditor({Video:{Source:'USB Capture: HDMI'}});
     targetModeEditor({Video:{Source:'screen:0'}});
     targetModeEditor({Video:{Source:'vnc:host:5900'}});
+    targetModeEditor({Video:{Source:' VnC ://private-value@host'}});
+    targetModeEditor({Video:{Source:'rtsp://user:private-value@host/stream'}});
+    targetModeEditor({Video:{Source:'rdp://user:private-value@host'}});
   `, {
     wrap,
     document:{getElementById:()=>({}),createElement:()=>({})},
@@ -286,7 +330,7 @@ test('WoL editor is available only for VNC targets and preserves hidden values',
   const element=()=>({children:[],append(...nodes){this.children.push(...nodes)},replaceChildren(...nodes){this.children=nodes}});
   const sections=[];
   const paths=[];
-  const target={Name:'Remote',Video:{Source:'vnc://host'},WoL:{MAC:'02:11:22:33:44:55'}};
+  const target={Name:'Remote',Video:{Source:' VnC ://host'},WoL:{MAC:'02:11:22:33:44:55'}};
   const context={config:{Targets:[target]},paths,element,document:{getElementById:element,createElement:tag=>{const node=element();if(tag==='section')sections.push(node);return node}}};
   runInNewContext(script+`;cfg=config;targetInput=(target,path,label,type,kind,placeholder)=>{paths.push(path);return Object.assign(element(),{path,label,placeholder})};targetSelect=element;targetChoiceMatrix=element;targetWheelScale=element;targetModeEditor=element;renderTargets();`,context);
   assert.ok(paths.includes('WoL.MAC'));
@@ -302,4 +346,50 @@ test('WoL editor is available only for VNC targets and preserves hidden values',
   runInNewContext('renderTargets()',context);
   assert.ok(!paths.some(path=>path.startsWith('WoL.')));
   assert.equal(target.WoL.MAC,'02:11:22:33:44:55');
+});
+
+test('RDP certificate checkbox is opt-in, target-specific and preserves hidden state', () => {
+  const source=readFileSync(new URL('../settings_page.go',import.meta.url),'utf8');
+  const script=source.split('<script>')[1].split('\nbindFields();')[0];
+  const element=()=>({children:[],append(...nodes){this.children.push(...nodes)},replaceChildren(...nodes){this.children=nodes}});
+  const detail=element();
+  const target={Name:'Remote',Video:{Source:'rdp://host'}};
+  const other={Name:'Other',Video:{Source:'rdp://other'},RDP:{InsecureSkipVerify:false}};
+  const config={Targets:[target,other],RDP:{Addr:':3389'}};
+  const context={config,element,document:{getElementById:id=>id==='targetDetail'?detail:element(),createElement:element,createTextNode:text=>({textContent:text})}};
+  runInNewContext(script+`;cfg=config;targetInput=element;targetModeEditor=element;targetMouseGroup=element;renderTargets();`,context);
+  const group=()=>detail.children.find(node=>node.children[0]?.textContent==='RDP connection');
+  const checkbox=()=>group().children[1].children[0].children[0];
+  assert.equal(checkbox().checked,false);
+  assert.equal(target.RDP,undefined);
+  checkbox().checked=true;
+  checkbox().onchange();
+  assert.equal(target.RDP.InsecureSkipVerify,true);
+  assert.equal(other.RDP.InsecureSkipVerify,false);
+  assert.equal(config.RDP.InsecureSkipVerify,undefined);
+  target.Video.Source='screen';
+  runInNewContext('renderTargets()',context);
+  assert.equal(group(),undefined);
+  assert.equal(target.RDP.InsecureSkipVerify,true);
+  target.Video.Source='RDP://host';
+  runInNewContext('renderTargets()',context);
+  assert.equal(checkbox().checked,true);
+  checkbox().checked=false;
+  checkbox().onchange();
+  assert.equal(target.RDP.InsecureSkipVerify,false);
+});
+
+test('RemoteFX profiles expose exactly Simple and Balanced string settings', () => {
+ const source=readFileSync(new URL('../settings_page.go',import.meta.url),'utf8');
+ const markup=source.match(/RemoteFX Profile<select[^>]+>(.*?)<\/select>/)[0];
+ assert.equal((markup.match(/<option /g)||[]).length,2);
+ assert.match(markup,/data-path="RDP.RemoteFXProfile"/);
+ assert.ok(!source.includes('RDP.ProgressiveRefinement'));
+ const script=source.split('<script>')[1].split('\nbindFields();')[0];
+ const control={type:'select-one',dataset:{path:'RDP.RemoteFXProfile'},handlers:{},addEventListener(k,v){this.handlers[k]=v}};
+ const config={RDP:{RemoteFXProfile:'balanced'},VNC:{},Web:{}};
+ const context={config,document:{getElementById:()=>({}),querySelectorAll:s=>s==='[data-path]'?[control]:[]}};
+ runInNewContext(script+'\ncfg=config;fillFields();bindFields();',context);
+ assert.equal(control.value,'balanced');control.value='simple';control.handlers.change();assert.equal(config.RDP.RemoteFXProfile,'simple');
+ runInNewContext('fillFields()',context);assert.equal(control.value,'simple');control.value='balanced';control.handlers.change();assert.equal(config.RDP.RemoteFXProfile,'balanced');
 });

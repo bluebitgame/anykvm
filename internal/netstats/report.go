@@ -7,9 +7,9 @@ import (
 	"anykvm/internal/logging"
 )
 
-// Run reports total uplink at debug level every five seconds while remote control is active.
+// Run reports total uplink at debug level every thirty seconds while remote control is active.
 func Run(ctx context.Context, active func() bool) {
-	tick := time.NewTicker(5 * time.Second)
+	tick := time.NewTicker(logging.StatsInterval)
 	defer tick.Stop()
 	last, started := Total(), time.Now()
 	for {

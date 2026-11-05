@@ -3,6 +3,7 @@ package wsmedia
 import (
 	"anykvm/internal/framebuf"
 	"anykvm/internal/logging"
+	"anykvm/internal/threadqos"
 	"anykvm/internal/videotiming"
 	"sync"
 	"time"
@@ -139,6 +140,9 @@ func (c *wsClient) clearJPEG() {
 }
 
 func (c *wsClient) writeLoop() {
+	restoreQoS := threadqos.UserInteractive()
+	defer restoreQoS()
+
 	ping := time.NewTicker(20 * time.Second)
 	defer ping.Stop()
 	defer c.close()
@@ -218,6 +222,9 @@ func (c *wsClient) writeMessage(kind int, msg []byte) bool {
 // readLoop dispatches inbound input messages (keyboard/mouse/hello) to the HID
 // device via the server; unknown types are ignored.
 func (c *wsClient) readLoop() {
+	restoreQoS := threadqos.UserInteractive()
+	defer restoreQoS()
+
 	c.conn.SetReadLimit(4096)
 	for {
 		_, data, err := c.conn.ReadMessage()

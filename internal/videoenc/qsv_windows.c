@@ -37,9 +37,23 @@ typedef struct {
     bk_d3d_converter converter;
     mfxFrameSurface1 surface;
     mfxBitstream bitstream;
+    ID3D11Query *completion;
+    int compatibility;
+    int trace;
+    void *cpu_fallback;
     uint8_t *pixels;
     uint64_t frame, clock, remainder;
 } bk_qsv;
+
+static void bk_qsv_stage(bk_qsv *e, const char *stage) {
+    if (!e || !e->compatibility) return;
+    bk_vendor_phase(&e->options, stage);
+    if (e->trace) {
+        fprintf(stderr, "videoenc: QSV stage=%s frame=%llu thread=%lu\n", stage,
+                (unsigned long long)e->frame, (unsigned long)GetCurrentThreadId());
+        fflush(stderr);
+    }
+}
 
 // External NV12 allocation never creates staging resources or maps desktop
 // pixels. Optional P8 buffers hold only compressed encoder output. The SDK gets a texture/subresource pair through
@@ -60,6 +74,7 @@ static void bk_qsv_pool_close(bk_qsv_pool *pool) {
 }
 static mfxStatus MFX_CDECL bk_qsv_alloc(mfxHDL opaque, mfxFrameAllocRequest *request, mfxFrameAllocResponse *response) {
     bk_qsv *e = opaque;
+    bk_qsv_stage(e, "external allocator Alloc");
     if (!request || !response)
         return MFX_ERR_NULL_PTR;
     int bitstream = request->Info.FourCC == MFX_FOURCC_P8;
@@ -133,6 +148,7 @@ static mfxStatus MFX_CDECL bk_qsv_free(mfxHDL opaque, mfxFrameAllocResponse *res
 }
 static mfxStatus MFX_CDECL bk_qsv_lock(mfxHDL opaque, mfxMemId memory, mfxFrameData *data) {
     bk_qsv *e = opaque;
+    bk_qsv_stage(e, "external allocator Lock (compressed buffers only)");
     bk_qsv_mid *mid = memory;
     // Legacy runtimes may request a P8 compressed-bitstream buffer. Only that
     // buffer can be mapped; raw NV12 surfaces never have CPU-readable storage.
@@ -148,6 +164,7 @@ static mfxStatus MFX_CDECL bk_qsv_lock(mfxHDL opaque, mfxMemId memory, mfxFrameD
 }
 static mfxStatus MFX_CDECL bk_qsv_unlock(mfxHDL opaque, mfxMemId memory, mfxFrameData *data) {
     bk_qsv *e = opaque;
+    bk_qsv_stage(e, "external allocator Unlock");
     bk_qsv_mid *mid = memory;
     if (mid && mid->bitstream && mid->mapped) {
         ID3D11DeviceContext_Unmap(e->context, (ID3D11Resource *)mid->bitstream, 0);
@@ -161,7 +178,7 @@ static mfxStatus MFX_CDECL bk_qsv_unlock(mfxHDL opaque, mfxMemId memory, mfxFram
     return MFX_ERR_NONE;
 }
 static mfxStatus MFX_CDECL bk_qsv_handle(mfxHDL opaque, mfxMemId memory, mfxHDL *handle) {
-    (void)opaque;
+    bk_qsv_stage(opaque, "external allocator GetHDL");
     bk_qsv_mid *mid = memory;
     if (!mid || !handle || (!mid->texture && !mid->bitstream))
         return MFX_ERR_INVALID_HANDLE;
@@ -241,6 +258,7 @@ static void bk_qsv_close(void *opaque) {
     bk_qsv *e = opaque;
     if (!e)
         return;
+    if (e->cpu_fallback) bk_qsv_legacy_api.close(e->cpu_fallback);
     if (e->session) {
         if (e->close_encoder)
             e->close_encoder(e->session);
@@ -254,6 +272,8 @@ static void bk_qsv_close(void *opaque) {
     }
     if (e->input.texture)
         ID3D11Texture2D_Release(e->input.texture);
+    if (e->completion)
+        ID3D11Query_Release(e->completion);
     _aligned_free(e->pixels);
     _aligned_free(e->bitstream.Data);
     if (e->context)
@@ -354,14 +374,30 @@ int bk_qsv_supports(int codec) {
     return supported;
 }
 
-static void *bk_qsv_open(const bk_vendor_options *o, char *error, size_t capacity) {
+static void *bk_qsv_open_mode(const bk_vendor_options *o, char *error, size_t capacity, int compatibility) {
+    if (compatibility && (o->codec != 0 || o->bitrate > 65535)) {
+        snprintf(error, capacity, "legacy D3D11 GPU input requires H.264 4:2:0 and bitrate <=65535 kbps");
+        return NULL;
+    }
     bk_qsv *e = calloc(1, sizeof(*e));
     if (!e) {
         snprintf(error, capacity, "out of memory");
         return NULL;
     }
     e->options = *o;
-    e->module = bk_qsv_driver();
+    e->compatibility = compatibility;
+    wchar_t trace[2] = {0};
+    e->trace = compatibility && GetEnvironmentVariableW(L"ANYKVM_QSV_TRACE", trace, 2) == 1 && trace[0] == L'1';
+    UINT ordinal = 0, device_id = 0;
+    HRESULT hr = S_OK;
+    if (compatibility) {
+        hr = bk_vendor_device_compat(0x8086, o, &e->device, &e->context, &ordinal, &device_id);
+        if (FAILED(hr)) {
+            snprintf(error, capacity, "legacy QSV D3D11 FL11_0/10_1 device failed: 0x%08lx", (unsigned long)hr);
+            goto failed;
+        }
+        e->module = bk_qsv_legacy_runtime(device_id);
+    } else e->module = bk_qsv_driver();
     if (!e->module) {
         snprintf(error, capacity, "Intel driver does not provide a native VPL/Media SDK runtime");
         goto failed;
@@ -386,7 +422,32 @@ static void *bk_qsv_open(const bk_vendor_options *o, char *error, size_t capacit
     mfxStatus(MFX_CDECL * initialize)(mfxInitializationParam, mfxSession *) =
         (void *)GetProcAddress(e->module, "MFXInitialize");
     mfxStatus(MFX_CDECL * legacy_init)(mfxInitParam, mfxSession *) = (void *)GetProcAddress(e->module, "MFXInitEx");
-    if (initialize) {
+    mfxVersion api = {0};
+    if (compatibility) {
+        mfxStatus(MFX_CDECL *basic_init)(mfxIMPL, mfxVersion *, mfxSession *) =
+            (void *)GetProcAddress(e->module, "MFXInit");
+        mfxStatus(MFX_CDECL *implementation)(mfxSession, mfxIMPL *) =
+            (void *)GetProcAddress(e->module, "MFXQueryIMPL");
+        mfxStatus(MFX_CDECL *version)(mfxSession, mfxVersion *) =
+            (void *)GetProcAddress(e->module, "MFXQueryVersion");
+        const mfxIMPL implementations[] = {MFX_IMPL_HARDWARE, MFX_IMPL_HARDWARE2, MFX_IMPL_HARDWARE3, MFX_IMPL_HARDWARE4};
+        if (!basic_init || !implementation || !version || ordinal >= 4) {
+            snprintf(error, capacity, "legacy Intel runtime cannot initialize the selected D3D11 hardware adapter");
+            goto failed;
+        }
+        api.Major = 1;
+        QSV_TRY(basic_init(implementations[ordinal] | MFX_IMPL_VIA_D3D11, &api, &e->session));
+        mfxIMPL actual = 0;
+        if (!e->session) { snprintf(error, capacity, "legacy Intel runtime returned no session"); goto failed; }
+        QSV_TRY(implementation(e->session, &actual));
+        QSV_TRY(version(e->session, &api));
+        if (MFX_IMPL_BASETYPE(actual) != implementations[ordinal] ||
+            (actual & 0x0f00) != MFX_IMPL_VIA_D3D11 || api.Major != 1) {
+            snprintf(error, capacity, "legacy Intel runtime did not select D3D11 hardware (impl=0x%x API=%u.%u)",
+                (unsigned)actual, api.Major, api.Minor);
+            goto failed;
+        }
+    } else if (initialize) {
         mfxInitializationParam init = {0};
         init.AccelerationMode = MFX_ACCEL_MODE_VIA_D3D11;
         if (o->adapter_set && !bk_qsv_implementation(e->module, o->luid, &init.VendorImplID)) {
@@ -418,12 +479,26 @@ static void *bk_qsv_open(const bk_vendor_options *o, char *error, size_t capacit
         snprintf(error, capacity, "Intel runtime returned no session");
         goto failed;
     }
-    HRESULT hr = bk_vendor_device(0x8086, o, &e->device, &e->context);
+    if (!compatibility) hr = bk_vendor_device(0x8086, o, &e->device, &e->context);
     if (FAILED(hr)) {
         snprintf(error, capacity, "Intel D3D11 device failed: 0x%08lx", (unsigned long)hr);
         goto failed;
     }
     QSV_TRY(e->set_handle(e->session, MFX_HANDLE_D3D11_DEVICE, e->device));
+    if (compatibility) {
+        mfxStatus(MFX_CDECL *get_handle)(mfxSession, mfxHandleType, mfxHDL *) =
+            (void *)GetProcAddress(e->module, "MFXVideoCORE_GetHandle");
+        mfxHDL returned = NULL;
+        if (!get_handle) { snprintf(error, capacity, "legacy Intel runtime missing GetHandle"); goto failed; }
+        QSV_TRY(get_handle(e->session, MFX_HANDLE_D3D11_DEVICE, &returned));
+        IUnknown *owner = NULL, *borrowed = NULL;
+        hr = ID3D11Device_QueryInterface(e->device, &IID_IUnknown, (void **)&owner);
+        if (SUCCEEDED(hr) && returned) hr = IUnknown_QueryInterface((IUnknown *)returned, &IID_IUnknown, (void **)&borrowed);
+        int same = owner && borrowed && owner == borrowed;
+        if (owner) IUnknown_Release(owner);
+        if (borrowed) IUnknown_Release(borrowed);
+        if (!same) { snprintf(error, capacity, "legacy Intel runtime changed the D3D11 device identity"); goto failed; }
+    }
     e->allocator.pthis = e;
     e->allocator.Alloc = bk_qsv_alloc;
     e->allocator.Free = bk_qsv_free;
@@ -442,7 +517,7 @@ static void *bk_qsv_open(const bk_vendor_options *o, char *error, size_t capacit
     params.mfx.GopOptFlag = MFX_GOP_CLOSED;
     params.mfx.RateControlMethod = MFX_RATECONTROL_CBR;
     mfxU16 multiplier = (mfxU16)((o->bitrate + 65534) / 65535);
-    params.mfx.BRCParamMultiplier = multiplier;
+    if (!compatibility) params.mfx.BRCParamMultiplier = multiplier;
     params.mfx.TargetKbps = params.mfx.MaxKbps = (mfxU16)((o->bitrate + multiplier - 1) / multiplier);
     mfxFrameInfo *info = &params.mfx.FrameInfo;
     info->FourCC = MFX_FOURCC_NV12;
@@ -467,11 +542,25 @@ static void *bk_qsv_open(const bk_vendor_options *o, char *error, size_t capacit
     coding2.Header.BufferSz = sizeof(coding2);
     coding3.Header.BufferId = MFX_EXTBUFF_CODING_OPTION3;
     coding3.Header.BufferSz = sizeof(coding3);
-    coding3.LowDelayBRC = MFX_CODINGOPTION_ON;
+    coding3.LowDelayBRC = o->low_latency ? MFX_CODINGOPTION_ON : MFX_CODINGOPTION_OFF;
     av1_bitstream.Header.BufferId = MFX_EXTBUFF_AV1_BITSTREAM_PARAM;
     av1_bitstream.Header.BufferSz = sizeof(av1_bitstream);
     av1_bitstream.WriteIVFHeaders = MFX_CODINGOPTION_OFF;
-    if (o->codec == 0) {
+    if (compatibility) {
+        // API 1.4 does not support CodingOption2/3 or modern low-delay extensions.
+        mfxStatus(MFX_CDECL *query)(mfxSession, mfxVideoParam *, mfxVideoParam *) =
+            (void *)GetProcAddress(e->module, "MFXVideoENCODE_Query");
+        mfxStatus(MFX_CDECL *query_surfaces)(mfxSession, mfxVideoParam *, mfxFrameAllocRequest *) =
+            (void *)GetProcAddress(e->module, "MFXVideoENCODE_QueryIOSurf");
+        if (!query || !query_surfaces) { snprintf(error, capacity, "legacy Intel runtime missing encode queries"); goto failed; }
+        mfxVideoParam requested = params;
+        QSV_TRY(query(e->session, &requested, &params));
+        mfxFrameAllocRequest allocation = {0};
+        QSV_TRY(query_surfaces(e->session, &params, &allocation));
+        if (allocation.NumFrameMin > 1) {
+            snprintf(error, capacity, "legacy Intel runtime requires buffered GPU input"); goto failed;
+        }
+    } else if (o->codec == 0) {
         coding.CAVLC = MFX_CODINGOPTION_ON;
         coding.MaxDecFrameBuffering = 1;
         coding2.RepeatPPS = MFX_CODINGOPTION_ON;
@@ -520,10 +609,42 @@ static void *bk_qsv_open(const bk_vendor_options *o, char *error, size_t capacit
         goto failed;
     }
     e->surface.Data.MemId = &e->input;
+    if (compatibility) {
+        D3D11_QUERY_DESC query = {.Query = D3D11_QUERY_EVENT};
+        hr = ID3D11Device_CreateQuery(e->device, &query, &e->completion);
+        if (FAILED(hr)) { snprintf(error, capacity, "legacy GPU completion query failed: 0x%08lx", (unsigned long)hr); goto failed; }
+        fprintf(stderr, "videoenc: Intel QSV compatibility API %u.%u, D3D11 feature_level=0x%04x adapter=%u device=%04x, dimensions=%dx%d, RT-only NV12 GPU input; VideoProcessor conversion\n",
+            api.Major, api.Minor, (unsigned)ID3D11Device_GetFeatureLevel(e->device), ordinal, device_id, o->width, o->height);
+        fflush(stderr);
+    }
     return e;
 failed:
     bk_qsv_close(e);
     return NULL;
+}
+
+static void *bk_qsv_open(const bk_vendor_options *o, char *error, size_t capacity) {
+    return bk_qsv_open_mode(o, error, capacity, 0);
+}
+static void *bk_qsv_compat_open(const bk_vendor_options *o, char *error, size_t capacity) {
+    return bk_qsv_open_mode(o, error, capacity, 1);
+}
+
+static int bk_qsv_complete(bk_qsv *e, char *error, size_t capacity) {
+    if (!e->completion) return 0;
+    bk_qsv_stage(e, "D3D11 input completion");
+    ID3D11DeviceContext_End(e->context, (ID3D11Asynchronous *)e->completion);
+    ID3D11DeviceContext_Flush(e->context);
+    ULONGLONG deadline = GetTickCount64() + 5000;
+    HRESULT hr;
+    while ((hr = ID3D11DeviceContext_GetData(e->context, (ID3D11Asynchronous *)e->completion,
+                                           NULL, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH)) == S_FALSE) {
+        if (GetTickCount64() >= deadline) { snprintf(error, capacity, "legacy QSV GPU input completion timed out"); return -1; }
+        Sleep(1);
+    }
+    if (FAILED(hr)) { snprintf(error, capacity, "legacy QSV GPU input completion failed: 0x%08lx", (unsigned long)hr); return -1; }
+    bk_qsv_stage(e, "D3D11 input complete");
+    return 0;
 }
 
 static int bk_qsv_submit(bk_qsv *e, int force, uint8_t **output, size_t *size, char *error, size_t capacity) {
@@ -533,6 +654,7 @@ static int bk_qsv_submit(bk_qsv *e, int force, uint8_t **output, size_t *size, c
     e->clock += e->remainder / e->options.num;
     e->remainder %= e->options.num;
     e->bitstream.DataLength = e->bitstream.DataOffset = 0;
+    if (e->compatibility) e->bitstream.TimeStamp = (mfxU64)MFX_TIMESTAMP_UNKNOWN;
     mfxEncodeCtrl control = {0};
     if (force)
         control.FrameType = MFX_FRAMETYPE_I | MFX_FRAMETYPE_IDR | MFX_FRAMETYPE_REF;
@@ -540,6 +662,7 @@ static int bk_qsv_submit(bk_qsv *e, int force, uint8_t **output, size_t *size, c
     ULONGLONG deadline = GetTickCount64() + 5000;
     mfxStatus status;
     BK_MARK(&e->options, encode_submit);
+    bk_qsv_stage(e, "MFXVideoENCODE_EncodeFrameAsync");
     for (;;) {
         status = e->encode(e->session, &control, &e->surface, &e->bitstream, &point);
         if (status != MFX_WRN_DEVICE_BUSY)
@@ -551,10 +674,12 @@ static int bk_qsv_submit(bk_qsv *e, int force, uint8_t **output, size_t *size, c
         Sleep(1);
     }
     QSV_TRY(status);
+    bk_qsv_stage(e, "MFXVideoENCODE_EncodeFrameAsync returned");
     if (!point) {
         snprintf(error, capacity, "Intel returned no immediate output; buffered encoding is unsupported");
         goto failed;
     }
+    bk_qsv_stage(e, "MFXVideoCORE_SyncOperation");
     do {
         status = e->sync(e->session, point, 100);
     } while (status == MFX_WRN_IN_EXECUTION && GetTickCount64() < deadline);
@@ -563,6 +688,7 @@ static int bk_qsv_submit(bk_qsv *e, int force, uint8_t **output, size_t *size, c
         goto failed;
     }
     BK_MARK(&e->options, encode_complete);
+    bk_qsv_stage(e, "MFXVideoCORE_SyncOperation complete");
     if (e->bitstream.DataOffset > e->bitstream.MaxLength ||
         e->bitstream.DataLength > e->bitstream.MaxLength - e->bitstream.DataOffset ||
         (e->bitstream.TimeStamp != (mfxU64)MFX_TIMESTAMP_UNKNOWN &&
@@ -579,6 +705,17 @@ failed:
 static int bk_qsv_encode(void *opaque, const uint8_t *input, int force, uint8_t **output, size_t *size, char *error,
                          size_t capacity) {
     bk_qsv *e = opaque;
+    if (e->compatibility) {
+        // Raw CPU input uses the existing system-memory backend. In particular,
+        // do not require a legacy video-only NV12 texture to accept CPU uploads.
+        bk_qsv_stage(e, "system-memory CPU input fallback");
+        if (!e->cpu_fallback) {
+            e->cpu_fallback = bk_qsv_legacy_api.open(&e->options, error, capacity);
+            if (!e->cpu_fallback) return -1;
+            force = 1;
+        }
+        return bk_qsv_legacy_api.encode(e->cpu_fallback, input, force, output, size, error, capacity);
+    }
     if (e->surface.Data.Locked) {
         snprintf(error, capacity, "Intel retained the previous input surface");
         return -1;
@@ -592,6 +729,7 @@ static int bk_qsv_encode(void *opaque, const uint8_t *input, int force, uint8_t 
     }
     ID3D11DeviceContext_UpdateSubresource(e->context, (ID3D11Resource *)e->input.texture, 0, NULL, e->pixels, pitch, 0);
     ID3D11DeviceContext_Flush(e->context);
+    if (bk_qsv_complete(e, error, capacity)) return -1;
     return bk_qsv_submit(e, force, output, size, error, capacity);
 }
 static int bk_qsv_encode_texture(void *opaque, uintptr_t handle, int rotation, int force, uint8_t **output,
@@ -601,10 +739,60 @@ static int bk_qsv_encode_texture(void *opaque, uintptr_t handle, int rotation, i
         snprintf(error, capacity, "Intel retained the previous input surface");
         return -1;
     }
+    bk_qsv_stage(e, "D3D11 shared BGRA conversion");
     int result = bk_d3d_convert(&e->converter, e->device, e->context, e->input.texture, &e->options, handle, rotation,
                                 error, capacity);
     if (result)
         return result;
+    if (bk_qsv_complete(e, error, capacity)) return -1;
     return bk_qsv_submit(e, force, output, size, error, capacity);
 }
+
+// Validate GPU input through the same conversion route as real desktop frames.
+// This private startup picture is discarded before the first captured picture.
+int bk_qsv_compat_probe(void *opaque, uint8_t **output, size_t *size, char *error, size_t capacity) {
+    bk_qsv *e = opaque;
+    ID3D11Texture2D *source = NULL;
+    ID3D11RenderTargetView *view = NULL;
+    IDXGIKeyedMutex *mutex = NULL;
+    IDXGIResource *resource = NULL;
+    HANDLE handle = NULL;
+    int result = -1;
+    bk_qsv_stage(e, "GPU startup BGRA allocation");
+    D3D11_TEXTURE2D_DESC desc = {0};
+    desc.Width = e->options.width;
+    desc.Height = e->options.height;
+    desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+    HRESULT hr = ID3D11Device_CreateTexture2D(e->device, &desc, NULL, &source);
+    if (SUCCEEDED(hr)) hr = ID3D11Device_CreateRenderTargetView(e->device, (ID3D11Resource *)source, NULL, &view);
+    if (SUCCEEDED(hr)) hr = ID3D11Texture2D_QueryInterface(source, &IID_IDXGIKeyedMutex, (void **)&mutex);
+    if (SUCCEEDED(hr)) hr = ID3D11Texture2D_QueryInterface(source, &IID_IDXGIResource, (void **)&resource);
+    if (SUCCEEDED(hr)) hr = IDXGIResource_GetSharedHandle(resource, &handle);
+    if (FAILED(hr)) goto failed;
+    if (!handle) { hr = E_HANDLE; goto failed; }
+    bk_qsv_stage(e, "GPU startup BGRA clear");
+    hr = IDXGIKeyedMutex_AcquireSync(mutex, 0, 1000);
+    if (hr != S_OK) goto failed;
+    const float black[] = {0, 0, 0, 1};
+    ID3D11DeviceContext_ClearRenderTargetView(e->context, view, black);
+    hr = IDXGIKeyedMutex_ReleaseSync(mutex, 0);
+    if (FAILED(hr)) goto failed;
+    ID3D11DeviceContext_Flush(e->context);
+    result = bk_qsv_encode_texture(e, (uintptr_t)handle, 0, 1, output, size, error, capacity);
+    if (result > 0) result = -1;
+    goto done;
+failed:
+    snprintf(error, capacity, "legacy QSV GPU startup BGRA failed: 0x%08lx", (unsigned long)hr);
+done:
+    if (resource) IDXGIResource_Release(resource);
+    if (mutex) IDXGIKeyedMutex_Release(mutex);
+    if (view) ID3D11RenderTargetView_Release(view);
+    if (source) ID3D11Texture2D_Release(source);
+    return result;
+}
 const bk_vendor_api bk_qsv_api = {bk_qsv_open, bk_qsv_encode, bk_qsv_close, bk_qsv_encode_texture};
+const bk_vendor_api bk_qsv_compat_api = {bk_qsv_compat_open, bk_qsv_encode, bk_qsv_close, bk_qsv_encode_texture};

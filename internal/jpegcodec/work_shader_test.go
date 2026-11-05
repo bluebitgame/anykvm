@@ -1,6 +1,7 @@
 package jpegcodec
 
 import (
+	"anykvm/internal/gpuconv"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,7 +20,7 @@ func TestJPEGWorkShader(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	source := string(shader)
+	source := gpuconv.WithTileCompare(string(shader), "compareTiles")
 	gate := source[strings.Index(source, "// MCU tile gate."):strings.Index(source, "// Keep coefficient blocks")]
 	appendWork := source[strings.Index(source, "void compareFlag("):strings.Index(source, "// JPEG solid comparison hooks.")]
 	prepare := source[strings.Index(source, "void prepareWork("):strings.Index(source, "float lumaSample(")]

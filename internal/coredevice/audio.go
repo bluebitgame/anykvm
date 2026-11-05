@@ -3,6 +3,7 @@ package coredevice
 import (
 	"anykvm/internal/capture"
 	"anykvm/internal/logging"
+	"anykvm/internal/rtp"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -173,7 +174,7 @@ func (s *audioStream) loop() {
 	defer close(s.done)
 	defer s.stop()
 	buf := make([]byte, 65536)
-	reorder := rtpReorder{}
+	reorder := rtp.Reorder{}
 	var highest uint32
 	var lastSeq uint16
 	var seqSet bool
@@ -254,13 +255,13 @@ func (s *audioStream) loop() {
 		if err == nil && peer.IP.Equal(s.peer.IP) {
 			p := buf[:n]
 			if _, valid := audioRTP(p, s.config); valid == nil {
-				packets, _ := reorder.push(append([]byte(nil), p...), now)
+				packets, _ := reorder.Push(append([]byte(nil), p...), now)
 				for _, p := range packets {
 					emit(p)
 				}
 			}
 		}
-		packets, _ := reorder.flush(now)
+		packets, _ := reorder.Flush(now)
 		for _, p := range packets {
 			emit(p)
 		}

@@ -211,3 +211,23 @@ func restartWireData(t *testing.T, name string) []byte {
 	}
 	return data
 }
+
+func TestGPUJPEGRegionReadbackCanBeReleased(t *testing.T) {
+	data := restartWireData(t, "base")
+	expected := bytes.Clone(data)
+	reference, err := ParseRestartJPEG(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	packet := gpuRegionPacket(reference, func(int) bool { return true })
+	snapshot, err := updateGPURegions(nil, reference.header, packet, reference.Width, reference.Height)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clear(packet)
+	clear(reference.header)
+	output, err := snapshot.Crop(image.Rect(0, 0, snapshot.Width, snapshot.Height))
+	if err != nil || !bytes.Equal(output, expected) {
+		t.Fatalf("snapshot retained released readback: %v", err)
+	}
+}

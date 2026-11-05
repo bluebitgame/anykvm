@@ -5,8 +5,9 @@ import "anykvm/internal/framerate"
 // VideoStreamOptions are negotiated by the streaming client for the next open.
 // Changing them requires closing and reopening the capture device.
 type VideoStreamOptions struct {
+	Chroma444                    bool   // Native single-stream 8-bit 4:4:4.
 	H264Profile                  string // Native VideoToolbox: empty/constrained_baseline, baseline, main or high.
-	DisableLowLatencyRateControl bool   // Native VideoToolbox H.264 only; zero keeps low-latency rate control enabled.
+	DisableLowLatencyRateControl bool   // Disable encoder latency tuning; global disable takes precedence.
 	Codec                        string // empty means H.264; HEVC/AV1 are negotiated explicitly
 	Width, Height, FPS, Bitrate  int
 }
@@ -15,12 +16,6 @@ type VideoStreamOptions struct {
 // video in their capture process. A nil profile restores normal capture output.
 type VideoStreamConfigurer interface {
 	SetVideoStreamOptions(*VideoStreamOptions)
-}
-
-// EncoderBufferConfigurer sets the native encoder in-flight limit before
-// Open. Zero preserves backend defaults; supported values are 1..8.
-type EncoderBufferConfigurer interface {
-	SetEncoderBufferFrames(int)
 }
 
 // VideoBitrateConfigurer adjusts native encoding without overriding capture

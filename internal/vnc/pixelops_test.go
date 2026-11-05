@@ -77,7 +77,11 @@ func TestSharedPixelsZRLE(t *testing.T) {
 	}
 	// The first color's run crosses the row boundary; it must not split there.
 	pixels := []byte{1, 2, 3, 0, 1, 2, 3, 20, 1, 2, 3, 40, 1, 2, 3, 60, 7, 8, 9, 80, 7, 8, 9, 100}
-	got := encodeRLETile(pixels, 12, 0, 0, 3, 2, defaultPixelFormat(), make([]byte, 4))
+	var candidate bytes.Buffer
+	if !encodeRLETile(&candidate, pixels, 12, 0, 0, 3, 2, defaultPixelFormat(), make([]byte, 4), 18) {
+		t.Fatal("compressible RLE candidate was rejected")
+	}
+	got := candidate.Bytes()
 	if !bytes.Equal(got, []byte{1, 2, 3, 3, 7, 8, 9, 1}) {
 		t.Fatalf("cross-row RLE bytes: %v", got)
 	}

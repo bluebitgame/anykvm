@@ -7,7 +7,7 @@ struct bk_vk_jpeg_decoder {
 void bk_vk_jpeg_decoder_free(bk_vk_jpeg_decoder *d) {
     if (!d) return;
     bk_vk *v=d->v;
-    v->DeviceWaitIdle(v->device);
+    vk_device_wait(v);
     for (int i=0;i<6;i++) buffer_free(v,&d->buffers[i]);
     buffer_free(v,&d->output_readback); buffer_free(v,&d->status_readback);
     if (d->idct) v->DestroyPipeline(v->device,d->idct,NULL);
@@ -24,11 +24,6 @@ bk_vk_jpeg_decoder *bk_vk_jpeg_decoder_new(bk_vk *v,const void *idct,size_t idct
     }
     return d;
 }
-static int decode_buffer_resize(bk_vk *v,buffer *b,VkDeviceSize size,int host,VkBufferUsageFlags usage,char *error,size_t capacity) {
-    if (b->size>=size) return 0;
-    buffer_free(v,b);
-    return buffer_new(v,b,size,usage,host,error,capacity);
-}
 int bk_vk_jpeg_decoder_decode(bk_vk_jpeg_decoder *d,const uint8_t *input,size_t input_bytes,const uint32_t *meta,size_t meta_bytes,
                              uint8_t *output,size_t output_bytes,char *error,size_t capacity) {
     if (!d||!input||!meta||!output||meta_bytes<2056*4||input_bytes<4||input_bytes>128u*1024*1024||
@@ -42,13 +37,13 @@ int bk_vk_jpeg_decoder_decode(bk_vk_jpeg_decoder *d,const uint8_t *input,size_t 
     for (unsigned i=0;i<6;i++) {
         VkBufferUsageFlags usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
         if (i==4||i==5) usage|=VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-        if (decode_buffer_resize(v,&d->buffers[i],sizes[i],i<2||i==5,usage,error,capacity)<0) goto failed;
+        if (buffer_reserve(v,&d->buffers[i],sizes[i],i<2||i==5,usage,error,capacity)<0) goto failed;
         infos[i]=(VkDescriptorBufferInfo){.buffer=d->buffers[i].buffer,.range=d->buffers[i].size};
         writes[i]=(VkWriteDescriptorSet){.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,.dstSet=v->descriptor,
             .dstBinding=i,.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,.descriptorCount=1,.pBufferInfo=&infos[i]};
     }
-    if (decode_buffer_resize(v,&d->output_readback,sizes[4],1,VK_BUFFER_USAGE_TRANSFER_DST_BIT,error,capacity)<0 ||
-        decode_buffer_resize(v,&d->status_readback,4,1,VK_BUFFER_USAGE_TRANSFER_DST_BIT,error,capacity)<0) goto failed;
+    if (buffer_reserve(v,&d->output_readback,sizes[4],1,VK_BUFFER_USAGE_TRANSFER_DST_BIT,error,capacity)<0 ||
+        buffer_reserve(v,&d->status_readback,4,1,VK_BUFFER_USAGE_TRANSFER_DST_BIT,error,capacity)<0) goto failed;
     memcpy(d->buffers[0].mapped,input,input_bytes); memcpy(d->buffers[1].mapped,meta,meta_bytes); memset(d->buffers[5].mapped,0,4);
     if (flush_buffer(v,&d->buffers[0],error,capacity)<0 || flush_buffer(v,&d->buffers[1],error,capacity)<0 ||
         flush_buffer(v,&d->buffers[5],error,capacity)<0) goto failed;

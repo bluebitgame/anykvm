@@ -42,14 +42,14 @@ func TestSourceFramePacingMissingPTSAndQuietResume(t *testing.T) {
 }
 
 func TestVideoPacingAcrossFrames(t *testing.T) {
-	p := &videoPacer{}
+	p := &videoPacer{bitrateKbps: 50000}
 	now := time.Unix(100, 0)
 	start := p.reserve(now, 200000)
-	if !start.Equal(now) || p.duration(200000) != 2*time.Millisecond {
-		t.Fatal("incorrect 800 Mbps burst budget")
+	if !start.Equal(now) || p.duration(200000) != 16*time.Millisecond {
+		t.Fatal("incorrect automatic double-bitrate budget")
 	}
 	next := p.reserve(now, 100000)
-	if !next.Equal(now.Add(2 * time.Millisecond)) {
+	if !next.Equal(now.Add(16 * time.Millisecond)) {
 		t.Fatal("next frame ignored previous tail")
 	}
 	idle := now.Add(time.Second)
@@ -92,7 +92,7 @@ func TestLargeVideoFrameDoesNotStallFollowingFrames(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 	defer cancel()
 	before := netstats.Total()
-	pacer := &videoPacer{}
+	pacer := &videoPacer{bitrateKbps: 10000}
 	start := time.Now()
 	if err := pacer.send(ctx, sender, peer.LocalAddr().(*net.UDPAddr), packets); err != nil {
 		t.Fatalf("large frame stalled stream: %v", err)
@@ -136,5 +136,16 @@ func TestLowRatePacingLimitsWithinFrameBurst(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed < 240*time.Millisecond {
 		t.Fatalf("burst bypassed ceiling: %v", elapsed)
+	}
+}
+
+func TestVideoPacingAutomaticRatePrecision(t *testing.T) {
+	p := videoPacer{bitrateKbps: 1250}
+	if got := p.bytesPerSecond(); got != 312500 {
+		t.Fatalf("automatic rate rounded: %d", got)
+	}
+	p.mbps = 10
+	if got := p.bytesPerSecond(); got != 1250000 {
+		t.Fatalf("explicit rate ignored: %d", got)
 	}
 }
