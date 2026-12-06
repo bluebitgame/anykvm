@@ -7,11 +7,15 @@ import (
 	"sync"
 )
 
-// GameStream requests PNG box art separately from the XML app list. Moonlight
-// desktop recognizes 628x888 as placeholder art and overlays the app's title.
-// Render only requested platforms, once each, including concurrent requests.
-var machineBoxArt sync.Map  // map[string]func() []byte
+// Version app IDs when the cover format changes: Moonlight iOS never refreshes
+// an existing host/app cover file. Keep host identity and pairing unchanged.
+const machineArtworkVersion = "cover-v2"
+
+// Cache each platform/title composition once, including concurrent requests.
+var machineBoxArt sync.Map  // map[machineCoverKey]func() []byte
 var webTargetCover sync.Map // map[string]func() []byte
+
+type machineCoverKey struct{ platform, title string }
 
 // MachineCoverPlatform resolves a platform key to embedded artwork. Unknown
 // Linux distributions retain the generic Linux logo; other sources stay plain.
@@ -27,20 +31,24 @@ func MachineCoverPlatform(platform string) string {
 }
 
 func machineBoxArtForPlatform(platform string) []byte {
+	return machineBoxArtForTarget(platform, "")
+}
+
+func machineBoxArtForTarget(platform, title string) []byte {
 	platform = MachineCoverPlatform(platform)
-	generate, _ := machineBoxArt.LoadOrStore(platform, sync.OnceValue(func() []byte {
-		return renderMachineBoxArt(platform)
+	generate, _ := machineBoxArt.LoadOrStore(machineCoverKey{platform, title}, sync.OnceValue(func() []byte {
+		return renderMachineBoxArt(platform, title)
 	}))
 	return generate.(func() []byte)()
 }
 
-// MachineCoverPNG returns the shared target cover used by GameStream. Other
-// frontends use this to keep target artwork consistent with Moonlight.
+// MachineCoverPNG returns platform-only artwork. GameStream adds the target
+// title; other frontends can use the same logo without a baked-in name.
 func MachineCoverPNG(platform string) []byte { return machineBoxArtForPlatform(platform) }
 
 // WebTargetCoverPNG renders the same platform logo assets as GameStream in a
-// landscape composition for the browser target picker. Unlike Moonlight box
-// art, there is no client-side title overlay, so the logo is centered.
+// landscape composition for the browser target picker. The browser draws its
+// target title separately, so this image keeps the platform logo centered.
 func WebTargetCoverPNG(platform string) []byte {
 	platform = MachineCoverPlatform(platform)
 	generate, _ := webTargetCover.LoadOrStore(platform, sync.OnceValue(func() []byte {
@@ -55,16 +63,17 @@ func (s *Server) appAsset(w http.ResponseWriter, r *http.Request) {
 		reply(w, 400, "Invalid app asset ID")
 		return
 	}
-	for i, a := range s.apps {
+	apps, platforms, _ := s.targetSnapshot()
+	for i, a := range apps {
 		if a.ID == id {
 			platform := ""
-			if i < len(s.cfg.MachinePlatforms) {
-				platform = s.cfg.MachinePlatforms[i]
+			if i < len(platforms) {
+				platform = platforms[i]
 			}
 			w.Header().Set("Content-Type", "image/png")
 			w.Header().Set("Cache-Control", "private, max-age=86400")
 			w.Header().Set("X-Content-Type-Options", "nosniff")
-			w.Write(machineBoxArtForPlatform(platform))
+			w.Write(machineBoxArtForTarget(platform, a.Title))
 			return
 		}
 	}

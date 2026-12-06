@@ -88,6 +88,10 @@ func TestStartupConfigPreservesExistingFile(t *testing.T) {
 			if err := os.WriteFile(path, []byte(tc.data), 0600); err != nil {
 				t.Fatal(err)
 			}
+			before, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
 			cfg, created, err := loadServerConfig(path, true)
 			if created || (err != nil) != tc.invalid {
 				t.Fatalf("existing config must be loaded or rejected: created=%t, err=%v", created, err)
@@ -97,7 +101,7 @@ func TestStartupConfigPreservesExistingFile(t *testing.T) {
 			}
 			data, readErr := os.ReadFile(path)
 			info, statErr := os.Stat(path)
-			if readErr != nil || string(data) != tc.data || statErr != nil || info.Mode().Perm() != 0600 {
+			if readErr != nil || string(data) != tc.data || statErr != nil || info.Mode() != before.Mode() {
 				t.Fatal("startup modified an existing config or its permissions")
 			}
 		})

@@ -23,6 +23,9 @@ func TestLargePointerNegotiation(t *testing.T) {
 		{"short-buffer", 1, 38054, true, false},
 		{"no-fast-path", 1, 38055, false, false},
 		{"384-only", 2, 608299, true, false},
+		{"short-384-fallback-96", 3, 608298, true, true},
+		{"short-384-only", 2, 608298, true, false},
+		{"384-without-fast-path", 3, 608299, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			general := make([]byte, 20)
@@ -44,6 +47,12 @@ func TestLargePointerNegotiation(t *testing.T) {
 			limit := 32
 			if tc.want {
 				limit = 96
+			}
+			if tc.fast && tc.flags&2 != 0 && tc.buffer >= 608299 {
+				limit = 384
+			}
+			if got.extraLargePointer != (limit == 384) {
+				t.Fatal("384 capability ignored its prerequisites")
 			}
 			if c.cursorLimit != limit {
 				t.Fatalf("activation cursor limit=%d want=%d", c.cursorLimit, limit)

@@ -2,8 +2,95 @@ package bridge
 
 import (
 	"anykvm/internal/capture"
+	"fmt"
 	"testing"
 )
+
+type gameStreamCursorCapture struct {
+	directCapture
+	hide, openedHide bool
+}
+
+func (d *gameStreamCursorCapture) SetHideCursor(hide bool) { d.hide = hide }
+func (d *gameStreamCursorCapture) OpenWithFormat(w, h, fps int) error {
+	d.openedHide = d.hide
+	return d.directCapture.OpenWithFormat(w, h, fps)
+}
+
+func TestGameStreamEmbedsCursorAndRestoresConfiguredMode(t *testing.T) {
+	for _, rendering := range []string{"", "client", "remote"} {
+		for _, mouse := range []string{"absolute", "relative"} {
+			t.Run(fmt.Sprintf("%s/%s", rendering, mouse), func(t *testing.T) {
+				dev := &gameStreamCursorCapture{}
+				m := &MachineSession{Capture: dev, CursorRendering: rendering, MouseMode: mouse}
+				b := NewBridge([]*MachineSession{m}, "alt", 30, 0, 0)
+				b.SetGameStream(&takeoverServer{close: b.StopGameStream}, nil)
+				if err := b.Start(); err != nil {
+					t.Fatal(err)
+				}
+				defer b.Stop()
+				if err := b.StartGameStream(0, capture.VideoStreamOptions{Codec: "h264", Width: 640, Height: 480, FPS: 30}); err != nil {
+					t.Fatal(err)
+				}
+				dev.waitForRead(t)
+				if dev.openedHide {
+					t.Fatal("GameStream excluded the cursor")
+				}
+				if err := b.RestartGameStreamVideo(); err != nil {
+					t.Fatal(err)
+				}
+				dev.waitForRead(t)
+				if dev.openedHide {
+					t.Fatal("GameStream restart excluded the cursor")
+				}
+				b.ClaimWS()
+				b.OnClientConnected()
+				dev.waitForRead(t)
+				if dev.openedHide != (rendering != "remote") || m.CursorRendering != rendering {
+					t.Fatal("GameStream cursor override leaked into Web capture or configuration")
+				}
+				b.OnClientDisconnected()
+			})
+		}
+	}
+}
+
+func TestExtensionCursorCompositionRestartsAndRestoresPolicy(t *testing.T) {
+	dev := &gameStreamCursorCapture{}
+	m := &MachineSession{Capture: dev, CursorRendering: "client"}
+	b := NewBridge([]*MachineSession{m}, "", 30, 0, 0)
+	if err := b.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer b.Stop()
+	b.StartRDPWithDesktop("h264", capture.DesktopSize{Width: 640, Height: 480})
+	dev.waitForRead(t)
+	if !dev.openedHide {
+		t.Fatal("initial configured cursor policy lost")
+	}
+	if err := b.RequestCursorComposition(true); err != nil {
+		t.Fatal(err)
+	}
+	dev.waitForRead(t)
+	if dev.openedHide || m.CursorRendering != "client" {
+		t.Fatal("cursor was not composed or saved policy changed")
+	}
+	if err := b.RequestCursorComposition(false); err != nil {
+		t.Fatal(err)
+	}
+	dev.waitForRead(t)
+	if !dev.openedHide {
+		t.Fatal("cursor release did not restore configured mode")
+	}
+	if err := b.RequestCursorComposition(true); err != nil {
+		t.Fatal(err)
+	}
+	dev.waitForRead(t)
+	b.OnClientDisconnected()
+	if b.remoteCursor.Load() || m.CursorRendering != "client" {
+		t.Fatal("cursor override escaped session")
+	}
+}
 
 type remoteCursorDevice struct {
 	blockingCapture

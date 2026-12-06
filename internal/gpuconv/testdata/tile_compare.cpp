@@ -29,6 +29,9 @@ public:
 } barrier;
 void GroupMemoryBarrierWithGroupSync(){barrier.wait();}
 void InterlockedOr(std::atomic<uint> &value,uint bits){value.fetch_or(bits);}
+#ifdef TEST_GRAY
+#define BK_COMPARE_NON_GRAY(pixel) (((pixel)&255u)!=(((pixel)>>8)&255u)||(((pixel)>>8)&255u)!=(((pixel)>>16)&255u))
+#endif
 #include "tile_compare.hpp"
 void run(){for(uint y=0;y<3;y++)for(uint x=0;x<3;x++){
     std::vector<std::thread> lanes;
@@ -36,6 +39,18 @@ void run(){for(uint y=0;y<3;y++)for(uint x=0;x<3;x++){
     for(auto &lane:lanes)lane.join();
 }}
 int main(){
+#ifdef TEST_GRAY
+    for(uint i=0;i<source.size();i++){uint v=i&255u;source[i]=v|(v<<8)|(v<<16);}
+    run();if(flags!=std::vector<uint>(9,1)||current!=source)return 11;
+    previous=current;force=0;
+    for(auto &pixel:source)pixel^=0xff000000u;
+    run();if(flags!=std::vector<uint>(9,0))return 12;
+    source.back()^=1u;run();auto expected=std::vector<uint>(9,0);expected[8]=5;
+    if(flags!=expected)return 13;
+    previous=current;run();expected[8]=4;if(flags!=expected)return 14;
+    source.back()^=1u;run();expected[8]=1;if(flags!=expected)return 15;
+    return 0;
+#else
     run();if(flags!=std::vector<uint>(9,1)||current!=source)return 1;
     previous=current;force=0;run();if(flags!=std::vector<uint>(9,0))return 2;
     for(auto &pixel:source)pixel^=0xff000000;
@@ -47,4 +62,5 @@ int main(){
     run();if(flags!=std::vector<uint>(9,0))return 5;
     force=1;run();if(flags!=std::vector<uint>(9,1))return 6;
     return 0;
+#endif
 }

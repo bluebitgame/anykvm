@@ -17,25 +17,51 @@ class BuildTests(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
+    def test_universal_app_requires_both_successful_architecture_builds(self):
+        for failed in (None, "darwin/amd64"):
+            with self.subTest(failed=failed), tempfile.TemporaryDirectory() as temporary, \
+                    patch.object(build.subprocess, "check_output", return_value=json.dumps({
+                        "GOHOSTOS": "darwin", "GOHOSTARCH": "arm64", "CC": "clang"})), \
+                    patch.object(build.prepare_sources, "prepare"), \
+                    patch.object(build.prepare_sources, "notice_files", return_value=[]), \
+                    patch.object(build.prepare_runtime, "prepare", return_value=[]), \
+                    patch.object(build.package_macos_app, "package_universal") as package, \
+                    patch.dict(build.os.environ, {}, clear=False), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                def compile(target, *args):
+                    if target == failed:
+                        raise ValueError("compile failed")
+                with patch.object(build, "build_target", side_effect=compile):
+                    result = build.main(["--targets", "darwin/arm64", "darwin/amd64",
+                                         "--no-bootstrap", "--output", temporary])
+                self.assertEqual(result, int(failed is not None))
+                self.assertEqual(package.call_count, int(failed is None))
+
     def test_all_release_targets_enable_o3_for_c_and_cxx(self):
+        prefix_flag = f"-ffile-prefix-map={build.ROOT.as_posix()}=."
+        if " " in prefix_flag:
+            prefix_flag = f'"{prefix_flag}"'
         with patch.dict(build.os.environ, {}, clear=True):
             for target in build.TARGETS:
                 with self.subTest(target=target):
                     env = build.target_environment(target, "darwin/amd64", "clang")
                     for name in ("CGO_CFLAGS", "CGO_CXXFLAGS"):
-                        self.assertEqual(env[name], "-g -O3")
+                        self.assertEqual(env[name], f"-g -O3 {prefix_flag}")
 
     def test_release_o3_preserves_target_flags_and_overrides_lower_optimization(self):
         flags = '-I"/sdk with spaces/include" -O0 -DKEEP_ABI=1'
+        prefix_flag = f"-ffile-prefix-map={build.ROOT.as_posix()}=."
+        if " " in prefix_flag:
+            prefix_flag = f'"{prefix_flag}"'
         with patch.dict(build.os.environ, {
                 "CGO_CFLAGS": flags, "CGO_CXXFLAGS": "-O1 -std=c++17",
                 "ANYKVM_BUILD_WINDOWS_ARM64_CGO_CFLAGS": flags + " -DARM64_TARGET=1"}, clear=True):
             native = build.target_environment("darwin/amd64", "darwin/amd64", "clang")
             cross = build.target_environment("windows/arm64", "darwin/amd64", "clang")
-            self.assertEqual(native["CGO_CFLAGS"], flags + " -O3")
-            self.assertEqual(native["CGO_CXXFLAGS"], "-O1 -std=c++17 -O3")
-            self.assertEqual(cross["CGO_CFLAGS"], flags + " -DARM64_TARGET=1 -O3")
-            self.assertEqual(cross["CGO_CXXFLAGS"], "-g -O3")
+            self.assertEqual(native["CGO_CFLAGS"], f"{flags} -O3 {prefix_flag}")
+            self.assertEqual(native["CGO_CXXFLAGS"], f"-O1 -std=c++17 -O3 {prefix_flag}")
+            self.assertEqual(cross["CGO_CFLAGS"], f"{flags} -DARM64_TARGET=1 -O3 {prefix_flag}")
+            self.assertEqual(cross["CGO_CXXFLAGS"], f"-g -O3 {prefix_flag}")
 
     def test_only_linux_builds_require_shader_compilation(self):
         for target in ("darwin/amd64", "windows/arm64", "linux/arm64"):
@@ -192,6 +218,33 @@ class BuildTests(unittest.TestCase):
                 self.assertTrue((Path(temporary) / "linux-arm64" / "anykvm").is_file())
                 for notice, relative in notices:
                     self.assertEqual((Path(temporary) / "linux-arm64" / relative).read_bytes(), notice.read_bytes())
+
+    def test_windows_launcher_is_packaged_and_failed_rebuild_preserves_both_binaries(self):
+        with tempfile.TemporaryDirectory() as temporary, \
+                patch.object(build.shutil, "which", return_value="cc"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            output = Path(temporary)
+            commands = []
+
+            def compile(args, **kwargs):
+                commands.append(args)
+                Path(args[args.index("-o") + 1]).write_bytes(b"original")
+
+            with patch.object(build.subprocess, "run", side_effect=compile):
+                build.build_target("windows/amd64", output, {"CC": "cc"})
+            self.assertIn("-ldflags=-s -w -H=windowsgui", commands[1])
+            self.assertEqual(commands[1][-1], "./cmd/launcher")
+
+            def fail_launcher(args, **kwargs):
+                if args[-1] == "./cmd/launcher":
+                    raise subprocess.CalledProcessError(1, "go")
+                Path(args[args.index("-o") + 1]).write_bytes(b"replacement")
+
+            with patch.object(build.subprocess, "run", side_effect=fail_launcher):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    build.build_target("windows/amd64", output, {"CC": "cc"})
+            for name in ("anykvm.exe", "launcher.exe"):
+                self.assertEqual((output / "windows-amd64" / name).read_bytes(), b"original")
 
     def test_rebuild_removes_only_previous_managed_files_and_failure_preserves_bundle(self):
         with tempfile.TemporaryDirectory() as temporary, \

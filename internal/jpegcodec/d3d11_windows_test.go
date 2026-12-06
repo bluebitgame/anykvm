@@ -35,8 +35,9 @@ func windowsJPEGFixtureCompiler(t *testing.T) []string {
 	return words
 }
 
-// Exercise the actual Windows FXC optimizer without requiring a capture device
-// or GPU. A runaway entropy compilation must fail this test rather than hang.
+// Exercise production's runtime FXC specialization without a capture device or
+// GPU. Offline O3 compilation has a separate build-time optimization policy.
+// A runaway runtime compilation must fail this test rather than hang.
 func TestD3D11JPEGEntropyCompile(t *testing.T) {
 	words := windowsJPEGFixtureCompiler(t)
 	executable := filepath.Join(t.TempDir(), "jpeg-compile.exe")
@@ -58,19 +59,31 @@ func TestD3D11JPEGEntropyCompile(t *testing.T) {
 	t.Logf("%s", output)
 }
 
+func buildWindowsJPEGFixture(t *testing.T) string {
+	t.Helper()
+	words := windowsJPEGFixtureCompiler(t)
+	executable := filepath.Join(t.TempDir(), "jpeg-fixture.exe")
+	arguments := append(words[1:], "testdata/d3d11_jpeg_fixture.c", "-O2", "-ld3d11", "-ldxgi", "-ldxguid", "-o", executable)
+	if out, err := exec.Command(words[0], arguments...).CombinedOutput(); err != nil {
+		t.Fatalf("build: %v\n%s", err, out)
+	}
+	return executable
+}
+
+// Compile against production internals even on hosts without feature level 11.
+// Hardware opt-in must not hide obsolete buffer/cache fields in this fixture.
+func TestD3D11JPEGFixtureBuild(t *testing.T) {
+	buildWindowsJPEGFixture(t)
+}
+
 // Synthetic keyed-mutex textures exercise the production GPU pipeline. A second
 // mode uploads known coefficients to check Huffman/packing byte for byte.
 func TestD3D11JPEGShader(t *testing.T) {
 	if os.Getenv("ANYKVM_TEST_WINDOWS_GPU_JPEG") == "" {
 		t.Skip("set ANYKVM_TEST_WINDOWS_GPU_JPEG=1 on a Windows GPU host")
 	}
-	words := windowsJPEGFixtureCompiler(t)
+	executable := buildWindowsJPEGFixture(t)
 	dir := t.TempDir()
-	executable := filepath.Join(dir, "jpeg-fixture.exe")
-	arguments := append(words[1:], "testdata/d3d11_jpeg_fixture.c", "-O2", "-ld3d11", "-ldxgi", "-ldxguid", "-o", executable)
-	if out, err := exec.Command(words[0], arguments...).CombinedOutput(); err != nil {
-		t.Fatalf("build: %v\n%s", err, out)
-	}
 	shader := filepath.Join(dir, "jpeg.hlsl")
 	if err := os.WriteFile(shader, []byte(jpegComputeShader), 0600); err != nil {
 		t.Fatal(err)

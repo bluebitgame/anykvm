@@ -68,6 +68,14 @@ func NewHotkeyMatcher(mod string, numMachines int) *HotkeyMatcher {
 	return h
 }
 
+func (h *HotkeyMatcher) setMachineCount(count int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.numMachines = count
+	clear(h.swallowed)
+	clear(h.heldModKeys)
+}
+
 func (h *HotkeyMatcher) isModKey(code uint8) bool {
 	for _, m := range h.modKeys {
 		if code == m {

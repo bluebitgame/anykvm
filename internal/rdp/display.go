@@ -158,16 +158,17 @@ func (c *client) desktopLoop(initial capture.DesktopSize) {
 	if err != nil {
 		c.lifeMu.Unlock()
 		logging.Infof("rdp: %s: capture startup: %v", c.conn.RemoteAddr(), err)
-		c.close()
+		c.closeWithReason("capture startup failed")
 		return
 	}
 	c.input.activate(c.s.cfg.HID)
+	c.pointerInitializing.Store(false)
 	c.s.wg.Add(1)
 	go func() {
 		defer c.s.wg.Done()
 		if err := c.runVideo(progressive); err != nil {
 			logging.Infof("rdp: video: %v", err)
-			c.close()
+			c.closeWithReason("video loop failed")
 		}
 	}()
 	c.lifeMu.Unlock()

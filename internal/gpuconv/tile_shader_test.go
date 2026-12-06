@@ -41,11 +41,19 @@ func TestSharedTileCompareShader(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "tile_compare.hpp"), []byte(source), 0600); err != nil {
 		t.Fatal(err)
 	}
-	program := filepath.Join(dir, "tile-compare")
-	if out, err := exec.Command(compiler, "-std=c++17", "-O2", "-pthread", "-I"+dir, "testdata/tile_compare.cpp", "-o", program).CombinedOutput(); err != nil {
-		t.Fatalf("compile shared GPU kernel: %v\n%s", err, out)
-	}
-	if out, err := exec.Command(program).CombinedOutput(); err != nil {
-		t.Fatalf("execute shared GPU kernel: %v\n%s", err, out)
+	for _, variant := range []string{"reference", "grayscale"} {
+		t.Run(variant, func(t *testing.T) {
+			program := filepath.Join(dir, "tile-compare-"+variant)
+			args := []string{"-std=c++17", "-O2", "-pthread", "-I" + dir, "testdata/tile_compare.cpp", "-o", program}
+			if variant == "grayscale" {
+				args = append(args, "-DTEST_GRAY")
+			}
+			if out, err := exec.Command(compiler, args...).CombinedOutput(); err != nil {
+				t.Fatalf("compile shared GPU kernel: %v\n%s", err, out)
+			}
+			if out, err := exec.Command(program).CombinedOutput(); err != nil {
+				t.Fatalf("execute shared GPU kernel: %v\n%s", err, out)
+			}
+		})
 	}
 }

@@ -8,6 +8,7 @@ struct bk_vk_frame_job {
     VkDescriptorSet sets[7];
     buffer plan,params,passes[3][4],snapshot,readback[3],matrix;
     progressive_sampled sampled;
+    bk_vk_image *source_image,*previous_image;
     uint32_t tiles,phase,tile_mode,meta_words;
     bk_progressive_frame_output output;
 };
@@ -16,6 +17,7 @@ static void vk_frame_destroy(bk_vk_progressive *p,bk_vk_frame_job *j) {
     if(j->fence)v->DestroyFence(v->device,j->fence,NULL);
     if(j->view.commands)v->DestroyCommandPool(v->device,j->view.commands,NULL);
     if(j->pool)v->DestroyDescriptorPool(v->device,j->pool,NULL);
+    bk_vk_image_free(j->source_image);bk_vk_image_free(j->previous_image);
     buffer_free(v,&j->matrix);progressive_sampled_free(v,&j->sampled);buffer_free(v,&j->plan);buffer_free(v,&j->params);buffer_free(v,&j->snapshot);
     for(int i=0;i<3;i++){for(int b=0;b<4;b++)buffer_free(v,&j->passes[i][b]);buffer_free(v,&j->readback[i]);}
     bk_progressive_frame_output_free(&j->output);free(j);
@@ -25,6 +27,7 @@ static void vk_frame_pool_free(bk_vk_progressive *p) {
 }
 void bk_vk_frame_free(bk_vk_progressive *p,bk_vk_frame_job *j) {
  if(!j)return;if(j->phase!=2){vk_frame_destroy(p,j);return;}
+ bk_vk_image_free(j->source_image);bk_vk_image_free(j->previous_image);j->source_image=j->previous_image=NULL;
  bk_progressive_frame_output_free(&j->output);j->phase=0;
  j->next=p->frame_spares;p->frame_spares=j;
 }
@@ -78,7 +81,7 @@ uint32_t bk_vk_progressive_frame_capacity(bk_vk_progressive *p) {
 int bk_vk_frame_submit(bk_vk_progressive *p,bk_vk_image *image,const uint32_t *parameters,size_t words,
     uint32_t quant,uint32_t budget,uint32_t first,bk_vk_frame_job **out,char *error,size_t capacity) {
     uint32_t mode=first>>16,nv12=mode&1,planar=(mode>>1)&1;first&=65535;
-    if((nv12&&p&&p->entropy)||mode>2||(planar&&(nv12||!p||p->entropy||first!=100||budget)))return -1;
+    if((nv12&&p&&p->entropy)||(mode>2&&mode!=4)||(mode==4&&p&&p->entropy)||(planar&&(nv12||!p||p->entropy||first!=100||budget)))return -1;
     if(!p||!out||!p->frame_pipelines[2]||quant<6||quant>15||budget>16384||(first!=50&&first!=100)||
        (image&&(!bk_progressive_surface_moves_validate(parameters,words)||image->context->device!=p->v->device||image->nv12!=(int)nv12||
         image->width!=parameters[0]||image->height!=parameters[1]||(!p->native_float&&parameters[3])))||(!image&&!p->analyzer.valid)) {
@@ -100,8 +103,12 @@ int bk_vk_frame_submit(bk_vk_progressive *p,bk_vk_image *image,const uint32_t *p
     if(image){memcpy(values,parameters,words*4);values[2]=image->pitch;}else {values[4]=w;values[5]=h;}
     values[count]=budget;values[count+1]=first;values[count+2]=quant;
     int reset=0;
+    int retained=raw&&!nv12&&!planar&&p->frame_pipelines[11]&&(image?bk_progressive_sample_direct(values):(p->analyzer.options&BK_FRAME_RETAINED)!=0);
+    // Vulkan buffers cannot be destroyed while an earlier frame still uses
+    // them. Only a materialized/retained transition needs this queue drain.
+    if(image&&p->analyzer.width&&retained!=((p->analyzer.options&BK_FRAME_RETAINED)!=0))vk_queue_wait(v,v->queue);
     if(image&&bk_frame_surface_prepare(v,&p->analyzer,values,quant|(first<<8)|(nv12<<24),
-        BK_FRAME_SEPARATE|BK_FRAME_PROGRESSIVE|(p->native_float?BK_FRAME_FLOAT_PIXELS:0),0,&reset,error,capacity))goto failed;
+        (retained?BK_FRAME_RETAINED:BK_FRAME_SEPARATE)|BK_FRAME_PROGRESSIVE|(p->native_float?BK_FRAME_FLOAT_PIXELS:0),0,&reset,error,capacity))goto failed;
     if(reset)values[10]=1;
     int direct=image&&p->native_float&&bk_progressive_sample_direct(values),sampled=image&&p->native_float&&!direct;
     if(image&&p->native_float){
@@ -128,9 +135,14 @@ int bk_vk_frame_submit(bk_vk_progressive *p,bk_vk_image *image,const uint32_t *p
     VkDescriptorSetAllocateInfo sets={.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,.descriptorPool=j->pool,.descriptorSetCount=7,.pSetLayouts=layouts};
     TRY(v->AllocateDescriptorSets(v->device,&sets,j->sets));
     }
-    p->analyzer.inplace=image&&!reset&&bk_progressive_surface_inplace(values);
-    buffer *source=image?&image->output:&p->analyzer.previous;
-    buffer *surface[]={source,&j->params,p->analyzer.inplace?&p->analyzer.previous:&p->analyzer.current,&p->analyzer.previous,&j->plan,&p->analyzer.quality};
+    p->analyzer.inplace=image&&!retained&&!reset&&bk_progressive_surface_inplace(values);
+    buffer *source=image?&image->output:retained?&p->baseline_image->output:&p->analyzer.previous;
+    buffer *history=retained?(reset||!p->baseline_image?source:&p->baseline_image->output):&p->analyzer.previous;
+    if(retained) {
+        j->source_image=image?image:p->baseline_image;bk_vk_image_retain(j->source_image);
+        j->previous_image=reset||!p->baseline_image?j->source_image:p->baseline_image;bk_vk_image_retain(j->previous_image);
+    }
+    buffer *surface[]={source,&j->params,retained?source:p->analyzer.inplace?&p->analyzer.previous:&p->analyzer.current,history,&j->plan,&p->analyzer.quality};
     vk_frame_descriptors(v,j->sets[0],surface);
 
 
@@ -152,11 +164,11 @@ int bk_vk_frame_submit(bk_vk_progressive *p,bk_vk_image *image,const uint32_t *p
             buffer_reserve(v,&j->passes[i][2],bk_progressive_info_bytes(m),0,read|VK_BUFFER_USAGE_TRANSFER_DST_BIT,error,capacity)<0||
             buffer_reserve(v,&j->passes[i][3],(p->native_float?bk_progressive_float_scratch_bytes(m):bk_progressive_scratch_bytes(m)),0,read|VK_BUFFER_USAGE_TRANSFER_DST_BIT,error,capacity)<0;
         if(!bad){memcpy(j->passes[i][0].mapped,m,mwords*4);bad=flush_buffer(v,&j->passes[i][0],error,capacity)<0;}free(m);if(bad)goto failed;
-        buffer *select[]={source,&j->params,&j->passes[i][0],&p->analyzer.previous,&j->plan,&p->analyzer.quality};
+        buffer *select[]={source,&j->params,&j->passes[i][0],history,&j->plan,&p->analyzer.quality};
         vk_frame_descriptors(v,j->sets[1+i*2],select);
         buffer *codec[]={image&&!p->analyzer.inplace?&p->analyzer.current:&p->analyzer.previous,&j->passes[i][0],&p->coefficients,&j->passes[i][1],&j->passes[i][2],&j->passes[i][3]};
         if(raw) {
-            buffer *exported[]={source,&j->params,&j->passes[i][0],image&&!p->analyzer.inplace?&p->analyzer.current:&p->analyzer.previous,&j->passes[i][3],&j->passes[i][2]};
+            buffer *exported[]={source,&j->params,&j->passes[i][0],retained?source:image&&!p->analyzer.inplace?&p->analyzer.current:&p->analyzer.previous,&j->passes[i][3],&j->passes[i][2]};
             vk_frame_descriptors(v,j->sets[2+i*2],exported);
         } else {vk_frame_descriptors(v,j->sets[2+i*2],codec);
           }
@@ -178,17 +190,20 @@ int bk_vk_frame_submit(bk_vk_progressive *p,bk_vk_image *image,const uint32_t *p
     if(reset||values[10]){v->CmdFillBuffer(cmd->command,p->analyzer.quality.buffer,0,(n+1)*4,0);
         VkMemoryBarrier clear={.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT,.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT};
         v->CmdPipelineBarrier(cmd->command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&clear,0,NULL,0,NULL);}
-    if(image&&!reset&&(values[11]&2)&&!values[10]&&!p->analyzer.inplace) {
+    if(image&&!retained&&!reset&&(values[11]&(2|32))&&!values[10]&&!p->analyzer.inplace) {
         VkBufferCopy history={.size=(VkDeviceSize)w*h*((p->analyzer.options&BK_FRAME_FLOAT_PIXELS)?12:4)};
         v->CmdCopyBuffer(cmd->command,p->analyzer.previous.buffer,p->analyzer.current.buffer,1,&history);
         VkMemoryBarrier copied={.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT,.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT};
         v->CmdPipelineBarrier(cmd->command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&copied,0,NULL,0,NULL);
     }
     v->CmdBindDescriptorSets(cmd->command,VK_PIPELINE_BIND_POINT_COMPUTE,p->surface_layout,0,1,&j->sets[0],0,NULL);
-    v->CmdBindPipeline(cmd->command,VK_PIPELINE_BIND_POINT_COMPUTE,p->frame_pipelines[direct?9:(nv12?4:0)+(image?0:1)]);
+    VkPipeline comparison=p->frame_pipelines[retained?11:direct?9:nv12?4:0];
+    v->CmdBindPipeline(cmd->command,VK_PIPELINE_BIND_POINT_COMPUTE,image?comparison:p->frame_pipelines[1]);
     int sparse=image&&(values[11]&2)&&!values[10];
-    if(sparse){v->CmdBindPipeline(cmd->command,VK_PIPELINE_BIND_POINT_COMPUTE,p->frame_pipelines[1]);v->CmdDispatch(cmd->command,(n+63)/64,1,1);jpeg_compute_barrier(cmd);v->CmdBindPipeline(cmd->command,VK_PIPELINE_BIND_POINT_COMPUTE,p->frame_pipelines[direct?9:(nv12?4:0)]);}
+    if(sparse || (image && (values[11]&32) && !values[10])){v->CmdBindPipeline(cmd->command,VK_PIPELINE_BIND_POINT_COMPUTE,p->frame_pipelines[1]);v->CmdDispatch(cmd->command,(n+63)/64,1,1);jpeg_compute_barrier(cmd);v->CmdBindPipeline(cmd->command,VK_PIPELINE_BIND_POINT_COMPUTE,comparison);}
     uint32_t comparisons=image?bk_progressive_surface_comparisons(values):n;
+    j->output.comparison_total=image?n:0;
+    j->output.comparison_candidates=j->output.comparison_actual=image?comparisons:0;
     if(comparisons)v->CmdDispatch(cmd->command,image?(sparse?comparisons:(w+63)/64):(n+63)/64,image&&!sparse?(h+63)/64:1,1);jpeg_compute_barrier(cmd);
     v->CmdBindDescriptorSets(cmd->command,VK_PIPELINE_BIND_POINT_COMPUTE,p->surface_layout,0,1,&j->sets[1],0,NULL);
     v->CmdBindPipeline(cmd->command,VK_PIPELINE_BIND_POINT_COMPUTE,p->frame_pipelines[2]);v->CmdDispatch(cmd->command,1,1,1);jpeg_compute_barrier(cmd);
@@ -201,7 +216,7 @@ int bk_vk_frame_submit(bk_vk_progressive *p,bk_vk_image *image,const uint32_t *p
             VkMemoryBarrier clear={.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT,.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT};
             v->CmdPipelineBarrier(cmd->command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&clear,0,NULL,0,NULL);
             v->CmdBindDescriptorSets(cmd->command,VK_PIPELINE_BIND_POINT_COMPUTE,p->surface_layout,0,1,&j->sets[2+i*2],0,NULL);
-            v->CmdBindPipeline(cmd->command,VK_PIPELINE_BIND_POINT_COMPUTE,p->frame_pipelines[planar?8:nv12?7:3]);
+            v->CmdBindPipeline(cmd->command,VK_PIPELINE_BIND_POINT_COMPUTE,p->frame_pipelines[retained?(mode==4?13:12):mode==4?10:planar?8:nv12?7:3]);
             v->CmdDispatchIndirect(cmd->command,j->plan.buffer,bk_progressive_phase_dispatch_offset(n,i,2));jpeg_compute_barrier(cmd);continue;
         }
         v->CmdBindDescriptorSets(cmd->command,VK_PIPELINE_BIND_POINT_COMPUTE,v->layout,0,1,&j->sets[2+i*2],0,NULL);
@@ -210,11 +225,15 @@ int bk_vk_frame_submit(bk_vk_progressive *p,bk_vk_image *image,const uint32_t *p
     progressive_transfer_barrier(cmd);VkDeviceSize offset=(n*2+3)*4;vk_frame_copy(cmd,&j->snapshot,0,&j->plan,offset);
     for(uint32_t i=0;i<pass_count;i++)for(int b=0;b<2;b++) {buffer *src=&j->passes[i][b?2:0];vk_frame_copy(cmd,&j->snapshot,offset,src,src->size);offset+=src->size;}
     progressive_host_barrier(cmd);if(vk_frame_enqueue(j,error,capacity)<0)goto failed;
-    if(image){bk_frame_analyzer_ready(&p->analyzer);bk_frame_analyzer_commit(&p->analyzer);}
+    if(image){
+        bk_frame_analyzer_ready(&p->analyzer);bk_frame_analyzer_commit(&p->analyzer);
+        bk_vk_image_free(p->baseline_image);p->baseline_image=retained?image:NULL;bk_vk_image_retain(p->baseline_image);
+    }
     free(values);*out=j;return 0;
 failed:free(values);bk_vk_frame_free(p,j);return -1;
 }
 int bk_vk_frame_poll(bk_vk_progressive *p,bk_vk_frame_job *j,bk_progressive_frame_output **out,char *error,size_t capacity) {
+    if(j->phase==2){*out=&j->output;return 0;}
     bk_vk *v=&j->view;VkResult status=v->GetFenceStatus(v->device,j->fence);
     if(status==VK_NOT_READY)return 1;
     if(status!=VK_SUCCESS){vk_queue_wait(v,v->queue);snprintf(error,capacity,"Vulkan frame fence: %d",status);return -1;}
@@ -236,6 +255,7 @@ int bk_vk_frame_poll(bk_vk_progressive *p,bk_vk_frame_job *j,bk_progressive_fram
         if(invalidate_buffer(v,&j->readback[i],error,capacity)<0)return -1;
         r->packed=j->readback[i].mapped;r->borrowed=1;
     }
+    if(bk_progressive_frame_ict8_view(&j->output,j->output.passes[0].packed)){snprintf(error,capacity,"invalid Vulkan ICT8 export");return -1;}
     j->phase=2;*out=&j->output;return 0;
 }
 

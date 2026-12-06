@@ -156,11 +156,15 @@ done:
     }
     return hr;
 }
-static HRESULT queue_packet(bk_wasapi *s, const BYTE *data, UINT32 frames, DWORD flags) {
+static HRESULT queue_packet(bk_wasapi *s, const BYTE *data, UINT32 frames, DWORD flags, uint64_t position, uint64_t captured) {
     EnterCriticalSection(&s->lock);
-    int result = bk_pcm_queue_push(&s->queue, data, (size_t)frames * 4,
+    int result=0;
+    if(!captured || (flags&AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR)) {
+        bk_pcm_queue_reset(&s->queue); // Do not label an uncertain packet fresh.
+    } else result = bk_pcm_queue_push_timed(&s->queue, data, (size_t)frames * 4,
                                    (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0,
-                                   (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) != 0);
+                                   (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) != 0,
+                                   captured,(int64_t)(position/48000u*1000000u+position%48000u*1000000u/48000u));
     LeaveCriticalSection(&s->lock);
     return result < 0 ? E_INVALIDARG : S_OK;
 }
@@ -213,10 +217,11 @@ static DWORD WINAPI capture_worker(void *opaque) {
             BYTE *data = NULL;
             UINT32 frames = 0;
             DWORD flags = 0;
-            hr = IAudioCaptureClient_GetBuffer(s->capture, &data, &frames, &flags, NULL, NULL);
+            UINT64 position=0,captured=0;
+            hr = IAudioCaptureClient_GetBuffer(s->capture, &data, &frames, &flags, &position, &captured);
             if (FAILED(hr))
                 break;
-            HRESULT queued = frames ? queue_packet(s, data, frames, flags) : S_OK;
+            HRESULT queued = frames ? queue_packet(s, data, frames, flags, position, captured) : S_OK;
             hr = IAudioCaptureClient_ReleaseBuffer(s->capture, frames);
             if (SUCCEEDED(hr))
                 hr = queued;
@@ -276,9 +281,15 @@ bk_wasapi *bk_wasapi_open(const char *selector, char *error, size_t capacity) {
     }
     return s;
 }
-size_t bk_wasapi_read(bk_wasapi *s, uint8_t *data, size_t capacity, uint64_t *epoch) {
+size_t bk_wasapi_read(bk_wasapi *s, uint8_t *data, size_t capacity, uint64_t *epoch, uint64_t *age, int64_t *presentation) {
     EnterCriticalSection(&s->lock);
-    size_t size = bk_pcm_queue_read(&s->queue, data, capacity, epoch);
+    uint64_t captured=0;
+    size_t size = bk_pcm_queue_read_timed(&s->queue, data, capacity, epoch, &captured, presentation);
+    LARGE_INTEGER counter,frequency;
+    QueryPerformanceCounter(&counter);QueryPerformanceFrequency(&frequency);
+    uint64_t now=(uint64_t)counter.QuadPart/(uint64_t)frequency.QuadPart*10000000u+
+        (uint64_t)counter.QuadPart%(uint64_t)frequency.QuadPart*10000000u/(uint64_t)frequency.QuadPart;
+    *age=bk_pcm_capture_age(now,captured);
     LeaveCriticalSection(&s->lock);
     return size;
 }

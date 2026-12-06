@@ -44,6 +44,12 @@ func TestProgressiveGPUDisabledPolicy(t *testing.T) {
 						}
 						return &failedProgressiveCodec{}, nil
 					})
+				if !cpuAvailable {
+					if !errors.Is(err, errProgressiveNativeUnavailable) || encoder != nil || cpuCalls != 1 {
+						t.Fatalf("missing native CPU error: %v", err)
+					}
+					return
+				}
 				if err != nil || cpuCalls != 1 || encoder.required || encoder.gpuSurface() {
 					t.Fatalf("invalid CPU fallback: %v", err)
 				}
@@ -70,7 +76,7 @@ func TestProgressiveAutoGPUSelection(t *testing.T) {
 			{"GPU", nil, nil},
 			{"unsupported GPU", errors.New("no supported device"), nil},
 			{"GPU initialization failure", errors.New("shader compilation failed"), nil},
-			{"Go fallback", errors.New("no supported device"), errProgressiveNativeUnavailable},
+			{"no native backend", errors.New("no supported device"), errProgressiveNativeUnavailable},
 		} {
 			t.Run(mode+"/"+tc.name, func(t *testing.T) {
 				compute := &backendProbeCompute{}
@@ -93,6 +99,12 @@ func TestProgressiveAutoGPUSelection(t *testing.T) {
 					}
 					return cpu, nil
 				})
+				if tc.gpuErr != nil && tc.cpuErr != nil {
+					if !errors.Is(err, tc.cpuErr) || e != nil || !reflect.DeepEqual(calls, []string{"gpu", "cpu:" + mode}) {
+						t.Fatalf("missing native backend error: %v", err)
+					}
+					return
+				}
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -147,22 +159,20 @@ func (e *failedProgressiveCodec) name() string { return "injected failure" }
 
 func TestProgressiveNativeFailure(t *testing.T) {
 	pixels := progressivePixels(64, 64, "gradient")
-	r := bitmapRect{0, 0, 64, 64}
-	for _, first := range []bool{true, false} {
-		native := &failedProgressiveCodec{}
-		e := &progressiveEncoder{native: native, first: first, w: 64, h: 64, quantization: 8}
-		got, err := e.encode(pixels, 64, 64, []bitmapRect{r}, 17)
-		if err != nil || !bytes.Equal(got, encodeProgressive(pixels, 64, 64, r, 17, first, 8)) || !native.closed || e.native != nil {
-			t.Fatalf("unsafe native fallback: first=%v err=%v", first, err)
+	for _, required := range []bool{false, true} {
+		for _, first := range []bool{false, true} {
+			native := &failedProgressiveCodec{}
+			e := &progressiveEncoder{native: native, first: first, required: required, w: 64, h: 64, quantization: 8}
+			wire, err := e.encode(pixels, 64, 64, []bitmapRect{{0, 0, 64, 64}}, 17)
+			if err == nil || wire != nil || native.closed || e.native != native || e.first != first {
+				t.Fatalf("native failure changed unsent state: required=%t first=%t err=%v", required, first, err)
+			}
+			e.close()
+			if !native.closed {
+				t.Fatal("native context leaked")
+			}
 		}
-		e.close()
 	}
-	native := &failedProgressiveCodec{}
-	e := &progressiveEncoder{native: native, first: true, required: true, quantization: 8}
-	if _, err := e.encode(pixels, 64, 64, []bitmapRect{r}, 17); err == nil || e.native == nil || native.closed {
-		t.Fatal("required native mode silently switched to Go")
-	}
-	e.close()
 }
 
 func progressivePixels(w, h int, pattern string) []byte {
@@ -278,10 +288,10 @@ func testProgressiveNativeMatchesGo(t *testing.T, mode string) {
 }
 
 func TestProgressiveBackendLifecycle(t *testing.T) {
-	t.Setenv("ANYKVM_RDP_PROGRESSIVE_BACKEND", "go")
+	t.Setenv("ANYKVM_RDP_PROGRESSIVE_BACKEND", "native-scalar")
 	e, err := newProgressiveEncoder(0)
-	if err != nil || e.backend() != "Go" {
-		t.Fatalf("Go selection failed: %v", err)
+	if err != nil || e.native == nil || e.backend() == "Go" {
+		t.Fatalf("C scalar selection failed: %v", err)
 	}
 	pixels := progressivePixels(128, 128, "solid")
 	for _, rects := range [][]bitmapRect{{{-1, 0, 64, 64}}, {{1, 0, 64, 64}}, {{0, 0, 129, 128}}, {{0, 0, 128, 129}}, {{0, 0, 0, 64}}} {
@@ -300,9 +310,11 @@ func TestProgressiveBackendLifecycle(t *testing.T) {
 	if _, err := e.encode(pixels, 128, 128, nil, 1); err == nil {
 		t.Fatal("closed encoder accepted a frame")
 	}
-	t.Setenv("ANYKVM_RDP_PROGRESSIVE_BACKEND", "unknown")
-	if _, err := newProgressiveEncoder(0); err == nil {
-		t.Fatal("invalid backend selection accepted")
+	for _, invalid := range []string{"unknown", "go"} {
+		t.Setenv("ANYKVM_RDP_PROGRESSIVE_BACKEND", invalid)
+		if _, err := newProgressiveEncoder(0); err == nil {
+			t.Fatalf("invalid backend %q accepted", invalid)
+		}
 	}
 	for _, mode := range []string{"native", "native-scalar", "native-sse2", "native-ssse3", "native-sse41", "native-sse42", "native-avx", "native-avx2", "native-avx512"} {
 		t.Setenv("ANYKVM_RDP_PROGRESSIVE_BACKEND", mode)

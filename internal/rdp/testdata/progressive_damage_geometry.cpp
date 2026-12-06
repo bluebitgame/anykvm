@@ -11,7 +11,7 @@ int main() {
         if((int64_t)dw*fh>(int64_t)dh*fw)fh=(int64_t)dh*fw/dw;else fw=(int64_t)dw*fh/dh;
         fw=std::max(1,fw);fh=std::max(1,fh);int left=(width-fw)/2,top=(height-fh)/2;
         for(auto r:{bk_rfx_damage_rect{0,0,1,1},{8,4,9,5},{16,8,17,9}}) {
-            bk_rfx_damage hint={7,1,2,sw,sh,1,&r,1,nullptr,0};
+            bk_rfx_damage hint={7,1,2,sw,sh,1,&r,1};
             std::vector<uint8_t> mask(((width+63)/64)*((height+63)/64));
             assert(bk_rfx_damage_candidates(mask.data(),&state,&hint,width,height,rotation,left,top,fw,fh,0));
             for(int y=top;y<top+fh;y++)for(int x=left;x<left+fw;x++) {

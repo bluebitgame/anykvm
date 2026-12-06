@@ -113,15 +113,17 @@ func TestNativeGPUCaptureDamageCopy(t *testing.T) {
 	ca, cb := false, false
 	for step := 0; step < 2; step++ {
 		d := &jpegcodec.DesktopDamage{Stream: 55, Previous: uint64(step), Sequence: uint64(step + 1), SourceWidth: w, SourceHeight: h, Valid: true}
+		windowBounds := image.Rect(0, 0, 64, 64)
 		if step == 1 {
 			next := bytes.Clone(pixels)
 			for y := 0; y < 64; y++ {
 				copy(next[(y*w+192)*4:(y*w+256)*4], pixels[y*w*4:(y*w+64)*4])
 			}
 			pixels = next
-			d.Moves = []jpegcodec.DesktopMove{{Source: image.Rect(0, 0, 64, 64), Destination: image.Rect(192, 0, 256, 64)}}
+			windowBounds = image.Rect(192, 0, 256, 64)
 			d.Rects = []image.Rectangle{image.Rect(0, 0, 64, 64), image.Rect(192, 0, 256, 64)}
 		}
+		d.Window = &jpegcodec.DesktopWindow{ID: 1, Bounds: windowBounds}
 		full := *d
 		full.Rects = []image.Rectangle{image.Rect(0, 0, w, h)}
 		fa, err := a.SubmitDamage(nil, pixels, nil, progressiveBGRA, w, h, 100, 0, false, d)

@@ -30,6 +30,11 @@ and port. Put credentials in `ard.username` and either `password_env` or
 limited to 63 UTF-8 bytes without NUL. Configurations containing passwords are
 saved with private Unix permissions.
 
+The Web settings Target editor exposes Username and Password after Source and
+Mode. Stored passwords stay masked; an unchanged or empty password field keeps
+the saved value. Save & Apply updates credentials for subsequent upstream
+connections without restarting the service or closing an authenticated session.
+
 - `codec: auto` (default) and `hevc` select experimental HEVC. High Performance
   H.264 is not implemented: `h264` fails with `fallback: deny`, while
   `fallback: vnc` starts an ordinary RFB session directly.

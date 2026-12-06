@@ -207,8 +207,9 @@ func (d *screenDevice) restoreVirtualDesktopLocked() error {
 		return err
 	}
 	session := d.virtualDisplay
+	logging.Basicf("capture: CGVirtualDisplay id=%d restoring physical desktop", d.displayIDLocked())
 	idleRestored, idleError, err := session.backend.restore()
-	logging.Infof("capture: CGVirtualDisplay id=%d restore_ms=%.1f in_process=true idle_mode_restored=%t idle_mode_error=%q error=%v", d.displayIDLocked(), float64(time.Since(started))/float64(time.Millisecond), idleRestored, idleError, err)
+	logging.Basicf("capture: CGVirtualDisplay id=%d restore_ms=%.1f in_process=true idle_mode_restored=%t idle_mode_error=%q error=%v", d.displayIDLocked(), float64(time.Since(started))/float64(time.Millisecond), idleRestored, idleError, err)
 	if err != nil {
 		return fmt.Errorf("CGVirtualDisplay restore: %w", err)
 	}

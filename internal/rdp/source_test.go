@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"crypto/tls"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"sync"
 	"testing"
 	"time"
 
+	"anykvm/internal/audiodec"
 	"anykvm/internal/bridge"
 	"anykvm/internal/capture"
 	"anykvm/internal/videodec"
@@ -95,7 +98,7 @@ func TestSourceLoopbackNLAH264InputAndPCM(t *testing.T) {
 				t.Fatal(e)
 			}
 			defer server.Close()
-			dev, _ := NewSource("rdp://user:secret@"+server.listener.Addr().String(), SourceOptions{Timeout: 3 * time.Second, Security: security, InsecureSkipVerify: true})
+			dev, _ := NewSource("rdp://"+server.listener.Addr().String(), SourceOptions{Username: "user", Password: "secret", Timeout: 3 * time.Second, Security: security, InsecureSkipVerify: true})
 			c := dev.(*SourceClient)
 			if e = c.OpenWithFormat(64, 48, 30); e != nil {
 				t.Fatal(e)
@@ -140,6 +143,17 @@ func TestSourceLoopbackNLAH264InputAndPCM(t *testing.T) {
 				}
 				if af != nil {
 					break
+				}
+			}
+			if af != nil && len(af.Encoded) != 0 {
+				decoder, err := audiodec.New(*af)
+				if err != nil {
+					t.Fatal(err)
+				}
+				af.PCM, err = decoder.Decode(af.Encoded)
+				decoder.Close()
+				if err != nil {
+					t.Fatal(err)
 				}
 			}
 			if af == nil || len(af.PCM) == 0 || af.SampleRate != 48000 || af.Channels != 2 {
@@ -226,5 +240,110 @@ func TestSourceZGFXCompressedHistory(t *testing.T) {
 	out, e = d.decode(compressed("101101 " + fmt.Sprintf("%015b", 32768-22176) + " 0"))
 	if e != nil || !bytes.Equal(out, []byte{0x57, 0x57, 0x57}) {
 		t.Fatal("ZGFX extended distance", e)
+	}
+}
+
+func TestSourcePCMWaveQueue(t *testing.T) {
+	conn, peer := net.Pipe()
+	defer conn.Close()
+	defer peer.Close()
+	go io.Copy(io.Discard, peer)
+	s := &sourceSession{conn: conn, timeout: time.Second, audioRate: 44100, audio: make(chan *sourceAudioBlock, 5)}
+	a := (&SourceClient{s: s}).AudioDevice()
+	if err := a.Open(); err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	wave := make([]byte, 32768)
+	for i := range wave {
+		wave[i] = byte(i * 17)
+	}
+	want := bytes.Clone(wave)
+	if err := s.sourcePCM(wave, 1, 0); err != nil {
+		t.Fatal(err)
+	}
+	clear(wave)
+	if len(s.audio) != 1 || s.pcmDroppedNS.Load() != 0 {
+		t.Fatal("one wave must occupy one queue slot without dropping PCM")
+	}
+	var got []byte
+	for len(got) < len(want) {
+		f, err := a.Capture()
+		if err != nil || f == nil || len(f.PCM) == 0 || len(f.PCM) > audioChunkBytes || f.SampleRate != 44100 || !f.Bursty {
+			t.Fatalf("invalid capture chunk: %v", err)
+		}
+		got = append(got, f.PCM...)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatal("captured PCM differs from original wave")
+	}
+}
+
+func TestSourceAudioConfirmsAfterConsumption(t *testing.T) {
+	conn, peer := net.Pipe()
+	defer conn.Close()
+	defer peer.Close()
+	s := &sourceSession{conn: conn, timeout: time.Second, audioRate: 48000, audio: make(chan *sourceAudioBlock, 5)}
+	a := (&SourceClient{s: s}).AudioDevice()
+	if err := a.Open(); err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	confirmed := make(chan []byte, 1)
+	go func() {
+		p, _, err := readPacket(peer)
+		if err == nil {
+			confirmed <- p
+		}
+	}()
+	if err := s.sourcePCM(make([]byte, 960), 65520, 7); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-confirmed:
+		t.Fatal("confirmed PCM before consumption")
+	case <-time.After(40 * time.Millisecond):
+	}
+	if _, err := a.Capture(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case packet := <-confirmed:
+		body := packet[len(packet)-4:]
+		if body[2] != 7 || uint16(le.Uint16(body)-65520) < 30 {
+			t.Fatal("confirmation lost block or elapsed receive time")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing consumption confirmation")
+	}
+}
+
+func TestSourceAudioClockDistinguishesCaptureGapFromDeliveryDelay(t *testing.T) {
+	for _, tc := range []struct {
+		delta         uint32
+		discontinuity bool
+	}{{23, false}, {2000, true}} {
+		conn, peer := net.Pipe()
+		go io.Copy(io.Discard, peer)
+		s := &sourceSession{conn: conn, timeout: time.Second, audioRate: 48000, audio: make(chan *sourceAudioBlock, 5), epoch: 1,
+			audioFormat: 0, audioOffers: []sourceSoundFormat{{tag: 1, rate: 48000}}, sourceClockSeen: true, waveHasSourceClock: true,
+			lastWaveSourceTime: 1000, waveSourceTime: 1000 + tc.delta, lastWaveReceived: time.Now().Add(-2 * time.Second), audioPacketReceived: time.Now()}
+		a := (&SourceClient{s: s}).AudioDevice()
+		a.Open()
+		if err := s.decodeSourceWave(0, make([]byte, 2*audioChunkBytes), 1, 1); err != nil {
+			t.Fatal(err)
+		}
+		for chunk := 0; chunk < 2; chunk++ {
+			frame, err := a.Capture()
+			if err != nil || frame == nil {
+				t.Fatalf("capture failed: %v", err)
+			}
+			if frame.Discontinuity != (tc.discontinuity && chunk == 0) || frame.Epoch != 1 {
+				t.Fatal("capture clock gap lost its marker or reset stream ownership")
+			}
+		}
+		a.Close()
+		conn.Close()
+		peer.Close()
 	}
 }

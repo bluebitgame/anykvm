@@ -28,7 +28,7 @@ func (p *ProgressiveCompute) SubmitSurfaceFrame(s *Surface, w, h int, force bool
 	var handle C.uintptr_t
 	if s != nil {
 		var err error
-		parameters, err = SurfaceMoveParameters(s, w, h, force, moves)
+		parameters, err = SurfaceRectangleParameters(s, w, h, force, moves, options.DirtyRectangles, options.FilterRectangles, options.TrustedCopies)
 		if err != nil {
 			return nil, err
 		}
@@ -113,6 +113,9 @@ func (p *ProgressiveCompute) SubmitSurfaceFrame(s *Surface, w, h int, force bool
 			C.free(unsafe.Pointer(output))
 		}
 		if result.err == nil && jobs[0] != nil {
+			var comparison [3]C.uint32_t
+			C.bk_metal_job_comparison(jobs[0], &comparison[0])
+			result.output.Comparison = ComparisonStats{Total: uint32(comparison[0]), Candidates: uint32(comparison[1]), Actual: uint32(comparison[2])}
 			plan := make([]uint32, tiles*2+3)
 			C.bk_metal_job_selection(jobs[0], nil, (*C.uint32_t)(unsafe.Pointer(&plan[0])))
 			result.output.Decisions = make([]ProgressiveTileDecision, tiles)

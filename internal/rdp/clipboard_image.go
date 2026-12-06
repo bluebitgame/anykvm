@@ -14,14 +14,12 @@ import (
 )
 
 const maxClipboardImagePixels = 64 << 20
+const maxClipboardPNGMemory = 256 << 20
 
 // pngToDIBV5 encodes a top-down, alpha-preserving 32-bit DIBV5. CF_DIBV5
 // carries a DIB directly, without the 14-byte BMP file header.
 func pngToDIBV5(data []byte) ([]byte, error) {
-	if err := validateClipboardPNG(data); err != nil {
-		return nil, err
-	}
-	image, err := png.Decode(bytes.NewReader(data))
+	image, err := decodeClipboardPNG(data)
 	if err != nil {
 		return nil, err
 	}
@@ -58,14 +56,25 @@ func pngToDIBV5(data []byte) ([]byte, error) {
 }
 
 func validateClipboardPNG(data []byte) error {
+	_, err := decodeClipboardPNG(data)
+	return err
+}
+
+func decodeClipboardPNG(data []byte) (image.Image, error) {
 	if len(data) == 0 || len(data) > maxClipboardMessage {
-		return errProtocol
+		return nil, errProtocol
 	}
 	config, err := png.DecodeConfig(bytes.NewReader(data))
 	if err != nil || config.Width < 1 || config.Height < 1 || uint64(config.Width)*uint64(config.Height) > maxClipboardImagePixels {
-		return errors.New("invalid clipboard PNG")
+		return nil, errors.New("invalid clipboard PNG")
 	}
-	return nil
+	// Allow for 16-bit RGBA output, Adam7 pass storage, scanlines and the
+	// decompressor before permitting any image-sized allocation.
+	w, h := uint64(config.Width), uint64(config.Height)
+	if w*h*16+w*32+(1<<20) > maxClipboardPNGMemory {
+		return nil, errors.New("clipboard PNG exceeds decode memory limit")
+	}
+	return png.Decode(bytes.NewReader(data)) // Includes IDAT checksums and IEND.
 }
 
 // encodedClipboardImageToPNG accepts registered raster formats commonly

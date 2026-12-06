@@ -111,7 +111,7 @@ func (c *surfaceTestConn) writePacket(packet []byte) (int, error) {
 			if _, exists := c.surfaces[id]; exists {
 				return 0, fmt.Errorf("duplicate CREATE_SURFACE %d", id)
 			}
-			if id != 1 && id != progressiveMoveScratch && !c.allowScaled {
+			if id != 1 && id != progressiveMoveScratch && id != avcRenderSurface && !c.allowScaled {
 				return 0, fmt.Errorf("unexpected surface %d", id)
 			}
 			c.surfaces[id] = size
@@ -153,10 +153,16 @@ func (c *surfaceTestConn) writePacket(packet []byte) (int, error) {
 				c.progressiveInitialized = false
 			}
 		case 0xf:
-			if !c.allowClipped && (c.surfaceW != c.outputW || c.surfaceH != c.outputH) {
-				return 0, fmt.Errorf("mapped surface dimensions differ from graphics output")
+			id := int(le.Uint16(body))
+			size, exists := c.surfaces[id]
+			if !exists || len(body) != 12 || id != 1 || le.Uint32(body[4:]) != 0 || le.Uint32(body[8:]) != 0 {
+				return 0, fmt.Errorf("invalid unscaled surface mapping")
 			}
-			c.mapped[int(le.Uint16(body))] = image.Rect(0, 0, c.surfaceW, c.surfaceH).Intersect(image.Rect(0, 0, c.outputW, c.outputH))
+			rect := image.Rect(0, 0, size.X, size.Y)
+			if !c.allowClipped && !rect.In(image.Rect(0, 0, c.outputW, c.outputH)) {
+				return 0, fmt.Errorf("unscaled surface mapping exceeds graphics output")
+			}
+			c.mapped[id] = rect.Intersect(image.Rect(0, 0, c.outputW, c.outputH))
 		case 0x17:
 			if !c.allowScaled || len(body) != 20 {
 				return 0, fmt.Errorf("unexpected scaled mapping")
@@ -184,7 +190,8 @@ func (c *surfaceTestConn) writePacket(packet []byte) (int, error) {
 				}
 				break
 			}
-			if !c.allowScaled || c.surfaces[id] != image.Pt(1, 1) || !bytes.Equal(body[2:], []byte{0, 0, 0, 255, 1, 0, 0, 0, 0, 0, 1, 0, 1, 0}) {
+			size, exists := c.surfaces[id]
+			if !exists || size != image.Pt(1, 1) || !bytes.Equal(body[2:], join([]byte{0, 0, 0, 255}, u16(1), u16(0), u16(0), u16(1), u16(1))) {
 				return 0, fmt.Errorf("invalid black bar surface %d", id)
 			}
 			c.black[id] = true
@@ -252,9 +259,9 @@ func TestFirstFrameAndResizeSurfaceLifecycle(t *testing.T) {
 				c.close()
 				c.s.wg.Wait()
 				want := 2
-				if fixed {
-					want++
-				} // Activation and the first source use different sizes.
+				// The first source is fitted into the activation canvas, even
+				// when its native dimensions differ. Only the explicit resize
+				// replaces that surface.
 				if conn.creates != want || conn.deletes != want-1 || conn.surfaceW != 1280 || conn.surfaceH != 720 {
 					t.Fatalf("surface lifecycle: creates=%d deletes=%d final=%dx%d", conn.creates, conn.deletes, conn.surfaceW, conn.surfaceH)
 				}

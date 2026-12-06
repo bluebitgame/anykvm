@@ -3,7 +3,9 @@ package rdp
 import (
 	"anykvm/internal/framebuf"
 	"anykvm/internal/gpuconv"
+	"anykvm/internal/jpegcodec"
 	"fmt"
+	"image"
 	"runtime"
 	"time"
 )
@@ -24,6 +26,7 @@ type progressiveSurfaceCompute interface {
 }
 
 type gpuProgressiveCodec struct {
+	damageState jpegcodec.DesktopDamageState
 	// The encoder owner updates admission state after ordered completion. Only
 	// the FIFO sender accesses frameContext (whether codec headers were sent).
 	frameActive    bool
@@ -87,7 +90,7 @@ func (e *progressiveEncoder) prepareSurface(s *gpuconv.Surface, w, h int, force 
 	returnRects, _, err := e.prepareSurfaceMoves(s, w, h, force, nil)
 	return returnRects, err
 }
-func (e *progressiveEncoder) prepareSurfaceMoves(s *gpuconv.Surface, w, h int, force bool, moves []gpuconv.SurfaceMove) ([]bitmapRect, []gpuconv.SurfaceMove, error) {
+func (e *progressiveEncoder) prepareSurfaceMoves(s *gpuconv.Surface, w, h int, force bool, moves []gpuconv.SurfaceMove, damage ...*jpegcodec.DesktopDamage) ([]bitmapRect, []gpuconv.SurfaceMove, error) {
 	g, ok := e.native.(*gpuProgressiveCodec)
 	if !ok {
 		return nil, nil, fmt.Errorf("GPU capture requires the Progressive GPU backend")
@@ -99,7 +102,17 @@ func (e *progressiveEncoder) prepareSurfaceMoves(s *gpuconv.Surface, w, h int, f
 	var flags []uint32
 	var reset bool
 	var err error
-	if moveCompute, ok := g.compute.(progressiveSurfaceMoveCompute); ok && len(moves) > 0 {
+	if candidateCompute, ok := g.compute.(interface {
+		PrepareSurfaceRectangles(*gpuconv.Surface, int, int, bool, []gpuconv.SurfaceMove, []image.Rectangle, bool, ...[]gpuconv.SurfaceMove) ([]uint32, bool, error)
+	}); ok && len(damage) > 0 {
+		ids, filtered := g.damageState.CandidateRectangles(damage[0], w, h, s.Rotation)
+		trusted := trustedTileCopies(g.damageState, damage[0], w, h, s.Rotation, force || !g.surfaceActive)
+		moves = gpuconv.MergeSurfaceMoves(moves, trusted)
+		flags, reset, err = candidateCompute.PrepareSurfaceRectangles(s, w, h, force || !g.surfaceActive, moves, ids, filtered, trusted)
+		if err == nil {
+			g.damageState.Commit(damage[0])
+		}
+	} else if moveCompute, ok := g.compute.(progressiveSurfaceMoveCompute); ok && len(moves) > 0 {
 		flags, reset, err = moveCompute.PrepareSurfaceMoves(s, w, h, force || !g.surfaceActive, moves)
 	} else {
 		moves = nil
@@ -157,7 +170,7 @@ func (e *progressiveEncoder) commitSurface() error {
 func (*gpuProgressiveCodec) residentCoefficients() {}
 func (g *gpuProgressiveCodec) name() string {
 	if g.stream != nil {
-		return "Native GPU Float CS"
+		return "Native GPU Float (" + g.stream.Stats() + ")"
 	}
 	if named, ok := g.compute.(interface{ Name() string }); ok {
 		return named.Name()
@@ -263,7 +276,7 @@ func (g *gpuProgressiveCodec) packStreams(streams [][]byte, tiles, rects []bitma
 		if upgrade {
 			action = gpuconv.ProgressiveTileUpgrade
 		}
-		quality := [...]gpuconv.ProgressiveQuality{50, 75, 100}[bits-progressiveFirst50]
+		quality := gpuconv.ProgressiveQuality(progressivePassQuality(bits))
 		return g.packDecisionStreams(streams, tiles, rects, frame, first, gpuconv.ProgressiveTileDecision{Action: action, Quality: quality})
 	}
 	return g.packEncodedStreams(streams, tiles, rects, frame, first, bits, upgrade)

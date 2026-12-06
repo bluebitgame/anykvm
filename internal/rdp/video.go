@@ -215,6 +215,9 @@ func (v *videoPipeline) frame(f bridge.Frame, bitrate, fps int) ([]byte, int, in
 			return f.Data, f.Width, f.Height, nil
 		}
 	}
+	if f.Format == capture.FormatSurface {
+		return v.surfaceFrame(f, bitrate, fps)
+	}
 	if v.codec == "hevc444" {
 		return v.frame444(f, bitrate, fps)
 	}
@@ -247,7 +250,11 @@ func (v *videoPipeline) frame(f bridge.Frame, bitrate, fps int) ([]byte, int, in
 		}
 		v.waiting = false
 		if idr {
-			f.Data = join([]byte{0, 0, 0, 1}, v.sps, []byte{0, 0, 0, 1}, v.pps, f.Data)
+			if legacyQSVFrame(f) {
+				f.Data = avcRecoveryParameters(f.Data, v.sps, v.pps)
+			} else {
+				f.Data = join([]byte{0, 0, 0, 1}, v.sps, []byte{0, 0, 0, 1}, v.pps, f.Data)
+			}
 		}
 		if v.outputCodec() == "h264" && v.direct && (v.outputW == 0 || (v.outputW+1)&^1 == f.Width && (v.outputH+1)&^1 == f.Height) {
 			v.logEncoder("passthrough")
@@ -291,6 +298,9 @@ func (v *videoPipeline) frame(f bridge.Frame, bitrate, fps int) ([]byte, int, in
 	return encoded, outputW, outputH, nil
 }
 
+// An access-unit delimiter must precede every other NAL in its access unit.
+// Preserve complete hardware AUs verbatim; putting cached SPS/PPS before their
+// AUD creates a separate, picture-less AU for delimiter-driven decoders.
 // Retain the producer's immutable storage for the sender. Legacy unowned data
 // still needs a compatibility copy; Go-built prefixes remain owned by their slice.
 func (v *videoPipeline) retainOutput(data []byte, f bridge.Frame) ([]byte, *framebuf.Buffer) {
@@ -493,7 +503,7 @@ func (c *client) videoLoopWithPipeline(progressive *progressiveEncoder, v videoP
 				}
 			}
 			processStarted := time.Now()
-			data, width, height, err := v.frame(f, c.s.runtimeConfig().Bitrate, captureFPS(f))
+			data, width, height, err := v.frame(f, c.videoBitrate(), captureFPS(f))
 			processed := time.Since(processStarted)
 			processTotal, processMax = processTotal+processed, max(processMax, processed)
 			if err != nil {
@@ -504,6 +514,8 @@ func (c *client) videoLoopWithPipeline(progressive *progressiveEncoder, v videoP
 			if err := reap(); err != nil {
 				return err
 			}
+			legacy := c.codec == codecAVC420 && legacyQSVFrame(f) && v.encoder == nil
+			c.legacyQSV.Store(legacy)
 			if len(data) == 0 {
 				skipped++
 				continue
@@ -524,7 +536,7 @@ func (c *client) videoLoopWithPipeline(progressive *progressiveEncoder, v videoP
 			default:
 			}
 			layout := c.frameLayout(f, width, height, requestedW, requestedH)
-			if width != w || height != h || c.graphics != layout {
+			if width != w || height != h || c.graphics != layout || c.avcRender != (legacy && (layout.surfaceW%16 != 0 || layout.surfaceH%16 != 0)) {
 				if err := c.ensureGraphicsLayout(layout); err != nil {
 					return err
 				}
@@ -540,7 +552,26 @@ func (c *client) videoLoopWithPipeline(progressive *progressiveEncoder, v videoP
 				return err
 			}
 			id := c.nextGraphicsFrame()
+			if legacy && (w%16 != 0 || h%16 != 0) {
+				data, err = alignAVCAccessUnit(data)
+				if err != nil {
+					return err
+				}
+			}
 			data, payloadOwner := v.retainOutput(data, f)
+			if id <= 8 && c.codec == codecAVC420 {
+				var types []byte
+				var sps []byte
+				for nal := range annexNALs(data) {
+					if len(types) < 32 {
+						types = append(types, nal[0]&31)
+					}
+					if nal[0]&31 == 7 {
+						sps = nal[:min(len(nal), 128)]
+					}
+				}
+				logging.Infof("rdp: %s: AVC frame=%d size=%dx%d bytes=%d NALs=%v SPS=%x", c.conn.RemoteAddr(), id, w, h, len(data), types, sps)
+			}
 			var packet [][]byte
 			if c.codec == codecHEVC420 || c.codec == codecHEVC444 {
 				packet, err = graphicsHEVCFrameParts(data, w, h, id, timestamp, c.hevcFrameAttributes, v.outputInfo, c.codec)
@@ -549,7 +580,7 @@ func (c *client) videoLoopWithPipeline(progressive *progressiveEncoder, v videoP
 					return err
 				}
 			} else {
-				packet = graphicsFrameParts(data, w, h, id, timestamp)
+				packet = graphicsAVCFrameParts(data, w, h, id, timestamp, c.avcRender, legacy)
 			}
 			sendStarted := time.Now()
 			diagnostics.sending(f, timestamp, sendStarted)
@@ -558,11 +589,15 @@ func (c *client) videoLoopWithPipeline(progressive *progressiveEncoder, v videoP
 				defer payloadOwner.Release()
 				err := c.sendGraphicsFrameParts(packet, id, true)
 				ended := time.Now()
+				if id <= 8 && c.codec == codecAVC420 {
+					logging.Infof("rdp: %s: AVC frame=%d send_ms=%.1f error=%v", c.conn.RemoteAddr(), id, float64(ended.Sub(sendStarted))/float64(time.Millisecond), err)
+				}
 				if err == nil {
 					timing.SentRDP("rdp-gfx", sendStarted, processed, ended.Sub(sendStarted), frameAckWait)
 				}
 				return sendResult{sendStarted, ended}, err
 			})
+
 		}
 	}
 }

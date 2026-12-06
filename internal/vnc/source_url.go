@@ -8,11 +8,15 @@ import (
 	"strings"
 )
 
-// SourceEndpoint separates connection details from the upstream credential.
+// SourceOptions keeps upstream authentication separate from the source address.
+type SourceOptions struct {
+	Password string `yaml:"password,omitempty"`
+}
+
+// SourceEndpoint contains only connection details.
 type SourceEndpoint struct {
-	Host     string
-	Port     int
-	Password string
+	Host string
+	Port int
 }
 
 func (e SourceEndpoint) Address() string {
@@ -29,34 +33,19 @@ func IsVNCDevice(raw string) bool {
 	return ok
 }
 
-// ParseSource accepts vnc://password@host or a URL-encoded password query.
-// Legacy prefix passwords are literal bytes, not URL userinfo.
+// ParseSource accepts only vnc://host[:port].
 func ParseSource(raw string) (SourceEndpoint, error) {
 	invalid := errors.New("invalid VNC source address")
 	address, ok := cutVNCSource(raw)
 	if !ok {
 		return SourceEndpoint{}, invalid
 	}
-	// A literal '?' is valid in a legacy prefix. An unescaped '@' in a
-	// password query is ambiguous with that syntax and could expose part of
-	// a credential as the hostname. Require %40 in this case.
-	host, query, _ := strings.Cut(address, "?")
-	password := ""
-	if prefix, rest, found := strings.Cut(address, "@"); found {
-		if strings.Contains(prefix, "?") {
-			for pair := range strings.SplitSeq(query, "&") {
-				name, _, _ := strings.Cut(pair, "=")
-				if key, _ := url.QueryUnescape(name); key == "password" {
-					return SourceEndpoint{}, errors.New("ambiguous VNC address: encode '@' as %40 in the password query")
-				}
-			}
-		}
-		password = prefix
-		host, query, _ = strings.Cut(rest, "?")
-	}
-	u, err := url.Parse("vnc://" + host)
-	if err != nil || u.Hostname() == "" || u.User != nil || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+	u, err := url.Parse("vnc://" + address)
+	if err != nil || u.Hostname() == "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
 		return SourceEndpoint{}, invalid
+	}
+	if u.User != nil || u.RawQuery != "" || u.ForceQuery {
+		return SourceEndpoint{}, errors.New("VNC source credentials must use vnc.password; use vnc://host[:port] for the address")
 	}
 	port := 5900
 	if u.Port() != "" {
@@ -65,12 +54,5 @@ func ParseSource(raw string) (SourceEndpoint, error) {
 			return SourceEndpoint{}, invalid
 		}
 	}
-	params, err := url.ParseQuery(query)
-	if err != nil || len(params["password"]) > 1 {
-		return SourceEndpoint{}, invalid
-	}
-	if q := params.Get("password"); q != "" {
-		password = q
-	}
-	return SourceEndpoint{Host: u.Hostname(), Port: port, Password: password}, nil
+	return SourceEndpoint{Host: u.Hostname(), Port: port}, nil
 }

@@ -65,7 +65,7 @@ static int native_metal_submit(bk_gpu_backend *b, const bk_gpu_stream_input *in,
     }
     int result = bk_metal_frame_view_submit(
         b->context, (uintptr_t)pixel, params, words, (uint32_t)b->quant,
-        (uint32_t)budget, (uint32_t)quality | (in->nv12 ? 1u << 16 : 0), job,
+        (uint32_t)budget, (uint32_t)quality | (in->nv12 ? 1u << 16 : (b->preprocessing&3)==2 ? 4u<<16 : 0), job,
         error, cap);
     if (owned)
       CVPixelBufferRelease(owned);
@@ -77,6 +77,12 @@ static int native_metal_poll(bk_gpu_backend *b, void *job,
                              char *error, size_t cap) {
   (void)b;
   return bk_metal_frame_view_poll(job, out, error, cap);
+}
+static int native_metal_wait(bk_gpu_backend *b, void *job,
+                             const bk_progressive_frame_output **out,
+                             char *error, size_t cap) {
+  (void)b;
+  return bk_metal_frame_view_wait(job, out, error, cap);
 }
 static void native_metal_release(bk_gpu_backend *b, void *job) {
   bk_metal_frame_view_free(b->context, job);
@@ -127,5 +133,6 @@ bk_gpu_backend *bk_gpu_backend_open(const bk_gpu_stream_config *config,
                         native_metal_release,
                         native_metal_stats,
                         native_metal_close};
+  b->wait = native_metal_wait;
   return b;
 }

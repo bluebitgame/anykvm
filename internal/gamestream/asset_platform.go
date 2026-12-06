@@ -20,8 +20,8 @@ import (
 var coverLogoFiles embed.FS
 
 const (
-	coverWidth     = 628
-	coverHeight    = 888
+	coverWidth     = 600
+	coverHeight    = 800
 	logoWidth      = 564
 	logoHeight     = 332
 	logoTop        = 16
@@ -265,7 +265,7 @@ func drawCoverBraille(img *image.RGBA, rect image.Rectangle, c rune, ink color.C
 	}
 }
 
-func renderMachineBoxArt(platform string) []byte {
+func renderMachineBoxArt(platform, title string) []byte {
 	img := image.NewRGBA(image.Rect(0, 0, coverWidth, coverHeight))
 	draw.Draw(img, img.Bounds(), image.NewUniform(coverBackground), image.Point{}, draw.Src)
 	if logo, ok := coverLogos()[platform]; ok {
@@ -274,6 +274,9 @@ func renderMachineBoxArt(platform string) []byte {
 			panic(err)
 		}
 		drawCoverLogo(img, parseCoverLogo(string(text), logo.Colors))
+	}
+	if title != "" {
+		drawMachineCoverTitle(img, title, image.Rect(36, 400, coverWidth-36, coverHeight-48))
 	}
 	var out bytes.Buffer
 	if err := png.Encode(&out, img); err != nil {

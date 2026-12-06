@@ -44,6 +44,8 @@ type SlotSelecter interface {
 
 // MachineSession is the runtime state for one controlled target.
 type MachineSession struct {
+	Activate        func() error // Start passive source services when this snapshot becomes current.
+	Dispose         func()       // Release passive source services when this snapshot is retired.
 	Name            string
 	Capture         capture.Device
 	AudioDev        capture.AudioDevice
@@ -57,6 +59,8 @@ type MachineSession struct {
 	WheelScale      float64
 	wheelMu         sync.Mutex
 	wheelRemainder  float64
+	scrollRemainder [2]float64
+	scrollFallback  int
 	CursorRendering string // client (default) or remote
 
 	// Fallback dimensions for when capture fails.
@@ -81,6 +85,8 @@ type Frame struct {
 	CapturedAt                time.Time
 	PresentationPTS           int64 // source monotonic microseconds; zero means unavailable
 	RDPStreamID               uint64
+	RDPGFXParts               [][]byte // immutable command views, owned by Buffer
+	Encoder                   string
 	Format                    capture.VideoFormat
 	PixFmt                    string
 	Data                      []byte
@@ -104,6 +110,8 @@ type FrameServer interface {
 }
 
 type Bridge struct {
+	remoteCursor    atomic.Bool
+	gamepads        gamepadRouting
 	vncSrv          *vnc.Server
 	wsSrv           FrameServer
 	gsSrv           FrameServer
@@ -112,9 +120,13 @@ type Bridge struct {
 	viewerAudioSink AudioSink
 	viewerMu        sync.RWMutex
 
-	machines []*MachineSession
-	active   int // index into machines
-	fps      int // configured FPS (from first target initially)
+	machines         []*MachineSession
+	pendingMachines  []*MachineSession // published by Save & Apply; protected by mu
+	targetSettingsMu sync.Mutex        // serializes snapshot publication, adoption and credential updates
+	vncDefaultTarget atomic.Int64      // sampled for each new connection
+	rdpDefaultTarget atomic.Int64      // sampled for each new connection
+	active           int               // index into machines
+	fps              int               // configured FPS (from first target initially)
 
 	hotkey *HotkeyMatcher
 
@@ -124,12 +136,14 @@ type Bridge struct {
 	gsAudioSink     AudioSink
 	rdpAudioSink    AudioSink
 
-	gsVideo     *capture.VideoStreamOptions // protected by captureMu
-	vncBitrate  int                         // encoded VNC video bitrate, protected by captureMu
-	webBitrate  int                         // encoded Web video bitrate, protected by captureMu
-	rdpBitrate  int                         // native RDP H.264 bitrate in kbps, protected by captureMu
-	desktopSize *capture.DesktopSize        // controlling client's request, protected by captureMu
-	captureMu   sync.Mutex                  // serializes open, close, restart, and target switching
+	gsVideo     *capture.VideoStreamOptions  // protected by captureMu
+	vncBitrate  int                          // encoded VNC video bitrate, protected by captureMu
+	webBitrate  int                          // encoded Web video bitrate, protected by captureMu
+	rdpBitrate  int                          // native RDP H.264 bitrate in kbps, protected by captureMu
+	rdpVideo    *capture.VideoEncodingPolicy // session override, protected by captureMu
+	extended    extendedRouting
+	desktopSize *capture.DesktopSize // controlling client's request, protected by captureMu
+	captureMu   sync.Mutex           // serializes open, close, restart, and target switching
 	mu          sync.Mutex
 	running     bool
 	capturing   bool
@@ -150,13 +164,15 @@ type Bridge struct {
 	wantNV12          bool // CPU Planar prefers native subsampled pixels when available.
 	wantDesktopDamage bool
 	wantSurface       bool // Progressive compute can consume immutable GPU snapshots.
+	wantWebRemoteFX   bool // Web capability; only RDP sources implement this transport.
 	videoCodec        string
 	webJPEGQuality    int // protected by captureMu; applied on future capture opens
 }
 
 type captureRun struct {
-	stop chan struct{}
-	wg   sync.WaitGroup
+	outputSize atomic.Uint64 // Last emitted dimensions for this capture lifetime.
+	stop       chan struct{}
+	wg         sync.WaitGroup
 	// Serializes recovery opens with the final close during teardown. Workers
 	// must never take captureMu, since teardown holds it while waiting for them.
 	reopenMu           sync.Mutex
@@ -193,6 +209,13 @@ func (b *Bridge) SetVNC(s *vnc.Server) {
 	b.vncAudioSink = s
 }
 
+// SetDefaultTargets configures the initial selection for new VNC and RDP sessions.
+// Existing sessions retain their current target.
+func (b *Bridge) SetDefaultTargets(vnc, rdp int) {
+	b.vncDefaultTarget.Store(int64(vnc))
+	b.rdpDefaultTarget.Store(int64(rdp))
+}
+
 func (b *Bridge) SetWS(s FrameServer, audio AudioSink) {
 	b.wsSrv = s
 	b.wsAudioSink = audio
@@ -210,7 +233,15 @@ func (b *Bridge) SetRDP(s FrameServer) {
 // RDPGraphicsPassthrough lets the listener defer local encoder initialization
 // when the selected source supplies its own compatible RDP graphics stream.
 func (b *Bridge) RDPGraphicsPassthrough() bool {
-	_, ok := b.activeDevice().(capture.RDPGFXPassthroughConfigurer)
+	index := b.CurrentTarget()
+	if target := int(b.rdpDefaultTarget.Load()); target > 0 {
+		index = target - 1
+	}
+	m := b.configuredMachine(index)
+	if m == nil {
+		return false
+	}
+	_, ok := m.Capture.(capture.RDPGFXPassthroughConfigurer)
 	return ok
 }
 
@@ -230,7 +261,11 @@ func (b *Bridge) setConsumersLocked(n int) {
 	if n < 0 {
 		n = 0
 	}
+	previous := b.consumers
 	b.consumers = n
+	if previous != n {
+		logging.Basicf("bridge: capture consumers=%d previous=%d", n, previous)
+	}
 }
 
 func (b *Bridge) SetVNCBitrate(kbps int) {
@@ -295,9 +330,14 @@ func (b *Bridge) startRDPWithDesktop(codec string, size capture.DesktopSize, pla
 	b.mu.Unlock()
 	b.claimSession("rdp")
 	b.captureMu.Lock()
+	b.remoteCursor.Store(false)
 	b.stopCaptureLocked()
 	b.gsVideo = nil
 	b.desktopSize = nil
+	b.rdpVideo = nil
+	if target := int(b.rdpDefaultTarget.Load()); target > 0 {
+		b.switchMachineLocked(target-1, false)
+	}
 	if size.Width >= 2 && size.Height >= 2 && size.Width <= 8192 && size.Height <= 8192 {
 		b.desktopSize = &size
 	} else {
@@ -340,7 +380,7 @@ func (b *Bridge) configureRDPCodecLocked(codec string, gpuSurface ...bool) {
 	b.wantDesktopDamage = codec == "progressive" || codec == "planar" || codec == "clearcodec"
 	b.wantSurface = codec == "progressive" && gpuconv.ProgressiveEncodingEnabled() && (mode == "gpu" || mode == "vulkan" || mode == "d3d11" || mode == "metal")
 	if len(gpuSurface) != 0 {
-		b.wantSurface = (codec == "progressive" || codec == "planar" || codec == "clearcodec") && gpuSurface[0]
+		b.wantSurface = gpuSurface[0]
 	}
 	// GPU Planar converts original BGRA tiles directly to YCoCg420. Preserve
 	// native NV12 preference only for the CPU conversion path.
@@ -376,13 +416,14 @@ func (b *Bridge) RequestRDPKeyframe() {
 // disconnect callbacks cannot reset the new client's codec and session state.
 // FFmpeg capture sources encode directly using the negotiated stream profile.
 func (b *Bridge) StartGameStream(index int, video capture.VideoStreamOptions) error {
-	if index < 0 || index >= len(b.machines) {
+	machine := b.configuredMachine(index)
+	if machine == nil {
 		return fmt.Errorf("invalid target index %d", index)
 	}
 	if video.Chroma444 && !b.SupportsGameStream444(index, video.Codec) {
 		return fmt.Errorf("native hardware %s 444 unavailable", video.Codec)
 	}
-	if !video.Chroma444 && !supportsGameStreamCodec(b.machines[index].Capture, video.Codec) {
+	if !video.Chroma444 && !supportsGameStreamCodec(machine.Capture, video.Codec) {
 		return fmt.Errorf("target does not support GameStream codec %q", video.Codec)
 	}
 	if video.Codec == "av1" && !b.SupportsGameStreamAV1(index) {
@@ -409,8 +450,13 @@ func (b *Bridge) StartGameStream(index int, video capture.VideoStreamOptions) er
 	b.SwitchMachine(index)
 	b.updateCodec()
 	b.captureMu.Lock()
-	b.startCaptureLocked()
+	err := b.tryStartCaptureLocked(true)
 	b.captureMu.Unlock()
+	if source, ok := machine.Capture.(capture.GameStreamPassthroughSource); ok &&
+		source.SupportsGameStreamPassthrough(video.Codec, video.Chroma444) {
+		// GameStream owns teardown of its reserved consumer on startup failure.
+		return err
+	}
 	return nil
 }
 
@@ -447,6 +493,10 @@ func (b *Bridge) GameStreamCanEncodePlaceholder() bool {
 	b.captureMu.Lock()
 	defer b.captureMu.Unlock()
 	if b.gsVideo == nil {
+		return false
+	}
+	if source, ok := b.activeDevice().(capture.GameStreamPassthroughSource); ok &&
+		source.SupportsGameStreamPassthrough(b.gsVideo.Codec, b.gsVideo.Chroma444) {
 		return false
 	}
 	b.mu.Lock()
@@ -527,7 +577,11 @@ func (b *Bridge) MouseMode() string {
 	return "absolute"
 }
 
-func (b *Bridge) MachineCount() int { return len(b.machines) }
+func (b *Bridge) MachineCount() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.configuredMachinesLocked())
+}
 
 // ReplaceMachines disconnects current clients, stops capture, and atomically
 // replaces the target list. It is intended for configuration apply: target
@@ -604,6 +658,11 @@ func (b *Bridge) ReplaceMachines(machines []*MachineSession) error {
 func (b *Bridge) SwitchMachine(index int) {
 	b.captureMu.Lock()
 	defer b.captureMu.Unlock()
+	b.switchMachineLocked(index, true)
+}
+
+// switchMachineLocked can defer capture until the new session's codec is set.
+func (b *Bridge) switchMachineLocked(index int, startCapture bool) {
 	b.mu.Lock()
 	unchanged := index == b.active
 	b.mu.Unlock()
@@ -657,7 +716,7 @@ func (b *Bridge) SwitchMachine(index int) {
 	b.sessionMu.Unlock()
 
 	b.updateCodecLocked()
-	if aps != "" {
+	if aps != "" && startCapture {
 		b.startCaptureLocked()
 	}
 
@@ -701,6 +760,17 @@ func (b *Bridge) SendText(text string) error {
 	}
 	if sender, ok := m.HID.(hid.TextSender); ok {
 		return sender.SendText(text)
+	}
+	return hid.ErrTextUnsupported
+}
+
+func (b *Bridge) SendUnicodeKey(unit uint16, release bool) error {
+	m := b.activeMachine()
+	if m == nil || m.HID == nil {
+		return nil
+	}
+	if sender, ok := m.HID.(hid.UnicodeKeySender); ok {
+		return sender.SendUnicodeKey(unit, release)
 	}
 	return hid.ErrTextUnsupported
 }
@@ -751,6 +821,32 @@ func (b *Bridge) MouseMove(dx, dy int) error {
 	return m.HID.MouseMove(dx, dy)
 }
 
+// PointerInputPolicy preserves auto and identifies the Target owning pointer anchors.
+func (b *Bridge) PointerInputPolicy() (any, string) {
+	m := b.activeMachine()
+	if m == nil {
+		return nil, "absolute"
+	}
+	mode := m.MouseMode
+	if mode == "" {
+		mode = "absolute"
+	}
+	return m, mode
+}
+
+func (b *Bridge) RDPMousePolicy() (any, string) { return b.PointerInputPolicy() }
+
+func (b *Bridge) RDPRelativeMouseAvailable() bool {
+	m := b.activeMachine()
+	if m == nil || m.HID == nil {
+		return false
+	}
+	if upstream, ok := m.HID.(interface{ RDPRelativeMouseAvailable() bool }); ok {
+		return upstream.RDPRelativeMouseAvailable()
+	}
+	return true
+}
+
 func (b *Bridge) MouseMoveRel(dx, dy int) error {
 	m := b.activeMachine()
 	if m == nil || m.HID == nil {
@@ -792,7 +888,19 @@ func (b *Bridge) MouseWheel(delta int) error {
 
 // --- Client claim ---
 
-func (b *Bridge) ClaimVNC() { b.claimSession("vnc") }
+func (b *Bridge) ClaimVNC() {
+	b.claimSession("vnc")
+	if target := int(b.vncDefaultTarget.Load()); target > 0 {
+		b.SwitchMachine(target - 1)
+	}
+}
+
+// CurrentTarget reports the active zero-based target index.
+func (b *Bridge) CurrentTarget() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.active
+}
 
 func (b *Bridge) ClaimWS() {
 	b.claimSession("ws")
@@ -807,7 +915,7 @@ func (b *Bridge) ClaimWS() {
 // The landing page can therefore browse configured targets without becoming a
 // client or evicting an active VNC, RDP, or GameStream session.
 func (b *Bridge) StartWeb(index int) error {
-	if index < 0 || index >= len(b.machines) {
+	if b.configuredMachine(index) == nil {
 		return fmt.Errorf("invalid target index %d", index)
 	}
 	b.ClaimWS()
@@ -857,6 +965,7 @@ func (b *Bridge) claimSession(proto string) {
 	}
 	b.sessionMu.Unlock()
 
+	b.applyPendingMachines()
 	if proto != "gamestream" && proto != "rdp" {
 		b.captureMu.Lock()
 		if b.desktopSize != nil {
@@ -909,6 +1018,13 @@ func (b *Bridge) SetVideoWantsH264(want bool) {
 func (b *Bridge) SetVideoCodecs(h264, hevc, av1 bool) {
 	b.codecMu.Lock()
 	b.wantH264, b.wantHEVC, b.wantAV1 = h264, hevc, av1
+	b.codecMu.Unlock()
+	b.updateCodec()
+}
+
+func (b *Bridge) SetWebVideoCodecs(h264, hevc, av1, remotefx bool) {
+	b.codecMu.Lock()
+	b.wantH264, b.wantHEVC, b.wantAV1, b.wantWebRemoteFX = h264, hevc, av1, remotefx
 	b.codecMu.Unlock()
 	b.updateCodec()
 }
@@ -989,6 +1105,7 @@ func (b *Bridge) updateCodecLocked() {
 	wantHEVC := b.wantHEVC
 	wantH264 := b.wantH264
 	wantNV12 := b.wantNV12
+	wantWebFX := b.wantWebRemoteFX
 	b.codecMu.Unlock()
 	b.mu.Lock()
 	needPixels := b.needPixels.Load()
@@ -997,6 +1114,7 @@ func (b *Bridge) updateCodecLocked() {
 	b.mu.Unlock()
 	b.sessionMu.Lock()
 	rdp := b.activeProto == "rdp"
+	web := b.activeProto == "ws"
 	wantNV12 = wantNV12 && rdp
 	b.sessionMu.Unlock()
 
@@ -1023,7 +1141,10 @@ func (b *Bridge) updateCodecLocked() {
 		b.devSetDecodeImageLocked(needPixels)
 	}
 	desired := ""
+	_, webFXSource := dev.(interface{ SetWebRemoteFX(bool) })
 	switch {
+	case web && wantWebFX && webFXSource:
+		desired = "remotefx"
 	case wantAV1 && switchable && supports("av1") && supportsAV1Device(dev):
 		desired = "av1"
 	case wantHEVC && switchable && supports("hevc"):
@@ -1114,10 +1235,17 @@ func (b *Bridge) Stop() {
 	b.restoreDesktopsLocked()
 	for _, m := range b.machines {
 		if m.Capture != nil {
-			m.Capture.Close()
 			b.releaseDesktopLocked(m)
 		}
 		stopTargetHID(m)
+		disposeMachine(m)
+	}
+	b.mu.Lock()
+	pending := b.pendingMachines
+	b.pendingMachines = nil
+	b.mu.Unlock()
+	for _, m := range pending {
+		disposeMachine(m)
 	}
 	b.releaseSharedDesktopLocked()
 	if b.vncSrv != nil {
@@ -1151,7 +1279,8 @@ func (b *Bridge) OnClientDisconnected() {
 		return
 	}
 
-	logging.Infof("bridge: no consumers, stopping capture")
+	logging.Basicf("bridge: no consumers, stopping capture")
+	b.remoteCursor.Store(false)
 	stopTargetHID(b.activeMachine())
 	b.stopCaptureForDesktopRestoreLocked()
 	b.desktopSize = nil
@@ -1194,6 +1323,8 @@ func stopTargetHID(m *MachineSession) {
 	}
 	m.wheelMu.Lock()
 	m.wheelRemainder = 0
+	m.scrollRemainder = [2]float64{}
+	m.scrollFallback = 0
 	m.wheelMu.Unlock()
 	if session, ok := m.HID.(interface{ StopSession() error }); ok {
 		if err := session.StopSession(); err != nil {
@@ -1239,6 +1370,15 @@ func (b *Bridge) tryStartCaptureLocked(placeholder bool) error {
 	if fps <= 0 {
 		fps = b.fps
 	}
+	b.sessionMu.Lock()
+	rdpEncoding := b.activeProto == "rdp"
+	b.sessionMu.Unlock()
+	if rdpEncoding && b.rdpVideo != nil {
+		fps = b.rdpVideo.FPS
+		if m.FPS > 0 {
+			fps = min(fps, m.FPS)
+		}
+	}
 
 	dev := m.Capture
 	if dev == nil {
@@ -1249,11 +1389,32 @@ func (b *Bridge) tryStartCaptureLocked(placeholder bool) error {
 		b.mu.Unlock()
 		return fmt.Errorf("no capture device for target %q", m.Name)
 	}
+	if b.gsVideo != nil {
+		if source, ok := dev.(capture.GameStreamPassthroughSource); ok &&
+			source.SupportsGameStreamPassthrough(b.gsVideo.Codec, b.gsVideo.Chroma444) {
+			placeholder = false // An encoded-only source cannot transcode black pixels.
+		}
+	}
 	// captureMu already serializes display changes and device open/close. Do
 	// not hold the state mutex through native calls: HID lookups also use it,
 	// and would otherwise block the RDP reader during a slow display switch.
 	b.mu.Unlock()
 
+	if cursor, ok := dev.(capture.CursorConfigurer); ok {
+		// Until Moonlight supports explicit local-cursor selection, embed the
+		// cursor for GameStream and restore the configured mode on takeover.
+		rendering := m.CursorRendering
+		if b.gsVideo != nil {
+			rendering = "remote"
+		}
+		b.sessionMu.Lock()
+		rdpCursor := b.activeProto == "rdp" && b.remoteCursor.Load()
+		b.sessionMu.Unlock()
+		if rdpCursor {
+			rendering = "remote"
+		}
+		cursor.SetHideCursor(rendering != "remote")
+	}
 	if regions, ok := dev.(capture.JPEGRegionsConfigurer); ok {
 		b.sessionMu.Lock()
 		vncOutput := b.activeProto == "vnc"
@@ -1277,12 +1438,16 @@ func (b *Bridge) tryStartCaptureLocked(placeholder bool) error {
 		rdp := b.activeProto == "rdp"
 		b.sessionMu.Unlock()
 		b.codecMu.Lock()
-		want := b.wantSurface
+		want, bitmap := b.wantSurface, b.wantDesktopDamage
 		b.codecMu.Unlock()
 		b.sessionMu.Lock()
 		vncActive := b.activeProto == "vnc"
 		b.sessionMu.Unlock()
-		surface.SetGPUSurface((rdp && want) || (vncActive && b.vncSrv != nil && b.vncSrv.GPUPreprocessing()))
+		remoteFXSurface := false
+		if source, ok := dev.(interface{ SupportsGameStreamGPUSurface() bool }); ok {
+			remoteFXSurface = source.SupportsGameStreamGPUSurface()
+		}
+		surface.SetGPUSurface((rdp && want && (bitmap || remoteFXSurface)) || (b.gsVideo != nil && remoteFXSurface && gpuconv.CPUPreprocessingEnabled()) || (vncActive && b.vncSrv != nil && b.vncSrv.GPUPreprocessing()))
 	}
 	if color, ok := dev.(capture.RDPAVC420Configurer); ok {
 		b.sessionMu.Lock()
@@ -1296,12 +1461,35 @@ func (b *Bridge) tryStartCaptureLocked(placeholder bool) error {
 	b.sessionMu.Lock()
 	rdpOutput := b.activeProto == "rdp"
 	b.sessionMu.Unlock()
+	var audioRelay capture.RDPAudioRelay
+	audioSource, canRelayAudio := m.AudioDev.(capture.RDPAudioPassthroughConfigurer)
+	if source, ok := dev.(capture.RDPAudioPassthroughConfigurer); ok {
+		source.SetRDPAudioPassthrough(nil)
+	}
+	if rdpOutput {
+		if provider, ok := b.rdpSrv.(interface {
+			ConfigureSourceAudio(bool) (capture.RDPAudioRelay, error)
+		}); ok {
+			var err error
+			audioRelay, err = provider.ConfigureSourceAudio(canRelayAudio && m.AudioDev != nil)
+			if err != nil {
+				return fmt.Errorf("configure RDP audio: %w", err)
+			}
+		}
+	}
+	if canRelayAudio {
+		audioSource.SetRDPAudioPassthrough(audioRelay)
+	}
 	if relay, ok := dev.(capture.RDPGFXPassthroughConfigurer); ok {
 		var options *capture.RDPGFXOptions
 		if provider, ok := b.rdpSrv.(interface{ SourceGraphicsOptions() *capture.RDPGFXOptions }); ok && rdpOutput {
 			options = provider.SourceGraphicsOptions()
 		}
 		relay.SetRDPGFXPassthrough(options)
+		// Request the negotiated desktop in the upstream RDP handshake.
+		if profile := b.gsVideo; profile != nil && profile.Width > 0 && profile.Height > 0 {
+			w, h = profile.Width, profile.Height
+		}
 	}
 	virtualDesktop := capture.IsVirtualDesktop(dev)
 	desktopConfig, hasDesktopConfig := dev.(capture.DesktopConfigurer)
@@ -1337,10 +1525,16 @@ func (b *Bridge) tryStartCaptureLocked(placeholder bool) error {
 		scaled.SetOutputSize(ow, oh)
 	}
 	if desktop, ok := dev.(capture.DesktopConfigurer); ok {
-		if m.AutoResolution && outputRequest != nil {
+		if outputRequest != nil && (m.AutoResolution || virtualDesktop && b.gsVideo != nil) {
 			request := *outputRequest
-			if m.FPS > 0 {
+			if virtualDesktop && !m.AutoResolution && m.CapW > 0 && m.CapH > 0 {
+				request.Width, request.Height = m.CapW, m.CapH
+			}
+			if m.FPS > 0 && (request.RefreshRate <= 0 || request.RefreshRate > m.FPS) {
 				request.RefreshRate = m.FPS
+			}
+			if rdpEncoding && b.rdpVideo != nil && (request.RefreshRate <= 0 || request.RefreshRate > fps) {
+				request.RefreshRate = fps
 			}
 			if combinedDesktopOpen {
 				startupDesktop = &request
@@ -1370,24 +1564,42 @@ func (b *Bridge) tryStartCaptureLocked(placeholder bool) error {
 		quality = b.webJPEGQuality
 	}
 	dev.SetJPEGQuality(quality)
+	if source, ok := dev.(interface{ SetWebJPEGOutput(bool, int) }); ok {
+		source.SetWebJPEGOutput(webJPEG, quality)
+	}
+	if source, ok := dev.(interface{ SetWebRemoteFX(bool) }); ok {
+		b.codecMu.Lock()
+		enabled := webJPEG && b.wantWebRemoteFX
+		b.codecMu.Unlock()
+		source.SetWebRemoteFX(enabled)
+	}
 	if native, ok := dev.(capture.VideoBitrateConfigurer); ok {
 		kbps := 0
 		auto := false
+		// Bitmap fallback hints can remain set during codec negotiation. Rate
+		// control belongs to the selected video output, not that pixel hint.
+		b.mu.Lock()
+		encodedVideo := b.videoCodec == "h264" || b.videoCodec == "hevc" || b.videoCodec == "av1"
+		b.mu.Unlock()
 		b.sessionMu.Lock()
 		rdp := b.activeProto == "rdp"
 		b.sessionMu.Unlock()
-		if rdp && !b.needPixels.Load() {
+		if rdp && encodedVideo {
 			kbps = b.rdpBitrate
 			auto = kbps == 0
+			if b.rdpVideo != nil {
+				kbps = b.rdpVideo.Bitrate
+				auto = false
+			}
 		}
 		b.sessionMu.Lock()
 		web := b.activeProto == "ws"
 		vnc := b.activeProto == "vnc"
 		b.sessionMu.Unlock()
-		if web && !b.needPixels.Load() {
+		if web && encodedVideo {
 			kbps = b.webBitrate
 		}
-		if vnc && !b.needPixels.Load() {
+		if vnc && encodedVideo {
 			kbps = b.vncBitrate
 		}
 
@@ -1396,10 +1608,13 @@ func (b *Bridge) tryStartCaptureLocked(placeholder bool) error {
 		}
 		native.SetVideoBitrate(kbps)
 	}
-	if profile != nil && m.AutoResolution && m.FPS > 0 {
+	if profile != nil && m.FPS > 0 {
 		limited := *profile
 		limited.FPS = min(m.FPS, limited.FPS)
 		profile = &limited
+	}
+	if profile != nil && virtualDesktop {
+		fps = profile.FPS
 	}
 	if profile != nil && profile.Chroma444 {
 		preserve := false
@@ -1459,7 +1674,9 @@ func (b *Bridge) tryStartCaptureLocked(placeholder bool) error {
 	go b.captureLoop(m, run)
 
 	// Audio starts if enabled for this target.
-	b.startAudioLocked(m, run)
+	if audioRelay == nil {
+		b.startAudioLocked(m, run)
+	}
 	return nil
 }
 
@@ -1615,6 +1832,8 @@ func (b *Bridge) stopCaptureLocked() {
 }
 
 func (b *Bridge) stopCaptureForDesktopRestoreLocked() {
+	b.releaseExtendedLocked()
+	b.releaseGamepadsLocked()
 	b.stopCaptureWithDesktopRestoreLocked(true)
 }
 
@@ -1639,12 +1858,16 @@ func (b *Bridge) stopCaptureWithDesktopRestoreLocked(restoreDesktop bool) {
 			run.reopenMu.Lock()
 			if desktop, ok := m.Capture.(capture.DesktopTopologyRestorer); restoreDesktop && ok {
 				if err := desktop.RestoreDesktopTopology(); err != nil {
-					logging.Infof("bridge: early desktop restore for %q: %v; retrying after capture closes", m.Name, err)
+					logging.Basicf("bridge: early desktop restore for %q: %v; retrying after capture closes", m.Name, err)
 				}
 			}
-			m.Capture.Close()
+			closeErr := m.Capture.Close()
 			run.reopenMu.Unlock()
-			logging.Infof("bridge: capture device closed for %q", m.Name)
+			if closeErr != nil {
+				logging.Basicf("bridge: capture close failed for %q: %v", m.Name, closeErr)
+			} else {
+				logging.Infof("bridge: capture device closed for %q", m.Name)
+			}
 		}
 		if audioOn && m.AudioDev != nil {
 			m.AudioDev.Close()
@@ -1670,6 +1893,12 @@ func (b *Bridge) push(format capture.VideoFormat, data []byte, width, height int
 }
 
 func (b *Bridge) pushFrame(f Frame, stop <-chan struct{}) {
+	if f.Format == capture.FormatWebRemoteFX {
+		if srv, ok := b.wsSrv.(interface{ PushFrameWithStop(Frame, <-chan struct{}) }); ok {
+			srv.PushFrameWithStop(f, stop)
+		}
+		return
+	}
 	if f.Format == capture.FormatRDPGFX {
 		if srv, ok := b.rdpSrv.(interface{ PushFrameWithStop(Frame, <-chan struct{}) }); ok {
 			srv.PushFrameWithStop(f, stop)
@@ -1692,8 +1921,15 @@ func (b *Bridge) pushFrame(f Frame, stop <-chan struct{}) {
 			b.vncSrv.PushFrameWithStop(vnc.Frame{Surface: f.Surface, Damage: f.Damage, Timing: f.Timing, Buffer: f.Buffer, Format: f.Format, Width: f.Width, Height: f.Height}, stop)
 			return
 		}
-		// Surface capture is requested only for the exclusive Progressive GPU
-		// session. Byte-oriented viewers must never receive empty raw frames.
+		// Only texture consumers receive leased surfaces. Byte-oriented viewers
+		// must never receive empty raw frames.
+		if b.gsSrv != nil {
+			if srv, ok := b.gsSrv.(interface{ PushFrameWithStop(Frame, <-chan struct{}) }); ok {
+				srv.PushFrameWithStop(f, stop)
+			} else {
+				b.gsSrv.PushFrame(f)
+			}
+		}
 		if b.rdpSrv != nil {
 			if srv, ok := b.rdpSrv.(interface{ PushFrameWithStop(Frame, <-chan struct{}) }); ok {
 				srv.PushFrameWithStop(f, stop)
@@ -1762,6 +1998,22 @@ func (b *Bridge) captureLoop(m *MachineSession, run *captureRun) {
 				return
 			default:
 			}
+			if source, ok := m.Capture.(interface{ RecoverCapture(error) bool }); ok && source.RecoverCapture(err) {
+				if !recoverCapture(m.Capture, run, &recovery, err.Error()) {
+					return
+				}
+				firstFrame = true
+				idle.lastFrame = time.Now()
+				continue
+			}
+			if fallback, ok := m.Capture.(interface{ FallbackWebRemoteFX(error) bool }); ok && fallback.FallbackWebRemoteFX(err) {
+				if !recoverCapture(m.Capture, run, &recovery, err.Error()) {
+					return
+				}
+				firstFrame = true
+				idle.lastFrame = time.Now()
+				continue
+			}
 			if errors.Is(err, capture.ErrStreamStopped) {
 				if source, ok := m.Capture.(interface{ CanRecoverCapture() bool }); ok && source.CanRecoverCapture() {
 					if !recoverCapture(m.Capture, run, &recovery, err.Error()) {
@@ -1782,7 +2034,7 @@ func (b *Bridge) captureLoop(m *MachineSession, run *captureRun) {
 			}
 			continue
 		}
-		if frame == nil || (len(frame.Data) == 0 && frame.Surface == nil && frame.JPEGRegions == nil) {
+		if frame == nil || (len(frame.Data) == 0 && len(frame.RDPGFXParts) == 0 && frame.Surface == nil && frame.JPEGRegions == nil) {
 			frame.Release()
 			now := time.Now()
 			if idle.due(now) {
@@ -1818,6 +2070,7 @@ func (b *Bridge) captureLoop(m *MachineSession, run *captureRun) {
 		}
 		idle.lastFrame = time.Now()
 		recovery.frame(idle.lastFrame)
+		run.outputSize.Store(uint64(uint32(frame.Width))<<32 | uint64(uint32(frame.Height)))
 		b.mu.Lock()
 		if firstFrame || frame.Width != m.FallbackW || frame.Height != m.FallbackH {
 			logging.Infof("bridge: first captured frame %dx%d (was %dx%d)",
@@ -1863,7 +2116,7 @@ func (b *Bridge) captureLoop(m *MachineSession, run *captureRun) {
 			bufferH264 = source.BufferH264Presentation()
 		}
 		maxW, maxH := m.outputLimit(frame)
-		b.pushFrame(Frame{Damage: frame.Damage, JPEGRegions: frame.JPEGRegions, Surface: frame.Surface, Timing: videotiming.Delivery{Trace: frame.Timing}, BufferH264Presentation: bufferH264, PreserveSource: preserve, CaptureScalesOutput: scalesOutput, VirtualDesktop: virtualDesktop, OutputMaxW: maxW, OutputMaxH: maxH, CaptureFPS: sourceFPS, CaptureRate: sourceRate, Buffer: frame.Buffer, CapturedAt: frame.CapturedAt, PresentationPTS: frame.PresentationPTS, RDPStreamID: frame.RDPStreamID, Format: frame.Format, PixFmt: frame.PixFmt, Data: frame.Data, Width: frame.Width, Height: frame.Height, Rotation: frame.Rotation, SourceWidth: frame.SourceWidth, SourceHeight: frame.SourceHeight, ContentRect: frame.ContentRect}, run.stop)
+		b.pushFrame(Frame{Encoder: frame.Encoder, Damage: frame.Damage, JPEGRegions: frame.JPEGRegions, Surface: frame.Surface, Timing: videotiming.Delivery{Trace: frame.Timing}, BufferH264Presentation: bufferH264, PreserveSource: preserve, CaptureScalesOutput: scalesOutput, VirtualDesktop: virtualDesktop, OutputMaxW: maxW, OutputMaxH: maxH, CaptureFPS: sourceFPS, CaptureRate: sourceRate, Buffer: frame.Buffer, CapturedAt: frame.CapturedAt, PresentationPTS: frame.PresentationPTS, RDPStreamID: frame.RDPStreamID, RDPGFXParts: frame.RDPGFXParts, Format: frame.Format, PixFmt: frame.PixFmt, Data: frame.Data, Width: frame.Width, Height: frame.Height, Rotation: frame.Rotation, SourceWidth: frame.SourceWidth, SourceHeight: frame.SourceHeight, ContentRect: frame.ContentRect}, run.stop)
 		frame.Release()
 		maxPush = max(maxPush, time.Since(pushStart))
 		frames++
@@ -1901,10 +2154,11 @@ func (b *Bridge) closeFailedCapture(failed *captureRun) {
 
 // SupportsGameStreamHEVC uses the source or driver codec declaration.
 func (b *Bridge) SupportsGameStreamHEVC(index int) bool {
-	if index < 0 || index >= len(b.machines) {
+	m := b.configuredMachine(index)
+	if m == nil {
 		return false
 	}
-	dev, ok := b.machines[index].Capture.(interface{ SupportsGameStreamHEVC() bool })
+	dev, ok := m.Capture.(interface{ SupportsGameStreamHEVC() bool })
 	return ok && dev.SupportsGameStreamHEVC()
 }
 
@@ -1913,12 +2167,20 @@ func supportsAV1Device(dev capture.Device) bool {
 	return ok && capable.SupportsGameStreamAV1()
 }
 func (b *Bridge) SupportsGameStreamAV1(index int) bool {
-	return index >= 0 && index < len(b.machines) && supportsAV1Device(b.machines[index].Capture)
+	m := b.configuredMachine(index)
+	return m != nil && supportsAV1Device(m.Capture)
 }
 
 // Retain returns an independent reference suitable for an asynchronous queue.
 // Legacy reusable source data is copied once on entry to an owned queue.
 func (f Frame) Retain() Frame {
+	if len(f.RDPGFXParts) != 0 && f.Buffer == nil {
+		parts := make([][]byte, len(f.RDPGFXParts))
+		for i, p := range f.RDPGFXParts {
+			parts[i] = append([]byte(nil), p...)
+		}
+		f.RDPGFXParts = parts
+	}
 	if f.Surface != nil && f.Buffer == nil {
 		panic("bridge: GPU surface has no lifetime owner")
 	}
@@ -1935,17 +2197,25 @@ func (f *Frame) Release() {
 		f.Buffer.Release()
 		f.Buffer = nil
 		f.Data = nil
+		f.RDPGFXParts = nil
 		f.Surface = nil
 		f.JPEGRegions = nil
 		f.Damage = nil
 	}
 }
 
-// 444 requires a raw source and a declared native hardware encoder capability.
+// 444 requires native encoding support or an explicit encoded-source declaration.
 func (b *Bridge) SupportsGameStream444(index int, codec string) bool {
-	if index < 0 || index >= len(b.machines) {
+	m := b.configuredMachine(index)
+	if m == nil {
 		return false
 	}
-	source, ok := b.machines[index].Capture.(codecCapable)
+	if source, ok := m.Capture.(capture.GameStreamPassthroughSource); ok {
+		return source.SupportsGameStreamPassthrough(codec, true)
+	}
+	if policy, ok := m.Capture.(interface{ SupportsGameStream444(string) bool }); ok && !policy.SupportsGameStream444(codec) {
+		return false
+	}
+	source, ok := m.Capture.(codecCapable)
 	return ok && source.SupportsVideoCodec("rawvideo") && videoenc.Supports444(codec)
 }

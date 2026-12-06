@@ -2,8 +2,15 @@
 #define ANYKVM_RFX_STREAM_H
 #include "progressive_native.h"
 #include "progressive_damage.h"
+
 #include <stdint.h>
 typedef struct bk_rfx_stream_pool bk_rfx_stream_pool;
+// Advisory admission status for the single ordered GPU producer: -1 stopped,
+// 0 full, 1 available. The producer must serialize submissions to this pool.
+int bk_rfx_stream_available(bk_rfx_stream_pool *pool);
+// Blocking admission for the single GPU producer; cancel before joining it.
+int bk_rfx_stream_wait_available(bk_rfx_stream_pool *pool, const int *cancelled);
+void bk_rfx_stream_cancel_admission(bk_rfx_stream_pool *pool, int *cancelled);
 typedef struct bk_rfx_stream_frame bk_rfx_stream_frame;
 typedef struct bk_rfx_stream_input bk_rfx_stream_input;
 typedef struct {
@@ -24,7 +31,12 @@ typedef struct {
 } bk_rfx_stream_prepared;
 typedef struct {
   uint64_t submitted, started, compared, finished;
-  uint32_t tiles, encoded, solid, pending, packets, upgrades, compared_tiles;
+  uint32_t tiles, encoded, solid, pending, packets, upgrades, compared_tiles, copies;
+  uint32_t copy_source_refinements;
+  uint32_t copy_rectangles;
+  uint32_t trusted_copies;
+	uint32_t comparison_total,comparison_candidates,comparison_actual;
+  uint32_t gray_first;
   int error;
 } bk_rfx_stream_stats;
 /* Inputs are borrowed until input_unused. Output spans expire at the next read
@@ -45,6 +57,15 @@ bk_rfx_stream_frame *bk_rfx_stream_submit_prepared3(
     bk_rfx_stream_pool *, int w, int h, int quality,
     const bk_rfx_stream_prepared *, const uint8_t *decision_pairs,
     const uint32_t *colors, uint32_t pending, bk_rfx_stream_input **inputs);
+// Copies are pixel-validated unless auxiliary bit 27 explicitly marks a trusted
+// rectangle. Trusted copies bypass source completion; coordinates still refer
+// to the preceding client surface and must satisfy structural bounds.
+bk_rfx_stream_frame *bk_rfx_stream_submit_prepared3_copies(
+    bk_rfx_stream_pool *, int w, int h, int quality,
+    const bk_rfx_stream_prepared *, const uint8_t *decision_pairs,
+    const uint32_t *colors, uint32_t pending, const uint32_t *copy_sources,
+    const bk_rfx_copy_rect *copy_rectangle,
+    bk_rfx_stream_input **inputs);
 int bk_rfx_stream_next(bk_rfx_stream_frame *, uint32_t frame, int first,
                        const bk_rfx_stream_span **, size_t *, int *done);
 int bk_rfx_stream_info(bk_rfx_stream_frame *, bk_rfx_stream_stats *,

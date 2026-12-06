@@ -160,6 +160,7 @@ func (c *client) startDriveWebDAV() error {
 	if err != nil {
 		return err
 	}
+	localhost := net.JoinHostPort("localhost", fmt.Sprint(ln.Addr().(*net.TCPAddr).Port))
 	handler := &webdav.Handler{Prefix: prefix, FileSystem: &driveFS{c: c}, LockSystem: webdav.NewMemLS()}
 	srv := &http.Server{ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 90 * time.Second, WriteTimeout: 90 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 32 << 10}
 	// Limit simultaneous slow filesystem clients independently of the RDP RPC cap.
@@ -168,7 +169,8 @@ func (c *client) startDriveWebDAV() error {
 		// Loopback is intentionally password-free. Reject browser requests from
 		// other sites and DNS rebinding hosts before they can access client files.
 		origin := r.Header.Get("Origin")
-		if r.Host != ln.Addr().String() || (origin != "" && origin != "http://"+ln.Addr().String()) || r.Header.Get("Sec-Fetch-Site") == "cross-site" {
+		localHost := r.Host == ln.Addr().String() || strings.EqualFold(r.Host, localhost)
+		if !localHost || (origin != "" && !strings.EqualFold(origin, "http://"+r.Host)) || r.Header.Get("Sec-Fetch-Site") == "cross-site" {
 			http.Error(w, "Local access only", http.StatusForbidden)
 			return
 		}
@@ -224,7 +226,7 @@ func (c *client) startDriveWebDAV() error {
 		return net.ErrClosed
 	}
 	d.server = srv
-	d.url = "http://" + ln.Addr().String() + prefix
+	d.url = "http://" + localhost + prefix
 	url := d.url
 	d.mu.Unlock()
 	c.s.wg.Add(1)
@@ -235,6 +237,18 @@ func (c *client) startDriveWebDAV() error {
 		}
 	}()
 	logging.Infof("rdp: client drives WebDAV: %s (local access, permissions=%d)", url, c.s.cfg.DriveRedirection.Permissions)
+	return nil
+}
+
+func (c *client) handleDriveChannel(p []byte) error {
+	err := c.handleDriveVC(p)
+	if !errors.Is(err, errProtocol) {
+		return err
+	}
+	// Filesystem redirection is optional. Stop its RPCs and local endpoint
+	// after malformed input without terminating the authenticated desktop.
+	logging.Infof("rdp: shared folders disabled for this connection: %v", err)
+	c.closeDrives()
 	return nil
 }
 
@@ -251,7 +265,7 @@ func (c *client) handleDriveVC(p []byte) error {
 	}
 	total, flags := int(le.Uint32(p)), le.Uint32(p[4:])
 	if total < 4 || total > driveMaxMessage || flags & ^uint32(0xf3) != 0 {
-		return errProtocol
+		return fmt.Errorf("%w: device channel total=%d flags=%#x length=%d", errProtocol, total, flags, len(p))
 	}
 	if flags&1 != 0 {
 		if d.total != 0 {
@@ -285,7 +299,7 @@ func (c *client) handleDrivePDU(p []byte) error {
 	d := &c.drives
 	switch kind {
 	case driveConfirm:
-		if d.confirmed || len(p) != 8 || le.Uint16(p) != 1 || le.Uint16(p[2:]) < 10 {
+		if d.confirmed || len(p) != 8 {
 			return errProtocol
 		}
 		d.confirmed = true
@@ -297,7 +311,7 @@ func (c *client) handleDrivePDU(p []byte) error {
 		}
 		n := int(le.Uint32(p[8:]))
 		if n < 1 || n > 512 || n != len(p)-12 || p[len(p)-1] != 0 {
-			return errProtocol
+			return fmt.Errorf("%w: client name declared=%d available=%d unicode=%t", errProtocol, n, len(p)-12, le.Uint32(p)&1 != 0)
 		}
 		if le.Uint32(p)&1 != 0 && (n%2 != 0 || n < 2 || p[len(p)-2] != 0) {
 			return errProtocol
@@ -311,6 +325,12 @@ func (c *client) handleDrivePDU(p []byte) error {
 		d.clientName = name
 		d.mu.Unlock()
 		d.named = true
+		// MS-RDPEFS: versions below 5 do not exchange capabilities. Clients
+		// may still open this channel without redirecting filesystem devices.
+		if d.minor < 5 {
+			d.capable = true
+			return c.sendDrive(driveConfirm, join(u16(1), u16(int(d.minor)), u32(d.clientID)))
+		}
 		general := join(u16(1), u16(44), u32(2), u32(0), u32(0), u16(1), u16(int(d.minor)), u32(0xffff), u32(0), u32(7), u32(0), u32(0), u32(0))
 		if err := c.sendDrive(driveServerCaps, join(u16(2), u16(0), general, u16(4), u16(8), u32(2))); err != nil {
 			return err
@@ -326,18 +346,22 @@ func (c *client) handleDrivePDU(p []byte) error {
 		if count > 32 {
 			return errProtocol
 		}
-		for i := 0; i < count; i++ {
-			if len(p) < 8 {
+		// Android Windows App can report one fewer set than its payload contains.
+		// Accept one extra complete set;
+		// validate every header and keep the same bounded capability budget.
+		parsed := 0
+		for len(p) != 0 {
+			if parsed >= 32 || parsed > count || len(p) < 8 {
 				return errProtocol
 			}
 			n := int(le.Uint16(p[2:]))
 			if n < 8 || n > len(p) {
-				return errProtocol
+				return fmt.Errorf("%w: capability index=%d type=%d length=%d available=%d count=%d", errProtocol, parsed, le.Uint16(p), n, len(p), count)
 			}
 			switch le.Uint16(p) {
 			case 1:
 				if n < 40 {
-					return errProtocol
+					return fmt.Errorf("%w: general capability length=%d", errProtocol, n)
 				}
 				general = true
 				logged = le.Uint32(p[28:])&4 != 0
@@ -345,18 +369,21 @@ func (c *client) handleDrivePDU(p []byte) error {
 				drive = true
 			}
 			p = p[n:]
+			parsed++
 		}
-		if len(p) != 0 || !general {
-			return errProtocol
+		if parsed < count || !general {
+			return fmt.Errorf("%w: capabilities parsed=%d general=%t count=%d", errProtocol, parsed, general, count)
 		}
 		d.capable = true
-		if !drive {
-			return nil
-		}
+		// User logon completes the shared device-channel handshake even when
+		// the client advertises only non-filesystem device capabilities.
 		if logged {
 			if err := c.sendDrive(driveLoggedOn, nil); err != nil {
 				return err
 			}
+		}
+		if !drive {
+			return nil
 		}
 		if err := c.startDriveWebDAV(); err != nil {
 			logging.Infof("rdp: cannot expose client drives: %v", err)
@@ -415,6 +442,18 @@ func (c *client) handleDrivePDU(p []byte) error {
 		}
 		if len(p) != 0 {
 			return errProtocol
+		}
+		// Legacy clients announce devices without capability exchange, so no
+		// WebDAV endpoint has been created by driveClientCaps for their files.
+		if d.minor < 5 {
+			d.mu.Lock()
+			needWebDAV := len(d.devices) != 0 && d.server == nil
+			d.mu.Unlock()
+			if needWebDAV {
+				if err := c.startDriveWebDAV(); err != nil {
+					logging.Infof("rdp: cannot expose client drives: %v", err)
+				}
+			}
 		}
 		c.startDriveMount()
 	case driveRemove:

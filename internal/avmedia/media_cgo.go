@@ -108,7 +108,7 @@ func NewAudioEncoder(duration, bitrate int) (*Session, error) {
 	if err := Available(); err != nil {
 		return nil, err
 	}
-	if duration != 5 && duration != 10 {
+	if duration != 5 && duration != 10 && duration != 20 {
 		return nil, fmt.Errorf("invalid Opus duration")
 	}
 	name, device := C.CString("libopus"), C.CString("")

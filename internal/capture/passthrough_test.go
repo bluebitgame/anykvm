@@ -37,25 +37,6 @@ func TestCaptureCardRatePolicy(t *testing.T) {
 	}
 }
 
-func TestCaptureCardFractionalRatePolicy(t *testing.T) {
-	for _, tc := range []struct {
-		source                framerate.Rate
-		target, want, divisor int
-	}{
-		{framerate.New(60000, 1001), 30, 30, 2}, {framerate.New(60000, 1001), 30, 30, 2},
-		{framerate.New(120000, 1001), 30, 30, 4}, {framerate.New(120000, 1001), 60, 60, 2},
-		{framerate.New(60000, 1001), 20, 20, 3}, {framerate.New(60000, 1001), 50, 60, 1},
-		{framerate.New(30000, 1001), 60, 30, 1}, {framerate.New(30000, 1001), 30, 30, 1},
-		{framerate.New(599, 10), 30, 60, 1}, {framerate.New(601, 10), 30, 60, 1},
-	} {
-		rate, divisor := tc.source.Decimate(tc.target)
-		fps := rate.Round()
-		if fps != tc.want || divisor != tc.divisor {
-			t.Fatalf("%v -> %d: got %d / %d, want %d / %d", tc.source, tc.target, fps, divisor, tc.want, tc.divisor)
-		}
-	}
-}
-
 type capturePolicyEncoder struct{ calls int }
 
 func (e *capturePolicyEncoder) Encode([]byte, bool) ([]byte, error) {

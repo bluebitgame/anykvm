@@ -171,15 +171,14 @@ static TARGET512 void first_line32(const int16_t *input,int32_t *low,int32_t *hi
 #define ANYKVM_REDUCE_SIMD 1
 #include "progressive_reduce.h"
 
-TARGET512 void bk_rfx_dwt_avx512(const int16_t *first_input, bk_rfx_dwt_scratch *scratch, int32_t *bands, int32_t *coeffs,
-                                         unsigned quantization) {
+static inline __attribute__((always_inline)) TARGET512 void bk_rfx_dwt_avx512_impl(const int16_t *first_input, bk_rfx_dwt_scratch *scratch, int32_t *bands, int32_t *coeffs, unsigned quantization, int prepared) {
     const int32_t *input = NULL;
     int32_t low[32], high[32];
     int32_t *vertical = scratch->wide;
     size_t offset = 0;
     for (unsigned size = 64; size >= 16; size /= 2) {
         unsigned n = size / 2;
-        if (size == 64) first_vertical32(first_input, scratch->narrow, 0, 1);
+        if (size == 64) { if (!prepared) first_vertical32(first_input, scratch->narrow, 0, 1); }
         else {
             for (unsigned y = 0; y < n; ++y) {
                 unsigned right = 2 * y + 2 < size ? 2 * y + 2 : size - 2;
@@ -227,6 +226,8 @@ TARGET512 void bk_rfx_dwt_avx512(const int16_t *first_input, bk_rfx_dwt_scratch 
     for (size_t i = 4047; i > 4032; --i) coeffs[i] -= coeffs[i - 1];
     _mm256_zeroupper();
 }
+TARGET512 void bk_rfx_dwt_avx512(const int16_t *first_input, bk_rfx_dwt_scratch *scratch, int32_t *bands, int32_t *coeffs, unsigned quantization) { bk_rfx_dwt_avx512_impl(first_input,scratch,bands,coeffs,quantization,0); }
+TARGET512 void bk_rfx_dwt_avx512_vertical(const int16_t *first_input, bk_rfx_dwt_scratch *scratch, int32_t *bands, int32_t *coeffs, unsigned quantization) { bk_rfx_dwt_avx512_impl(first_input,scratch,bands,coeffs,quantization,1); }
 
 static inline TARGET512 __m512i color16(__m512i a,__m512i b,int16_t wb,int16_t wg,int16_t wr) {
     __m512i weights = _mm512_broadcast_i32x4(_mm_setr_epi16(wb,wg,wr,0,wb,wg,wr,0));

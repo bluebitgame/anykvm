@@ -134,28 +134,6 @@ func (pf pixelFormat) convertRect(bgra []byte, width int, r rectangle) []byte {
 	return out
 }
 
-func (pf pixelFormat) convertBGRAToPixel(bgra []byte, w, h int) []byte {
-	if w <= 0 || h <= 0 || len(bgra) < w*h*4 {
-		return nil
-	}
-	n := w * h
-	out := make([]byte, n*pf.bpp)
-	for i := 0; i < n; i++ {
-		s := i * 4
-		b := int(bgra[s+0])
-		g := int(bgra[s+1])
-		r := int(bgra[s+2])
-		a := int(bgra[s+3])
-		if a > 0 && a < 255 {
-			r = r * 255 / a
-			g = g * 255 / a
-			b = b * 255 / a
-		}
-		pf.putPixel(out[i*pf.bpp:], uint8(r), uint8(g), uint8(b))
-	}
-	return out
-}
-
 // cpixelBytes returns the number of bytes used for a CPIXEL (ZRLE compressed
 // pixel). Per the RFB spec this is 3 when bpp is 32, depth <= 24 and all colour
 // bits fit within three bytes; otherwise it equals bpp.

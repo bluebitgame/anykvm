@@ -57,7 +57,8 @@ func (d *kmsDevice) SupportsGameStreamAV1() bool { return d.enc.SupportsGameStre
 func (d *kmsDevice) SupportsGameStreamHEVC() bool { return d.enc.SupportsGameStreamHEVC() }
 
 // KMS capture omits the cursor plane.
-func (d *kmsDevice) SetHideCursor(bool) {}
+func (d *kmsDevice) SetHideCursor(bool)              {}
+func (d *kmsDevice) SupportsCursorComposition() bool { return false }
 func (d *kmsDevice) SetCaptureMode(value string) error {
 	mode, err := ParseMode(value)
 	if err != nil {

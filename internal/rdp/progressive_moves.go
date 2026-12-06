@@ -2,16 +2,13 @@ package rdp
 
 import (
 	"image"
-	"sort"
 
 	"anykvm/internal/bridge"
 	"anykvm/internal/gpuconv"
 	"anykvm/internal/jpegcodec"
-	"anykvm/internal/pixelops"
 )
 
-// A dedicated unmapped surface snapshots the old client pixels before any move.
-// This gives self-overlap, interdependent moves and cycles identical semantics.
+// Reserved legacy surface ID; the rectangle path copies primary to primary.
 const progressiveMoveScratch = 0xfffe
 
 func graphicsSurfaceCopy(source, destination int, r image.Rectangle, point image.Point) []byte {
@@ -27,8 +24,7 @@ func mergeProgressiveDamage(old, next bridge.Frame) bridge.Frame {
 	} else if next.Damage != nil {
 		d := *next.Damage
 		d.Valid = false
-		d.Moves = nil
-		d.TileMotion = nil
+		d.Window, d.Copy = nil, nil
 		next.Damage = &d
 	}
 	return next
@@ -43,15 +39,11 @@ func fittedProgressiveDamage(d *jpegcodec.DesktopDamage, w, h int) *jpegcodec.De
 	}
 	fit := fittedFrameRect(d.SourceWidth, d.SourceHeight, w, h, false)
 	withoutMotion := *d
-	withoutMotion.TileMotion = nil
+	withoutMotion.Copy = nil
 	mapped := jpegcodec.MapDesktopDamage(&withoutMotion, fit.Dx(), fit.Dy(), 0)
-	mapped.TileMotion = jpegcodec.MapDesktopTileMotion(d, w, h, 0, fit)
+	mapped.Window = jpegcodec.MapDesktopWindow(d, w, h, 0, fit)
 	mapped.SourceWidth, mapped.SourceHeight = w, h
 	offset := fit.Min
-	for i := range mapped.Moves {
-		mapped.Moves[i].Source = mapped.Moves[i].Source.Add(offset)
-		mapped.Moves[i].Destination = mapped.Moves[i].Destination.Add(offset)
-	}
 	for i := range mapped.Rects {
 		mapped.Rects[i] = mapped.Rects[i].Add(offset)
 	}
@@ -85,70 +77,54 @@ func (e *progressiveEncoder) moveSourceRefinements(moves []gpuconv.SurfaceMove, 
 }
 
 func (e *progressiveEncoder) moveCandidates(d *jpegcodec.DesktopDamage, state jpegcodec.DesktopDamageState, w, h int, force bool) []gpuconv.SurfaceMove {
-	if force || !state.Continuous(d) || d.SourceWidth != w || d.SourceHeight != h || len(d.Moves) > 64 {
+	c := jpegcodec.AlignDesktopCopyToTiles(state.Copy(d, w, h, force))
+	if c == nil {
 		return nil
 	}
-	used := make([]bool, ((w+63)/64)*((h+63)/64))
-	cols := (w + 63) / 64
-	var moves []gpuconv.SurfaceMove
-	bounds := image.Rect(0, 0, w, h)
-	for _, m := range d.Moves {
-		if m.Source.Empty() || m.Source.Size() != m.Destination.Size() || !m.Source.In(bounds) || !m.Destination.In(bounds) || m.Source == m.Destination {
-			continue
-		}
-		// Partial destination tiles are encoded normally; copying a whole tile
-		// avoids retaining stale residual/sign state on an uncovered tile fragment.
-		for y := (m.Destination.Min.Y + 63) / 64 * 64; y+64 <= m.Destination.Max.Y; y += 64 {
-			for x := (m.Destination.Min.X + 63) / 64 * 64; x+64 <= m.Destination.Max.X; x += 64 {
-				sx, sy := m.Source.Min.X+x-m.Destination.Min.X, m.Source.Min.Y+y-m.Destination.Min.Y
-				i := y/64*cols + x/64
-				if !used[i] {
-					used[i] = true
-					moves = append(moves, gpuconv.SurfaceMove{SourceX: sx, SourceY: sy, DestinationX: x, DestinationY: y, Width: 64, Height: 64})
-				}
-			}
-		}
-	}
-	return moves
-}
-
-func validatedPixelMoves(moves []gpuconv.SurfaceMove, previous, current []byte, w, h int, format progressivePixelFormat) []gpuconv.SurfaceMove {
-	if format != progressiveBGRA || len(previous) != w*h*4 || len(current) != len(previous) {
-		return nil
-	}
-	var out []gpuconv.SurfaceMove
-	for _, m := range moves {
-		if pixelops.EqualBGRBlock(previous[(m.SourceY*w+m.SourceX)*4:], current[(m.DestinationY*w+m.DestinationX)*4:], w*4, 64, 64) {
-			out = append(out, m)
-		}
-	}
-	return out
+	return []gpuconv.SurfaceMove{{SourceX: c.Source.Min.X, SourceY: c.Source.Min.Y, DestinationX: c.Destination.Min.X, DestinationY: c.Destination.Min.Y, Width: c.Source.Dx(), Height: c.Source.Dy()}}
 }
 
 func copyProgressiveBaseline(previous []byte, w int, moves []gpuconv.SurfaceMove) []byte {
 	out := append([]byte(nil), previous...)
 	for _, m := range moves {
-		for y := 0; y < 64; y++ {
+		for y := 0; y < m.Height; y++ {
 			src := ((m.SourceY+y)*w + m.SourceX) * 4
 			dst := ((m.DestinationY+y)*w + m.DestinationX) * 4
-			copy(out[dst:dst+256], previous[src:src+256])
+			copy(out[dst:dst+m.Width*4], previous[src:src+m.Width*4])
 		}
 	}
 	return out
 }
 
-func (e *progressiveEncoder) invalidateMovedTiles(moves []gpuconv.SurfaceMove, w int) {
+func (e *progressiveEncoder) invalidateMovedTiles(moves []gpuconv.SurfaceMove, w int, updated ...[]bitmapRect) {
 	for _, m := range moves {
-		i := progressiveTileIndex(w, m.DestinationX, m.DestinationY)
-		if i < len(e.pending) {
-			e.pending[i] = false
-			if i < len(e.stages) {
-				e.stages[i] = 0
+		for y := (m.DestinationY + 63) / 64 * 64; y+64 <= m.DestinationY+m.Height; y += 64 {
+			for x := (m.DestinationX + 63) / 64 * 64; x+64 <= m.DestinationX+m.Width; x += 64 {
+				refreshed := false
+				if len(updated) > 0 {
+					tile := image.Rect(x, y, x+64, y+64)
+					for _, r := range updated[0] {
+						if tile.Overlaps(image.Rect(r.x, r.y, r.x+r.w, r.y+r.h)) {
+							refreshed = true
+							break
+						}
+					}
+				}
+				if refreshed {
+					continue
+				}
+				i := progressiveTileIndex(w, x, y)
+				if i < len(e.pending) {
+					e.pending[i] = false
+					if i < len(e.stages) {
+						e.stages[i] = 0
+					}
+				}
+				start := i * progressiveTileCoefficients
+				if start+progressiveTileCoefficients <= len(e.coefficients) {
+					clear(e.coefficients[start : start+progressiveTileCoefficients])
+				}
 			}
-		}
-		start := i * progressiveTileCoefficients
-		if start+progressiveTileCoefficients <= len(e.coefficients) {
-			clear(e.coefficients[start : start+progressiveTileCoefficients])
 		}
 	}
 }
@@ -160,32 +136,9 @@ type progressiveSurfaceMoveCompute interface {
 }
 
 func graphicsProgressiveCopies(w, h int, moves []gpuconv.SurfaceMove, create bool) []byte {
-	var wire []byte
-	if create {
-		wire = append(wire, graphicsCreateSurface(progressiveMoveScratch, w, h)...)
+	if len(moves) != 1 {
+		return nil
 	}
-	wire = append(wire, graphicsSurfaceCopy(1, progressiveMoveScratch, image.Rect(0, 0, w, h), image.Point{})...)
-	// Coalesce adjacent destination tiles with the same source displacement.
-	ordered := append([]gpuconv.SurfaceMove(nil), moves...)
-	sort.Slice(ordered, func(i, j int) bool {
-		a, b := ordered[i], ordered[j]
-		if a.DestinationY != b.DestinationY {
-			return a.DestinationY < b.DestinationY
-		}
-		return a.DestinationX < b.DestinationX
-	})
-	for i := 0; i < len(ordered); {
-		m := ordered[i]
-		i++
-		for i < len(ordered) {
-			n := ordered[i]
-			if n.DestinationY != m.DestinationY || n.SourceY != m.SourceY || n.DestinationX != m.DestinationX+m.Width || n.SourceX != m.SourceX+m.Width {
-				break
-			}
-			m.Width += n.Width
-			i++
-		}
-		wire = append(wire, graphicsSurfaceCopy(progressiveMoveScratch, 1, image.Rect(m.SourceX, m.SourceY, m.SourceX+m.Width, m.SourceY+m.Height), image.Pt(m.DestinationX, m.DestinationY))...)
-	}
-	return wire
+	m := moves[0]
+	return graphicsSurfaceCopy(1, 1, image.Rect(m.SourceX, m.SourceY, m.SourceX+m.Width, m.SourceY+m.Height), image.Pt(m.DestinationX, m.DestinationY))
 }

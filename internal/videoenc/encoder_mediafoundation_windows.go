@@ -30,6 +30,9 @@ type mediaFoundationEncoder struct {
 }
 
 func openMediaFoundation(o Options, hardware bool) (Encoder, error) {
+	if o.WindowsAdapter.Set && !hardware {
+		return nil, fmt.Errorf("desktop Media Foundation binding requires GPU hardware encoding")
+	}
 	codec := C.int(0)
 	if o.Codec == "hevc" {
 		codec = 1
@@ -46,7 +49,12 @@ func openMediaFoundation(o Options, hardware bool) (Encoder, error) {
 	if o.lowLatencyEnabled() {
 		lowLatency = 1
 	}
-	ptr := C.bk_mf_open(C.int(o.Width), C.int(o.Height), C.int(rate.Num), C.int(rate.Den), C.int(o.Bitrate), codec, useHardware, lowLatency, &msg[0], C.size_t(len(msg)))
+	adapterSet := C.int(0)
+	if o.WindowsAdapter.Set {
+		adapterSet = 1
+	}
+	ptr := C.bk_mf_open(C.int(o.Width), C.int(o.Height), C.int(rate.Num), C.int(rate.Den), C.int(o.Bitrate), codec, useHardware, lowLatency,
+		adapterSet, C.uint64_t(o.WindowsAdapter.LUID), C.uint32_t(o.WindowsAdapter.VendorID), &msg[0], C.size_t(len(msg)))
 	if ptr == nil {
 		return nil, fmt.Errorf("Media Foundation: %s", C.GoString(&msg[0]))
 	}
@@ -75,6 +83,9 @@ func openMediaFoundation(o Options, hardware bool) (Encoder, error) {
 func (e *mediaFoundationEncoder) Name() string { return e.name }
 
 func (e *mediaFoundationEncoder) EncodeOwned(nv12 []byte, forceIDR bool) (*framebuf.Buffer, error) {
+	if e.options.WindowsAdapter.Set {
+		return nil, fmt.Errorf("desktop Media Foundation hardware encoder requires GPU texture input; CPU upload is disabled")
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.ptr == nil {
@@ -235,4 +246,42 @@ func (e *mediaFoundationEncoder) EncodePixelsOwned(data []byte, w, h int, format
 		return nil, err
 	}
 	return e.EncodeOwned(pixels, key)
+}
+
+func (e *mediaFoundationEncoder) EncodeD3D11TextureOwned(handle uintptr, rotation int, key bool) (*framebuf.Buffer, bool, error) {
+	if !e.options.WindowsAdapter.Set {
+		return nil, false, nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.ptr == nil {
+		return nil, true, fmt.Errorf("encoder closed")
+	}
+	if e.failed != nil {
+		return nil, true, e.failed
+	}
+	var output *C.uint8_t
+	var size C.size_t
+	var msg [512]C.char
+	force := C.int(0)
+	if key || e.first {
+		force = 1
+	}
+	result := C.bk_mf_encode_texture(e.ptr, C.uintptr_t(handle), C.int(rotation), force, &output, &size, &msg[0], 512)
+	if result < 0 {
+		C.free(unsafe.Pointer(output))
+		e.failed = fmt.Errorf("%s GPU texture: %s", e.name, C.GoString(&msg[0]))
+		return nil, true, e.failed
+	}
+	packet, err := e.packet(output, size, force != 0)
+	return packet, true, err
+}
+
+func (e *mediaFoundationEncoder) EncodeD3D11Texture(handle uintptr, rotation int, key bool) ([]byte, bool, error) {
+	packet, handled, err := e.EncodeD3D11TextureOwned(handle, rotation, key)
+	if err != nil || !handled {
+		return nil, handled, err
+	}
+	defer packet.Release()
+	return append([]byte(nil), packet.Bytes()...), true, nil
 }

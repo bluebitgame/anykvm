@@ -4,6 +4,7 @@ package capture
 
 /*
 #cgo windows LDFLAGS: -ld3d11 -ldxgi -ldxguid -lmfplat -lmf -lmfreadwrite -lmfuuid -lole32 -luuid -luser32
+#cgo windows LDFLAGS: -lruntimeobject -ladvapi32
 #include "native_windows.h"
 #include <stdlib.h>
 */
@@ -30,15 +31,28 @@ import (
 )
 
 type windowsDevice struct {
+	desktopEffects                *DesktopEffectsOptions
+	releaseDesktopEffects         func()
+	ready                         chan struct{}
+	notification                  *windowsFrameNotification
+	paceWake                      *time.Timer
 	mu                            sync.Mutex
 	id                            string
+	backend                       string
+	captureDisplay                string // Existing named output; lifecycle remains with its SYSTEM owner.
+	activeBackend                 string
+	wgcRequired                   bool
+	wgcRetry                      time.Time
+	backendProbe                  time.Time
 	ptr                           *C.bk_win_capture
 	enc                           ffmpegDevice // Shared in-process JPEG/native GPU encoding, without libavmedia capture.
 	modeConfigured                bool
 	mode                          Mode
 	virtual                       iddLease
 	hideCursor                    bool
+	iddStatsAt                    time.Time
 	capturePacer                  framePacer
+	limitCaptureRate              bool
 	diagnosticClock               videotiming.QPCClock
 	fps                           int
 	sourceRate                    framerate.Rate
@@ -55,6 +69,57 @@ type windowsDevice struct {
 }
 
 func newWindowsDevice(id string) Device { return &windowsDevice{id: id} }
+
+func (d *windowsDevice) SetDesktopEffects(options DesktopEffectsOptions) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.desktopEffects = &options
+}
+
+func (d *windowsDevice) outputCodec() string {
+	if d.enc.streamOptions != nil {
+		if d.enc.streamOptions.Codec == "" {
+			return "h264"
+		}
+		return d.enc.streamOptions.Codec
+	}
+	return d.enc.videoCodec
+}
+
+// Only the isolated WGC helper requires strict failure. Its parent owns the
+// privileged fallback; ordinary interactive capture falls back locally.
+func (d *windowsDevice) RequireWGC(required bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.wgcRequired = required
+}
+
+func (d *windowsDevice) SetCaptureDisplay(name string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var id uint32
+	if d.ptr != nil || d.IsVirtualDesktop() || !strings.HasPrefix(name, `\\.\DISPLAY`) {
+		return fmt.Errorf("invalid external capture display")
+	}
+	if n, err := fmt.Sscanf(name, `\\.\DISPLAY%d`, &id); err != nil || n != 1 || id == 0 || name != fmt.Sprintf(`\\.\DISPLAY%d`, id) {
+		return fmt.Errorf("invalid external capture display name")
+	}
+	d.captureDisplay = name
+	return nil
+}
+
+func (d *windowsDevice) SetScreenBackend(backend string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.ptr != nil {
+		return fmt.Errorf("cannot change screen backend while open")
+	}
+	if err := ValidateScreenBackend(d.id, backend); err != nil {
+		return err
+	}
+	d.backend = backend
+	return nil
+}
 
 func (d *windowsDevice) SetCaptureMode(value string) error {
 	mode, err := ParseMode(value)
@@ -91,8 +156,9 @@ func (d *windowsDevice) SetCaptureMode(value string) error {
 
 func (d *windowsDevice) UsesLocalCursor() bool { return isScreenDevice(d.id) }
 
-// DXGI hardware cursors are not composited into the desktop in this backend.
+// DXGI controls whether the cursor is separate or already in desktop pixels.
 func (d *windowsDevice) SetHideCursor(v bool) { d.hideCursor = v }
+func windowsCursorInDesktop() bool            { return C.bk_win_cursor_in_desktop() != 0 }
 func (d *windowsDevice) SetDecodeImage(v bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -102,6 +168,7 @@ func (d *windowsDevice) SetDecodeImage(v bool) {
 func (d *windowsDevice) SetJPEGQuality(q int)                        { d.enc.quality = q }
 func (d *windowsDevice) SetVideoBitrate(kbps int)                    { d.enc.SetVideoBitrate(kbps) }
 func (d *windowsDevice) SetVideoCodec(c string)                      { d.enc.SetVideoCodec(c) }
+func (d *windowsDevice) SetRDPAVC420(enabled bool)                   { d.enc.legacyQSVRDP = enabled }
 func (d *windowsDevice) SetVideoChroma(c string)                     { d.enc.SetVideoChroma(c) }
 func (d *windowsDevice) SetVideoStreamOptions(o *VideoStreamOptions) { d.enc.SetVideoStreamOptions(o) }
 func (d *windowsDevice) SetOutputDownscaleOnly(v bool)               { d.enc.outputDownscaleOnly = v }
@@ -120,6 +187,9 @@ func (d *windowsDevice) SetOutputScale(scale float64) error {
 func (d *windowsDevice) SetGPUSurface(v bool)         { d.enc.gpuSurface = v }
 func (d *windowsDevice) PreserveCaptureMode() bool    { return !isScreenDevice(d.id) }
 func (d *windowsDevice) SupportsGameStreamHEVC() bool { return videoenc.SupportsHEVC() }
+func (d *windowsDevice) SupportsGameStream444(codec string) bool {
+	return !isScreenDevice(d.id) && videoenc.Supports444(codec)
+}
 func (d *windowsDevice) SupportsVideoCodec(c string) bool {
 	switch c {
 	case "", "mjpeg", "rawvideo", "h264":
@@ -144,12 +214,36 @@ func (d *windowsDevice) CaptureFPS() int { return d.CaptureFrameRate().Round() }
 func (d *windowsDevice) RequestKeyframe() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.enc.RequestKeyframe()
+	err := d.enc.RequestKeyframe()
+	if d.ready != nil {
+		signalWindowsFrame(d.ready)
+	}
+	return err
 }
 func (d *windowsDevice) Open() error { return d.OpenWithFormat(0, 0, 0) }
 func (d *windowsDevice) OpenWithFormat(w, h, fps int) error {
 	return d.OpenWithDesktopSize(nil, w, h, fps)
 }
+
+func (d *windowsDevice) requestedCaptureFPS(fps int) float64 {
+	requested := float64(max(0, fps))
+	if !isScreenDevice(d.id) {
+		if d.modeConfigured || d.mode.FPS > 0 {
+			return d.mode.FPS
+		}
+		return requested
+	}
+	// Screen mode FPS limits cadence; it cannot raise a lower client request.
+	if profile := d.enc.streamOptions; profile != nil && profile.FPS > 0 &&
+		(requested <= 0 || requested > float64(profile.FPS)) {
+		requested = float64(profile.FPS)
+	}
+	if d.mode.FPS > 0 && (requested <= 0 || requested > d.mode.FPS) {
+		requested = d.mode.FPS
+	}
+	return requested
+}
+
 func (d *windowsDevice) OpenWithDesktopSize(size *DesktopSize, w, h, fps int) (openErr error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -187,13 +281,7 @@ func (d *windowsDevice) OpenWithDesktopSize(size *DesktopSize, w, h, fps int) (o
 	if d.hideCursor {
 		hide = 1
 	}
-	requestedFPS := float64(max(0, fps))
-	if d.modeConfigured && !isScreenDevice(d.id) {
-		requestedFPS = d.mode.FPS
-	}
-	if d.mode.FPS > 0 {
-		requestedFPS = d.mode.FPS
-	}
+	requestedFPS := d.requestedCaptureFPS(fps)
 	if d.mode.Width > 0 {
 		w, h = d.mode.Width, d.mode.Height
 	}
@@ -224,27 +312,56 @@ func (d *windowsDevice) OpenWithDesktopSize(size *DesktopSize, w, h, fps int) (o
 		}()
 	}
 	jpeg := C.int(1)
-	codec := d.enc.videoCodec
-	if d.enc.streamOptions != nil {
-		codec = d.enc.streamOptions.Codec
-	}
+	codec := d.outputCodec()
 	if d.enc.shouldDecode() || codec == "rawvideo" || codec == "uyvy" {
 		jpeg = 0
 	} else if codec == "" || codec == "mjpeg" {
 		jpeg = 2
 	}
+	d.activeBackend = "dxgi"
+	display := d.captureDisplay
 	if d.IsVirtualDesktop() {
-		name := C.CString(d.virtual.name)
-		d.ptr = C.bk_win_open_display(name, C.double(requestedFPS), C.int(hide), &msg[0], C.size_t(len(msg)))
-		C.free(unsafe.Pointer(name))
-	} else {
-		d.ptr = C.bk_win_open_video(id, C.int(w), C.int(h), C.double(requestedFPS), format, C.int(hide), jpeg, &msg[0], C.size_t(len(msg)))
+		display = d.virtual.name
 	}
+	preferWGC := PreferWGC(d.id, d.backend, codec)
+	eligible := preferWGC && C.bk_win_wgc_eligible() != 0
+	if d.wgcRequired && !eligible {
+		return fmt.Errorf("WGC requires a supported OS and login-user Default desktop")
+	}
+	if eligible && (d.wgcRequired || !time.Now().Before(d.wgcRetry)) {
+		if display != "" {
+			name := C.CString(display)
+			d.ptr = C.bk_win_open_wgc_display(name, C.double(requestedFPS), C.int(hide), &msg[0], C.size_t(len(msg)))
+			C.free(unsafe.Pointer(name))
+		} else {
+			d.ptr = C.bk_win_open_wgc(id, C.double(requestedFPS), C.int(hide), &msg[0], C.size_t(len(msg)))
+		}
+		if d.ptr != nil {
+			d.activeBackend = "wgc"
+		} else if !d.wgcRequired {
+			logging.Infof("capture: WGC unavailable; falling back to DXGI: %s", C.GoString(&msg[0]))
+			d.wgcRetry = time.Now().Add(10 * time.Second)
+		}
+	}
+	if d.ptr == nil && !d.wgcRequired {
+		msg[0] = 0
+		if d.IsVirtualDesktop() {
+			name := C.CString(display)
+			d.ptr = C.bk_win_open_display(name, C.double(requestedFPS), C.int(hide), &msg[0], C.size_t(len(msg)))
+			C.free(unsafe.Pointer(name))
+		} else {
+			d.ptr = C.bk_win_open_video(id, C.int(w), C.int(h), C.double(requestedFPS), format, C.int(hide), jpeg, &msg[0], C.size_t(len(msg)))
+		}
+	}
+
 	if d.ptr == nil {
 		return fmt.Errorf("Windows native capture %q mode %dx%d@%g:%s: %s", d.id, w, h, requestedFPS, d.mode.PixelFormat, C.GoString(&msg[0]))
 	}
 	d.adapter = videoenc.WindowsAdapter{}
 	if isScreenDevice(d.id) {
+		if logging.DebugEnabled() {
+			C.bk_win_enable_geometry_stats(d.ptr)
+		}
 		d.updateDamageCollection()
 		var luid C.uint64_t
 		var vendor C.uint32_t
@@ -272,6 +389,7 @@ func (d *windowsDevice) OpenWithDesktopSize(size *DesktopSize, w, h, fps int) (o
 	}
 	d.sourceRate = deviceRate
 	d.captureRate = rate
+	d.limitCaptureRate = isScreenDevice(d.id) && nativeCaptureNeedsPacing(deviceRate, rate)
 	d.fps = rate.Round()
 	if isScreenDevice(d.id) {
 		d.sourceRate = rate
@@ -279,6 +397,13 @@ func (d *windowsDevice) OpenWithDesktopSize(size *DesktopSize, w, h, fps int) (o
 	d.enc.reqFPS = rate.Round()
 	d.enc.requestedRate = rate
 	d.enc.inputFPS = d.sourceRate
+	d.enc.sourceRateCeiling = framerate.Rate{}
+	if isScreenDevice(d.id) {
+		d.enc.sourceRateCeiling = deviceRate
+		if d.limitCaptureRate {
+			d.enc.sourceRateCeiling = rate
+		}
+	}
 	d.enc.scalableInput = isScreenDevice(d.id)
 	if d.IsVirtualDesktop() {
 		// A virtual desktop transmits its real pixels. Encoder requests must
@@ -297,14 +422,43 @@ func (d *windowsDevice) OpenWithDesktopSize(size *DesktopSize, w, h, fps int) (o
 	} else if isScreenDevice(d.id) && !d.enc.outputDownscaleOnly {
 		d.enc.targetW, d.enc.targetH = w, h
 	}
+	d.enc.qsvOptions = videoenc.QSVDefaults()
+	// Prepare before frame acquisition so SDK startup is outside picture timing.
+	if isScreenDevice(d.id) && (codec == "h264" || codec == "hevc" || codec == "av1") {
+		var width, height C.int
+		if C.bk_win_size(d.ptr, &width, &height) == 0 {
+			C.bk_win_close(d.ptr)
+			d.ptr = nil
+			return fmt.Errorf("Windows desktop dimensions unavailable during encoder preparation")
+		}
+		if _, _, _, err := d.enc.prepareVideoEncoder(&Frame{Width: int(width), Height: int(height)}, codec, d.adapter); err != nil {
+			C.bk_win_close(d.ptr)
+			d.ptr = nil
+			return err
+		}
+	}
 	d.enc.closed.Store(false)
 	d.capturePacer = framePacer{}
+	d.attachFrameReadyLocked()
 	d.desktopDamage.Consumed()
 	backend := "Media Foundation"
 	if isScreenDevice(d.id) {
 		backend = "DXGI Desktop Duplication"
+		if d.activeBackend == "wgc" {
+			backend = "Windows Graphics Capture"
+		}
 	}
-	logging.Infof("capture: Windows %s %q device_rate=%d/%d capture_rate=%d/%d input_format=%s", backend, d.id, deviceRate.Num, deviceRate.Den, rate.Num, rate.Den, C.GoString(C.bk_win_input_format(d.ptr)))
+	logging.Infof("capture: Windows %s %q device_rate=%d/%d capture_rate=%d/%d input_format=%s pacing=%t", backend, d.id, deviceRate.Num, deviceRate.Den, rate.Num, rate.Den, C.GoString(C.bk_win_input_format(d.ptr)), d.limitCaptureRate)
+	if isScreenDevice(d.id) {
+		options := WindowsDesktopEffects()
+		if d.desktopEffects != nil {
+			options = *d.desktopEffects
+		}
+		if (options.DisableClearType || options.ReduceVisualEffects) && C.bk_win_default_desktop() != 0 {
+			logging.Infof("capture: Windows desktop effects disable_cleartype=%t reduce_visual_effects=%t pid=%d", options.DisableClearType, options.ReduceVisualEffects, os.Getpid())
+			d.releaseDesktopEffects = windowsDesktopEffects.acquire(options)
+		}
+	}
 	return nil
 }
 func (d *windowsDevice) Capture() (*Frame, error) {
@@ -313,8 +467,29 @@ func (d *windowsDevice) Capture() (*Frame, error) {
 	if d.ptr == nil {
 		return nil, ErrStreamStopped
 	}
+	if d.activeBackend == "wgc" && C.bk_win_default_desktop() == 0 {
+		return nil, fmt.Errorf("%w: secure or unavailable input desktop requires DXGI", ErrStreamStopped)
+	}
+	if d.activeBackend == "dxgi" && PreferWGC(d.id, d.backend, d.outputCodec()) && !d.wgcRequired {
+		now := time.Now()
+		if !now.Before(d.backendProbe) && !now.Before(d.wgcRetry) {
+			d.backendProbe = now.Add(time.Second)
+			if C.bk_win_wgc_eligible() != 0 {
+				return nil, fmt.Errorf("%w: login-user Default desktop available; retry WGC", ErrStreamStopped)
+			}
+		}
+	}
 	// Desktop duplication is driven by updates; avoid queuing old pictures.
-	if isScreenDevice(d.id) && !d.enc.forceIDR.Load() && !d.capturePacer.due(time.Now(), d.captureRate.Interval()) {
+	if _, async := d.enc.encoder.(videoenc.AsyncEncoder); async {
+		if ready, err := d.enc.receiveEncoded(); ready != nil || err != nil {
+			return ready, err
+		}
+		if admit, err := videoenc.CanSubmit(d.enc.encoder); !admit || err != nil {
+			return nil, err
+		}
+	}
+	if d.limitCaptureRate && !d.enc.forceIDR.Load() && !d.capturePacer.due(time.Now(), d.captureRate.Interval()) {
+		d.armPaceWakeLocked()
 		return nil, nil
 	}
 	var msg [512]C.char
@@ -324,19 +499,17 @@ func (d *windowsDevice) Capture() (*Frame, error) {
 	}
 	if native == nil {
 		if msg[0] != 0 {
+			if d.activeBackend == "wgc" && !d.wgcRequired {
+				d.wgcRetry = time.Now().Add(10 * time.Second)
+			}
 			return nil, fmt.Errorf("%w: Windows native capture: %s", ErrStreamStopped, C.GoString(&msg[0]))
 		}
 		return nil, nil
 	}
-	outputCodec := d.enc.videoCodec
-	if d.enc.streamOptions != nil {
-		outputCodec = d.enc.streamOptions.Codec
-		if outputCodec == "" {
-			outputCodec = "h264"
-		}
-	}
+	outputCodec := d.outputCodec()
 	encodedOutput := outputCodec == "h264" || outputCodec == "hevc" || outputCodec == "av1"
 	lease := &windowsFrame{ptr: native, adapter: d.adapter, gpuJPEG: &d.gpuJPEG, surfaceLeases: &d.enc.gpuSurfaceLeases}
+	lease.forbidReadback = isScreenDevice(d.id) && encodedOutput
 	if isScreenDevice(d.id) && (d.enc.jpegRegions || d.collectDesktopDamage) && !encodedOutput {
 		lease.damage = d.desktopDamage.Add(lease.desktopDamage(), int(C.bk_win_frame_rotation(native)))
 	} else {
@@ -405,7 +578,7 @@ func (d *windowsDevice) Capture() (*Frame, error) {
 			return f, nil
 		}
 	}
-	if isScreenDevice(d.id) {
+	if d.limitCaptureRate {
 		d.capturePacer.accepted(time.Now(), d.captureRate.Interval())
 	}
 	out, err := d.enc.encodeMediaFrame(f)
@@ -418,7 +591,11 @@ func (d *windowsDevice) Capture() (*Frame, error) {
 		}
 		d.desktopDamage.Consumed()
 	}
-	if out != nil && f.Timing != nil {
+	if out != nil && d.enc.encoder != nil {
+		out.Encoder = d.enc.encoder.Name()
+	}
+	_, asynchronous := d.enc.encoder.(videoenc.AsyncEncoder)
+	if out != nil && f.Timing != nil && !asynchronous {
 		t := f.Timing
 		t.Ready = time.Now()
 		name := "pixels"
@@ -452,7 +629,16 @@ func (d *windowsDevice) Capture() (*Frame, error) {
 		d.textureFrames++
 		if out != nil && isScreenDevice(d.id) {
 			out.ContentRect = screenContentRect(out.Width, out.Height, f.Width, f.Height, true)
+			if d.IsVirtualDesktop() && out.Width == f.Width && out.Height == f.Height {
+				out.ContentRect = image.Rect(0, 0, out.Width, out.Height)
+			}
 		}
+	}
+	if videotiming.Enabled && d.IsVirtualDesktop() && time.Since(d.iddStatsAt) >= logging.StatsInterval {
+		if native, ok := d.virtual.backend.(*nativeIDDDesktop); ok {
+			logging.Debugf("capture: IDD timing %s", native.stats())
+		}
+		d.iddStatsAt = time.Now()
 	}
 	if videotiming.Enabled && d.adapter.Set && time.Since(d.timingStatsAt) >= logging.StatsInterval {
 		now := time.Now()
@@ -466,6 +652,13 @@ func (d *windowsDevice) Capture() (*Frame, error) {
 			model = "native_one_inflight"
 		}
 		logging.Debugf("video-timing: Windows desktop=%q adapter=%s cumulative_texture_frames=%d cumulative_cpu_readbacks=%d cumulative_unencoded_drops=%d cumulative_accumulated_updates=%d encoder_model=%s process_cpu_core_percent=%s", d.id, d.adapter, d.textureFrames, d.readbacks, d.enc.skippedEncodeInputs, d.accumulatedUpdates, model, cpuText)
+		if source, ok := d.enc.encoder.(interface{ QSVMapStats() (int64, int64, int64) }); ok {
+			calls, ticks, maximum := source.QSVMapStats()
+			frequency := float64(d.diagnosticClock.Frequency)
+			if frequency > 0 && calls > 0 {
+				logging.Debugf("video-timing: QSV compressed Map session_total_calls=%d session_total_ms=%.3f session_max_ms=%.3f", calls, float64(ticks)*1000/frequency, float64(maximum)*1000/frequency)
+			}
+		}
 		d.timingStatsAt, d.timingCPU = now, cpu
 	}
 	if out != nil && out.nativeBuffer != nil {
@@ -484,6 +677,11 @@ func (d *windowsDevice) Close() error {
 
 // Codec/capture restarts retain the IDD lease and original display snapshot.
 func (d *windowsDevice) closeLocked() error {
+	if d.releaseDesktopEffects != nil {
+		d.releaseDesktopEffects()
+		d.releaseDesktopEffects = nil
+	}
+	d.detachFrameReadyLocked()
 	d.gpuJPEG.close()
 	d.desktopDamage.Consumed()
 	if d.ptr != nil {
@@ -497,6 +695,8 @@ func (d *windowsDevice) closeLocked() error {
 }
 
 type windowsFrame struct {
+	forbidReadback            bool // Desktop hardware encoding must stay on the GPU.
+	softwareReadback          bool // Only the explicit FFmpeg software fallback may read pixels.
 	damage                    *jpegcodec.DesktopDamage
 	surfaceLeases             *atomic.Int32
 	gpuJPEG                   *windowsGPUJPEG
@@ -515,7 +715,7 @@ func (f *windowsFrame) SnapshotSurface() (*gpuconv.Surface, *framebuf.Buffer, bo
 		return nil, nil, true, nil
 	}
 	var message [512]C.char
-	snapshot := C.bk_win_frame_snapshot(f.ptr, &message[0], 512)
+	snapshot := C.bk_win_frame_snapshot(f.ptr, 1, &message[0], 512)
 	if snapshot == nil {
 		return nil, nil, true, fmt.Errorf("D3D11 immutable capture: %s", C.GoString(&message[0]))
 	}
@@ -523,7 +723,10 @@ func (f *windowsFrame) SnapshotSurface() (*gpuconv.Surface, *framebuf.Buffer, bo
 	leases := f.surfaceLeases
 	owner := framebuf.New(nil, func() { C.bk_win_frame_free(snapshot); leases.Add(-1) })
 	f.textureUsed, f.path = true, "immutable GPU surface (no pixel readback)"
-	return &gpuconv.Surface{SharedTexture: uintptr(C.bk_win_frame_handle(snapshot)), AdapterLUID: f.adapter.LUID,
+	var identity C.bk_win_damage
+	C.bk_win_frame_damage(snapshot, &identity)
+	return &gpuconv.Surface{SharedTexture: uintptr(C.bk_win_frame_handle(snapshot)), SharedNTHandle: C.bk_win_frame_nt_handle(snapshot) != 0, AdapterLUID: f.adapter.LUID,
+		CaptureStream: uint64(identity.stream), CaptureSequence: uint64(identity.sequence),
 		Width: int(C.bk_win_frame_width(snapshot)), Height: int(C.bk_win_frame_height(snapshot)), Rotation: int(C.bk_win_frame_rotation(snapshot))}, owner, true, nil
 }
 
@@ -558,19 +761,24 @@ func (f *windowsFrame) desktopDamage() *jpegcodec.DesktopDamage {
 	}
 	var damage C.bk_win_damage
 	C.bk_win_frame_damage(f.ptr, &damage)
-	d := &jpegcodec.DesktopDamage{Stream: uint64(damage.stream), Previous: uint64(damage.previous), Sequence: uint64(damage.sequence), SourceWidth: int(damage.width), SourceHeight: int(damage.height), Valid: damage.valid != 0}
-	if damage.count > 1<<20 || (damage.count > 0 && damage.rects == nil) || damage.move_count > 1<<20 || (damage.move_count > 0 && damage.moves == nil) {
+	d := &jpegcodec.DesktopDamage{DXGI: damage.dxgi != 0, Stream: uint64(damage.stream), Previous: uint64(damage.previous), Sequence: uint64(damage.sequence), SourceWidth: int(damage.width), SourceHeight: int(damage.height), Valid: damage.valid != 0}
+	if damage.window_valid != 0 {
+		r := damage.window_rect
+		d.Window = &jpegcodec.DesktopWindow{ID: uint64(damage.window_id), Bounds: image.Rect(int(r.left), int(r.top), int(r.right), int(r.bottom))}
+	}
+	if damage.count > 1<<20 || (damage.count > 0 && damage.rects == nil) {
 		d.Valid = false
 		return d
 	}
 	if d.Valid {
-		for _, m := range unsafe.Slice(damage.moves, int(damage.move_count)) {
-			d.Moves = append(d.Moves, jpegcodec.DesktopMove{Source: image.Rect(int(m.source.left), int(m.source.top), int(m.source.right), int(m.source.bottom)), Destination: image.Rect(int(m.destination.left), int(m.destination.top), int(m.destination.right), int(m.destination.bottom))})
-		}
 		for _, r := range unsafe.Slice(damage.rects, int(damage.count)) {
 			d.Rects = append(d.Rects, image.Rect(int(r.left), int(r.top), int(r.right), int(r.bottom)))
 		}
 	}
+	// Dirty pixels do not revoke geometry's Trusted coverage: the user retains
+	// unvalidated whole-Tile Copy under Reduce visual effects for visual diagnosis.
+
+	observeWindowCopySource(d, 0, int(damage.update_count))
 	return d
 }
 
@@ -611,6 +819,21 @@ func (f *windowsFrame) encodeJPEG(width, height, quality int, regions bool) (*fr
 
 func (f *windowsFrame) WindowsAdapter() videoenc.WindowsAdapter { return f.adapter }
 
+func (f *windowsFrame) SubmitTexture(e videoenc.D3D11TextureSubmitter, id uint64, force bool) (bool, error) {
+	var msg [512]C.char
+	// Existing video submitters import legacy same-session DXGI handles.
+	snapshot := C.bk_win_frame_snapshot(f.ptr, 0, &msg[0], 512)
+	if snapshot == nil {
+		return false, fmt.Errorf("GPU snapshot: %s", C.GoString(&msg[0]))
+	}
+	accepted, err := e.SubmitD3D11Texture(uintptr(C.bk_win_frame_handle(snapshot)), int(C.bk_win_frame_rotation(snapshot)), id, force, func() { C.bk_win_frame_free(snapshot) })
+	if !accepted {
+		C.bk_win_frame_free(snapshot)
+	}
+	f.textureUsed = accepted
+	return accepted, err
+}
+
 func (f *windowsFrame) Submit(videoenc.PixelBufferSubmitter, uint64, bool) (bool, error) {
 	return false, fmt.Errorf("Windows frame is a D3D11 texture")
 }
@@ -633,6 +856,9 @@ func (f *windowsFrame) MaterializeVideo(out *Frame) error {
 }
 
 func (f *windowsFrame) Materialize(out *Frame) error {
+	if f.forbidReadback && !f.softwareReadback {
+		return fmt.Errorf("desktop hardware encoding requires GPU texture input; CPU readback is disabled")
+	}
 	var data *C.uint8_t
 	var size C.size_t
 	var msg [512]C.char
@@ -675,6 +901,10 @@ func (f *windowsFrame) EncodeTexture(e videoenc.Encoder, force bool) ([]byte, bo
 	return append([]byte(nil), b.Bytes()...), true, nil
 }
 func (f *windowsFrame) EncodeTextureOwned(e videoenc.Encoder, force bool) (*framebuf.Buffer, bool, error) {
+	f.softwareReadback = videoenc.AllowsDesktopReadback(e)
+	if f.forbidReadback && f.softwareReadback {
+		return nil, false, nil
+	}
 	if C.bk_win_frame_kind(f.ptr) == 1 {
 		if int(C.bk_win_frame_pitch(f.ptr)) == int(C.bk_win_frame_width(f.ptr)) {
 			if mf, ok := e.(videoenc.MediaFoundationSampleEncoder); ok {

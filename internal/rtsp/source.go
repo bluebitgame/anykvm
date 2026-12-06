@@ -35,36 +35,45 @@ func IsDevice(s string) bool {
 	s = strings.ToLower(s)
 	return strings.HasPrefix(s, "rtsp:") || strings.HasPrefix(s, "rtsps:")
 }
-func ValidateSource(raw string, o Options) error {
+func ValidateSource(raw string, options Options) error {
 	if !IsDevice(raw) {
 		return nil
 	}
-	u, e := url.Parse(raw)
-	if e != nil || u.Hostname() == "" || u.Fragment != "" || len(raw) > 16384 || strings.ContainsAny(raw, "\r\n\x00") || (u.Scheme != "rtsp" && u.Scheme != "rtsps") {
-		return fmt.Errorf("RTSP requires rtsp://host/path or rtsps://host/path with optional user:password credentials")
+	sourceURL, err := url.Parse(raw)
+	if err != nil ||
+		sourceURL.Hostname() == "" ||
+		sourceURL.Fragment != "" ||
+		len(raw) > 16384 ||
+		strings.ContainsAny(raw, "\r\n\x00") ||
+		(sourceURL.Scheme != "rtsp" && sourceURL.Scheme != "rtsps") {
+		return fmt.Errorf("RTSP requires rtsp://host/path or rtsps://host/path")
 	}
-	if u.Port() != "" {
-		p, e := strconv.Atoi(u.Port())
-		if e != nil || p < 1 || p > 65535 {
+	if sourceURL.User != nil {
+		return fmt.Errorf("RTSP URL credentials are not supported; use rtsp.username and rtsp.password")
+	}
+	if sourceURL.Port() != "" {
+		portNumber, err := strconv.Atoi(sourceURL.Port())
+		if err != nil || portNumber < 1 || portNumber > 65535 {
 			return fmt.Errorf("invalid RTSP port")
 		}
 	}
-	if o.Transport != "" && o.Transport != "tcp" {
+	if options.Transport != "" && options.Transport != "tcp" {
 		return fmt.Errorf("rtsp.transport currently supports tcp only")
 	}
-	if o.Timeout < 0 || o.Timeout > 5*time.Minute {
+	if options.Timeout < 0 || options.Timeout > 5*time.Minute {
 		return fmt.Errorf("rtsp.timeout must be 0..5m (0 uses 10s)")
 	}
-	if o.Password != "" && o.PasswordEnv != "" {
+	if options.Password != "" && options.PasswordEnv != "" {
 		return fmt.Errorf("use only one of rtsp.password and password_env")
 	}
-	if strings.ContainsAny(o.Username+o.Password, "\r\n\x00") {
+	if strings.ContainsAny(options.Username+options.Password, "\r\n\x00") {
 		return fmt.Errorf("invalid RTSP credentials")
 	}
 	return nil
 }
 
 type Device struct {
+	capture.SourceCredentialsStore
 	raw                string
 	opts               Options
 	life, mu, decodeMu sync.Mutex
@@ -87,9 +96,19 @@ type session struct {
 	frames                                 chan *capture.Frame
 	audio                                  chan *capture.AudioFrame
 	audioTrack                             *audioTrack
+	audioErr                               error // guarded by mu
+	audioFailed                            chan struct{}
+	keepMu                                 sync.Mutex
+	keepSeq                                int
+	keepDeadline                           time.Time
+	keepTimer                              *time.Timer
+	keepClosed                             bool
+	keepInterval                           time.Duration // zero uses the production cadence
 	mu                                     sync.Mutex
 	err                                    error
 	dep                                    h264RTP
+	startupMedia                           []interleavedPacket
+	startupBytes                           int
 }
 
 func NewCapture(raw string, o Options) (capture.Device, bool) {
@@ -100,15 +119,6 @@ func NewCapture(raw string, o Options) (capture.Device, bool) {
 		return capture.Failed(err), true
 	}
 	u, _ := url.Parse(raw)
-	if u.User != nil {
-		if o.Username == "" {
-			o.Username = u.User.Username()
-		}
-		if o.Password == "" && o.PasswordEnv == "" {
-			o.Password, _ = u.User.Password()
-		}
-		u.User = nil
-	}
 	if strings.ContainsAny(o.Username+o.Password, "\r\n\x00") {
 		return capture.Failed(fmt.Errorf("invalid RTSP credentials")), true
 	}
@@ -118,16 +128,19 @@ func (d *Device) Open() error { return d.OpenWithFormat(0, 0, 0) }
 func (d *Device) OpenWithFormat(_, _, _ int) error {
 	d.life.Lock()
 	defer d.life.Unlock()
+	opts := d.opts
+	auth := d.SourceCredentials(capture.SourceCredentials{Username: opts.Username, Password: opts.Password, PasswordEnv: opts.PasswordEnv})
+	opts.Username, opts.Password, opts.PasswordEnv = auth.Username, auth.Password, auth.PasswordEnv
 	d.mu.Lock()
 	old := d.s
 	d.mu.Unlock()
 	if old != nil {
 		return fmt.Errorf("RTSP source is already open")
 	}
-	password := d.opts.Password
-	if d.opts.PasswordEnv != "" {
+	password := opts.Password
+	if opts.PasswordEnv != "" {
 		var ok bool
-		password, ok = os.LookupEnv(d.opts.PasswordEnv)
+		password, ok = os.LookupEnv(opts.PasswordEnv)
 		if !ok {
 			return fmt.Errorf("rtsp.password_env is not set")
 		}
@@ -140,7 +153,7 @@ func (d *Device) OpenWithFormat(_, _, _ int) error {
 			port = "322"
 		}
 	}
-	timeout := d.opts.Timeout
+	timeout := opts.Timeout
 	if timeout == 0 {
 		timeout = 10 * time.Second
 	}
@@ -158,7 +171,8 @@ func (d *Device) OpenWithFormat(_, _, _ int) error {
 			return fmt.Errorf("RTSP TLS: %w", err)
 		}
 	}
-	s := &session{conn: conn, r: bufio.NewReaderSize(conn, 65536), raw: d.raw, password: password, username: d.opts.Username, audio: make(chan *capture.AudioFrame, 5), timeout: timeout, done: make(chan struct{}), finished: make(chan struct{}), frames: make(chan *capture.Frame, 16)}
+	s := &session{conn: conn, r: bufio.NewReaderSize(conn, 65536), raw: d.raw, password: password, username: opts.Username, audio: make(chan *capture.AudioFrame, 5), timeout: timeout, done: make(chan struct{}), finished: make(chan struct{}), frames: make(chan *capture.Frame, 16)}
+	s.audioFailed = make(chan struct{})
 	conn.SetDeadline(time.Now().Add(timeout))
 	if err = d.setup(s); err != nil {
 		conn.Close()
@@ -172,7 +186,7 @@ func (d *Device) OpenWithFormat(_, _, _ int) error {
 	return nil
 }
 func (d *Device) setup(s *session) error {
-	response, err := s.request("DESCRIBE", s.raw, map[string]string{"Accept": "application/sdp"}, d.opts.Username)
+	response, err := s.request("DESCRIBE", s.raw, map[string]string{"Accept": "application/sdp"}, s.username)
 	if err != nil {
 		return err
 	}
@@ -180,12 +194,15 @@ func (d *Device) setup(s *session) error {
 	if response.headers["content-base"] != "" {
 		base = response.headers["content-base"]
 	}
+	if !sameRTSPOrigin(s.raw, base) {
+		return fmt.Errorf("RTSP Content-Base changed origin or is invalid")
+	}
 	track, aggregate, err := parseSDP(response.body, base)
 	if err != nil {
 		return err
 	}
 	s.dep = track.dep
-	setup, err := s.request("SETUP", track.control, map[string]string{"Transport": "RTP/AVP/TCP;unicast;interleaved=0-1"}, d.opts.Username)
+	setup, err := s.request("SETUP", track.control, map[string]string{"Transport": "RTP/AVP/TCP;unicast;interleaved=0-1"}, s.username)
 	if err != nil {
 		return err
 	}
@@ -202,7 +219,7 @@ func (d *Device) setup(s *session) error {
 		return err
 	}
 	if audio != nil {
-		reply, e := s.request("SETUP", audio.control, map[string]string{"Transport": "RTP/AVP/TCP;unicast;interleaved=2-3"}, d.opts.Username)
+		reply, e := s.request("SETUP", audio.control, map[string]string{"Transport": "RTP/AVP/TCP;unicast;interleaved=2-3"}, s.username)
 		if e != nil {
 			return fmt.Errorf("RTSP audio SETUP: %w", e)
 		}
@@ -211,25 +228,30 @@ func (d *Device) setup(s *session) error {
 		}
 		s.audioTrack = audio
 	}
-	_, err = s.request("PLAY", aggregate, nil, d.opts.Username)
+	_, err = s.request("PLAY", aggregate, nil, s.username)
 	return err
 }
 func (s *session) stop(err error) {
 	s.once.Do(func() { s.mu.Lock(); s.err = err; s.mu.Unlock(); close(s.done); s.conn.Close() })
 }
 func (s *session) run() {
+	defer s.clearStartupMedia()
 	defer close(s.finished)
 	// OPTIONS keeps the session alive while the single reader consumes both
 	// interleaved media and replies. The CSeq writer is serialized.
 	keepDone := make(chan struct{})
-	defer close(keepDone)
+	defer func() { close(keepDone); s.cancelKeepalive() }()
 	go func() {
-		ticker := time.NewTicker(min(15*time.Second, max(time.Second, s.timeout/2)))
+		interval := s.keepInterval
+		if interval <= 0 {
+			interval = min(15*time.Second, max(time.Second, s.timeout/2))
+		}
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ticker.C:
-				if err := s.send("OPTIONS", s.raw, nil, s.username); err != nil {
+				if err := s.sendKeepalive(); err != nil {
 					s.stop(err)
 					return
 				}
@@ -242,14 +264,14 @@ func (s *session) run() {
 	}()
 	for {
 		s.conn.SetReadDeadline(time.Now().Add(s.timeout))
-		response, packet, ch, err := s.read()
+		response, packet, ch, err := s.readMedia()
 		if err != nil {
 			s.stop(err)
 			return
 		}
 		if response != nil {
-			if response.status/100 != 2 {
-				s.stop(fmt.Errorf("RTSP keepalive status %d", response.status))
+			if err := s.acceptKeepalive(response); err != nil {
+				s.stop(err)
 				return
 			}
 			continue
@@ -257,8 +279,14 @@ func (s *session) run() {
 		if ch == 2 && s.audioTrack != nil {
 			frames, e := s.audioTrack.push(packet)
 			if e != nil {
-				s.stop(e)
-				return
+				s.mu.Lock()
+				s.audioErr = fmt.Errorf("RTSP optional audio disabled: %w", e)
+				if s.audioFailed != nil {
+					close(s.audioFailed)
+				}
+				s.mu.Unlock()
+				s.audioTrack = nil
+				continue
 			}
 			for _, f := range frames {
 				select {
@@ -560,7 +588,7 @@ func (d *h264RTP) push(p []byte) ([]byte, int, int, error) {
 			q = q[size:]
 		}
 	case kind == 28:
-		if len(n) < 3 {
+		if len(n) < 2 {
 			return nil, 0, 0, io.ErrUnexpectedEOF
 		}
 		if n[1]&128 != 0 {
@@ -610,8 +638,8 @@ func (d *h264RTP) push(p []byte) ([]byte, int, int, error) {
 }
 
 func controlURL(base, ref string) (string, error) {
-	u, e := url.Parse(base)
-	if e != nil || u.Hostname() == "" || (u.Scheme != "rtsp" && u.Scheme != "rtsps") {
+	u, e := checkedRTSPURL(base)
+	if e != nil {
 		return "", fmt.Errorf("invalid RTSP content base")
 	}
 	if ref == "" || ref == "*" {
@@ -622,7 +650,7 @@ func controlURL(base, ref string) (string, error) {
 		return "", fmt.Errorf("invalid RTSP control URL")
 	}
 	resolved := u.ResolveReference(r)
-	if resolved.Host != u.Host || resolved.Scheme != u.Scheme || resolved.User != nil {
+	if !sameRTSPOrigin(base, resolved.String()) {
 		return "", fmt.Errorf("RTSP control URL changed origin")
 	}
 	return resolved.String(), nil

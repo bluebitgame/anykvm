@@ -12,6 +12,7 @@ import (
 	"os"
 	"reflect"
 	"testing"
+	"time"
 )
 
 func nativeGPUFramePackets(t *testing.T, f progressiveCPUStreamFrame, id uint32, context bool) (progressivePlannedFrame, [][]byte, bool) {
@@ -45,12 +46,12 @@ func nativeGPUFramePackets(t *testing.T, f progressiveCPUStreamFrame, id uint32,
 	return plan, packets, context
 }
 
-func TestNativeGPUStreamCaptureHints(t *testing.T) {
+func TestNativeGPUStreamWindowCopyDamage(t *testing.T) {
 	if os.Getenv("ANYKVM_TEST_RDP_GPU") != "1" {
-		t.Skip("set ANYKVM_TEST_RDP_GPU=1 for native capture hint mapping")
+		t.Skip("set ANYKVM_TEST_RDP_GPU=1 for native window Copy mapping")
 	}
 
-	for _, kind := range []string{"rectangle", "scaled-rectangle", "motion", "scaled-motion", "gapped-motion", "invalid-motion", "coalesced-rectangle"} {
+	for _, kind := range []string{"window", "scaled-window", "invalid-dirty", "gapped-stream", "changed-window", "coalesced-window"} {
 		t.Run(kind, func(t *testing.T) {
 			stream, err := newNativeGPUStream(6, false, nil)
 			if err != nil {
@@ -58,13 +59,14 @@ func TestNativeGPUStreamCaptureHints(t *testing.T) {
 			}
 			defer stream.Close()
 			const w, h = 256, 128
-			scale := kind == "scaled-rectangle" || kind == "scaled-motion"
+			scale := kind == "scaled-window"
 			sw, sh := w, h
 			if scale {
 				sw, sh = w/2, h/2
 			}
 			pixels := progressivePixels(w, h, "noise")
-			initial := &jpegcodec.DesktopDamage{Stream: 43, Sequence: 1, SourceWidth: sw, SourceHeight: sh}
+			initial := &jpegcodec.DesktopDamage{Window: &jpegcodec.DesktopWindow{ID: 1, Bounds: image.Rect(0, 0, sw/2, sh)}, Stream: 43, Sequence: 1, SourceWidth: sw, SourceHeight: sh, Valid: true}
+			initial = jpegcodec.MapDesktopDamage(initial, w, h, 0)
 			first, err := stream.SubmitDamage(nil, pixels, nil, progressiveBGRA, w, h, 100, 0, false, initial)
 			if err != nil {
 				t.Fatal(err)
@@ -74,34 +76,26 @@ func TestNativeGPUStreamCaptureHints(t *testing.T) {
 			for y := 0; y < h; y++ {
 				copy(next[(y*w+128)*4:(y*w+256)*4], pixels[y*w*4:(y*w+128)*4])
 			}
-			damage := &jpegcodec.DesktopDamage{Stream: 43, Previous: 1, Sequence: 2, SourceWidth: sw, SourceHeight: sh, Valid: true}
-			if kind == "motion" || kind == "scaled-motion" || kind == "gapped-motion" || kind == "invalid-motion" {
-				cols := (sw + 63) / 64
-				offsets := make([]jpegcodec.DesktopTileOffset, cols*((sh+63)/64))
-				for i := range offsets {
-					if i%cols >= cols/2 {
-						offsets[i].DX = int32(sw / 2)
-					}
-				}
-				damage.TileMotion = &jpegcodec.DesktopTileMotion{Previous: 1, Offsets: offsets}
+			damage := &jpegcodec.DesktopDamage{Window: &jpegcodec.DesktopWindow{ID: 1, Bounds: image.Rect(sw/2, 0, sw, sh)}, Stream: 43, Previous: 1, Sequence: 2, SourceWidth: sw, SourceHeight: sh, Valid: true}
+			if kind == "invalid-dirty" || kind == "gapped-stream" || kind == "changed-window" {
 				damage.Valid, damage.Coalesced = false, true
-				if kind == "gapped-motion" {
-					damage.TileMotion.Previous = 99
+				if kind == "gapped-stream" {
+					damage.Stream++
 				}
-				if kind == "invalid-motion" {
-					damage.TileMotion.Offsets = offsets[:1]
+				if kind == "changed-window" {
+					damage.Window.ID++
 				}
 			} else {
-				damage.Moves = []jpegcodec.DesktopMove{{Source: image.Rect(0, 0, sw/2, sh), Destination: image.Rect(sw/2, 0, sw, sh)}}
-				damage.Coalesced = kind == "coalesced-rectangle"
+				damage.Coalesced = kind == "coalesced-window"
 			}
+			damage = jpegcodec.MapDesktopDamage(damage, w, h, 0)
 			frame, err := stream.SubmitDamage(nil, next, nil, progressiveBGRA, w, h, 100, 0, false, damage)
 			if err != nil {
 				t.Fatal(err)
 			}
 			plan, _, _ := nativeGPUFramePackets(t, frame, 2, context)
 			copies, firstTiles := 4, 0
-			if kind == "gapped-motion" || kind == "invalid-motion" || kind == "coalesced-rectangle" {
+			if kind == "gapped-stream" || kind == "changed-window" {
 				copies, firstTiles = 0, 4
 			}
 			if int(plan.copies) != copies || int(plan.first) != firstTiles {
@@ -170,7 +164,7 @@ func TestNativeGPUPreprocessingHardware(t *testing.T) {
 		t.Run(fmt.Sprint(quality), func(t *testing.T) {
 			a := streamTestBackend(t).(*nativeCPUStream)
 			b := streamTestBackend(t)
-			gpu, err := newNativeGPUStream(6, true, a)
+			gpu, err := newNativeGPUStreamExport(6, true, a, 0)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -299,7 +293,10 @@ func TestNativeGPUEncodedBatchBounds(t *testing.T) {
 		t.Fatal(err)
 	}
 	again, err := frame.Plan()
-	if err != nil || !reflect.DeepEqual(plan, again) {
+	// Retrieval wait duration is sampled per call, unlike the published plan.
+	stablePlan, stableAgain := plan, again
+	stablePlan.planWaitNS, stableAgain.planWaitNS = 0, 0
+	if err != nil || !reflect.DeepEqual(stablePlan, stableAgain) {
 		t.Fatal("published plan changed", err)
 	}
 	var packets [][]byte
@@ -412,5 +409,51 @@ func TestNativeGPUOutputSurvivesOverlappingSubmit(t *testing.T) {
 		}
 		current.Release()
 		current = next
+	}
+}
+
+// A third GPU result must wait for residency, and cancellation must release
+// that wait even when downstream retains both CPU frames.
+func TestNativeGPUPreprocessingCloseBackpressure(t *testing.T) {
+	if os.Getenv("ANYKVM_TEST_RDP_GPU") != "1" {
+		t.Skip("set ANYKVM_TEST_RDP_GPU=1 for native GPU preprocessing")
+	}
+	cpu := streamTestBackend(t).(*nativeCPUStream)
+	gpu, err := newNativeGPUStream(6, true, cpu)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gpu.Close()
+	var frames []progressiveCPUStreamFrame
+	for i := 0; i < 3; i++ {
+		f, err := gpu.Submit(nil, progressivePixels(128, 64, "noise"), nil, progressiveBGRA, 128, 64, 100, 0, i == 0, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		frames = append(frames, f)
+	}
+	for _, f := range frames[:2] {
+		if _, err := f.Plan(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waiting := make(chan struct{})
+	go func() { _, _ = frames[2].Plan(); close(waiting) }()
+	select {
+	case <-waiting:
+		t.Fatal("third frame bypassed CPU residency limit")
+	case <-time.After(20 * time.Millisecond):
+	}
+	done := make(chan struct{})
+	go func() { gpu.Close(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close deadlocked with CPU admission backpressure")
+	}
+	select {
+	case <-waiting:
+	case <-time.After(time.Second):
+		t.Fatal("Close did not release pending Plan")
 	}
 }

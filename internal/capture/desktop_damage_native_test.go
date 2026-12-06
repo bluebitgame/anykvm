@@ -18,7 +18,9 @@ func TestWindowsDesktopDamageMetadata(t *testing.T) {
 		t.Fatal(err)
 	}
 	source := string(raw)
-	source = source[strings.Index(source, "static int damage_add("):strings.Index(source, "bk_win_frame *bk_win_next(")]
+	add := source[strings.Index(source, "static int damage_add("):strings.Index(source, "// Window geometry is an advisory source")]
+	reader := source[strings.Index(source, "static void desktop_damage("):strings.Index(source, "bk_win_frame *bk_win_next(")]
+	source = add + reader
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "desktop_damage.inc"), []byte(source), 0600); err != nil {
 		t.Fatal(err)

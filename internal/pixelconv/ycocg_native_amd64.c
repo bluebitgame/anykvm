@@ -311,7 +311,11 @@ TARGET_AVX512 static void convert_avx512(int nv12,uint8_t *dst,const uint8_t *fi
 }
 void bk_ycocg420(int simd, int nv12, uint8_t *dst, const uint8_t *first, const uint8_t *uv, int fs,
                  int us, int w, int h) {
-    if (simd == 2)
+    if (simd < 0) {
+        for (int y = 0; y < h; y += 2)
+            for (int x = 0; x < w; x += 2)
+                cell_edge(dst, first, uv, fs, us, w, h, x, y, nv12);
+    } else if (simd == 2)
         convert_avx512(nv12,dst,first,uv,fs,us,w,h);
     else if (simd == 1)
         convert_avx2(nv12, dst, first, uv, fs, us, w, h);
@@ -356,6 +360,7 @@ TARGET_AVX512 static void delta_avx512(uint8_t *dst,const uint8_t *row,const uin
     _mm256_zeroupper();
 }
 void bk_planar_delta(int simd, uint8_t *dst, const uint8_t *row, const uint8_t *prev, int size) {
+    if (simd < 0) { delta_tail(dst, row, prev, 0, size); return; }
     if (simd == 2) { delta_avx512(dst,row,prev,size); return; }
     if (simd == 1) {
         delta_avx2(dst, row, prev, size);

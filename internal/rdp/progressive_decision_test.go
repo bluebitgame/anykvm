@@ -16,6 +16,8 @@ func TestProgressiveDecisionWire(t *testing.T) {
 		kind    uint16
 	}{
 		{gpuconv.ProgressiveTileFirst, 100, 0xccc5},
+		{gpuconv.ProgressiveTileFirst, 25, 0xccc6},
+		{gpuconv.ProgressiveTileUpgrade, 50, 0xccc7},
 		{gpuconv.ProgressiveTileFirst, 50, 0xccc6},
 		{gpuconv.ProgressiveTileUpgrade, 75, 0xccc7},
 		{gpuconv.ProgressiveTileUpgrade, 100, 0xccc7},
@@ -38,8 +40,8 @@ func TestProgressiveDecisionWire(t *testing.T) {
 	}
 	// A target without a coefficient profile must not silently become SIMPLE or 50%.
 	for _, d := range []gpuconv.ProgressiveTileDecision{
-		{Action: gpuconv.ProgressiveTileFirst, Quality: 25},
-		{Action: gpuconv.ProgressiveTileUpgrade, Quality: 50},
+		{Action: gpuconv.ProgressiveTileFirst, Quality: 75},
+		{Action: gpuconv.ProgressiveTileUpgrade, Quality: 25},
 		{Action: gpuconv.ProgressiveTileNone},
 		{Action: gpuconv.ProgressiveTileSolidFill},
 	} {

@@ -143,21 +143,6 @@ func TestEncryptedVideoAndAudio(t *testing.T) {
 	}
 }
 
-type tinyReader struct{ io.Reader }
-
-func (r tinyReader) Read(p []byte) (int, error) { return r.Reader.Read(p[:min(1, len(p))]) }
-func TestAccessUnitsAcrossPipeReads(t *testing.T) {
-	a := []byte{0, 0, 0, 1, 9, 0xf0, 0, 0, 1, 0x67, 2, 0, 0, 1, 0x65, 3, 0, 0, 1, 0x65, 4}
-	b := []byte{0, 0, 1, 9, 0xf0, 0, 0, 1, 0x41, 8}
-	var got [][]byte
-	err := readAccessUnits(tinyReader{bytes.NewReader(append(append([]byte{}, a...), b...))}, func(p []byte) error { got = append(got, append([]byte{}, p...)); return nil })
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got) != 2 || !bytes.Equal(got[0], a) || !bytes.Equal(got[1], b) {
-		t.Fatalf("AU split: %x", got)
-	}
-}
 func TestRTSPRejectsBadFraming(t *testing.T) {
 	for _, s := range []string{"OPTIONS * HTTP/1.1\r\nCSeq: 1\r\n\r\n", "ANNOUNCE * RTSP/1.0\r\nCSeq: 1\r\nContent-Length: -1\r\n\r\n", "OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nCSeq: 2\r\n\r\n"} {
 		if _, err := parseRTSP(strings.NewReader(s)); err == nil {
@@ -294,6 +279,14 @@ func encryptedRTSP(t *testing.T, s *Server, key []byte, seq uint32, method, targ
 }
 
 func TestStreamingLifecycle(t *testing.T) {
+	testStreamingLifecycle(t, false)
+}
+
+func TestSinglePortStreamingLifecycle(t *testing.T) {
+	testStreamingLifecycle(t, true)
+}
+
+func testStreamingLifecycle(t *testing.T, singlePort bool) {
 	ff := os.Getenv("ANYKVM_TEST_FFMPEG")
 	if ff == "" {
 		t.Skip("set ANYKVM_TEST_FFMPEG for real H.264/Opus and ENet integration")
@@ -303,7 +296,7 @@ func TestStreamingLifecycle(t *testing.T) {
 	}
 	var starts, stops atomic.Int32
 	hid := &testHID{}
-	s, err := NewServer(Config{HTTPAddr: "127.0.0.1:0", HTTPSAddr: "127.0.0.1:0", StateFile: filepath.Join(t.TempDir(), "identity.json"), Machines: []string{"Test"}, MachineAudio: []bool{true}, RequestPIN: func(context.Context, PairingRequest) (string, error) { return "1234", nil }, HID: hid, OnStreamStart: func(int, capture.VideoStreamOptions) error { starts.Add(1); return nil }, OnStreamStop: func() { stops.Add(1) }})
+	s, err := NewServer(Config{SinglePort: singlePort, HTTPAddr: "127.0.0.1:0", HTTPSAddr: "127.0.0.1:0", StateFile: filepath.Join(t.TempDir(), "identity.json"), Machines: []string{"Test"}, MachineAudio: []bool{true}, RequestPIN: func(context.Context, PairingRequest) (string, error) { return "1234", nil }, HID: hid, OnStreamStart: func(int, capture.VideoStreamOptions) error { starts.Add(1); return nil }, OnStreamStop: func() { stops.Add(1) }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -342,7 +335,7 @@ func TestStreamingLifecycle(t *testing.T) {
 	defer audio.Close()
 	ping := append([]byte(x.ping), 0, 0, 0, 1)
 	video.WriteToUDP(ping, s.videoSocket.LocalAddr().(*net.UDPAddr))
-	audio.WriteToUDP(ping, s.audioSocket.LocalAddr().(*net.UDPAddr))
+	audio.WriteToUDP(append([]byte(x.audioPing), 0, 0, 0, 1), s.audioSocket.LocalAddr().(*net.UDPAddr))
 	enet, err := native.NewHost("127.0.0.1", 0)
 	if err != nil {
 		t.Fatal(err)

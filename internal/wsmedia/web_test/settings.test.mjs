@@ -3,12 +3,101 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 
+for (const service of ['Web', 'RDP', 'VNC']) {
+  test(service + ' subnet editor round trips comma-separated CIDRs and clears restrictions', () => {
+    const source = readFileSync(new URL('../settings_page.go', import.meta.url), 'utf8');
+    const script = source.split('<script>')[1].split('\nbindFields();')[0];
+    const path = service + '.AllowedSubnets';
+    assert.ok(source.includes('<input data-path="' + path + '" data-cidr-list>'));
+    const control = {type:'text',dataset:{path,cidrList:''},handlers:{},addEventListener(k,v){this.handlers[k]=v}};
+    const config = {Web:{},VNC:{},RDP:{}};
+    config[service].AllowedSubnets = ['10.1.0.0/24','::1/128'];
+    const context = {config,document:{getElementById:()=>({}),querySelectorAll:s=>s==='[data-path]'?[control]:[]}};
+    runInNewContext(script+'\ncfg=config;fillFields();bindFields();',context);
+    assert.equal(control.value,'10.1.0.0/24, ::1/128');
+    control.value = '192.0.2.0/24, 2001:db8::/32, 127.0.0.0/8'; control.handlers.change();
+    assert.deepEqual(Array.from(config[service].AllowedSubnets),['192.0.2.0/24','2001:db8::/32','127.0.0.0/8']);
+    control.value = ' '; control.handlers.change();
+    assert.equal(config[service].AllowedSubnets.length,0);
+  });
+}
+
+test('each service preserves its independent integer default target', () => {
+  const source = readFileSync(new URL('../settings_page.go', import.meta.url), 'utf8');
+  const script = source.split('<script>')[1].split('\nbindFields();')[0];
+  assert.doesNotMatch(source, /data-path="(?:Web|GameStream)\.DefaultTarget"/);
+  const services = ['VNC', 'RDP'];
+  const controls = services.map(service => {
+    const path = service + '.DefaultTarget';
+    const panel = source.split(`data-service="${service}"`)[1].split('</section>')[0];
+    assert.ok(panel.includes(`data-default-target data-numeric="true" data-path="${path}"`));
+    assert.ok(panel.includes('Applies to the next connection after saving and applying.'));
+    assert.ok(!panel.includes('Select the initial Target for new connections. Restart to apply.'));
+    return {type:'select-one', dataset:{path,numeric:'true'}, handlers:{}, addEventListener(k,v){this.handlers[k]=v}};
+  });
+  const config = {Web:{}, VNC:{DefaultTarget:0}, RDP:{DefaultTarget:1}};
+  const context = {config, document:{getElementById:()=>({}), querySelectorAll:s=>s==='[data-path]'?controls:[]}};
+  runInNewContext(script+'\ncfg=config;fillFields();bindFields();',context);
+  assert.deepEqual(controls.map(control=>control.value),[0,1]);
+  controls[1].value='2'; controls[1].handlers.change();
+  assert.deepEqual(services.map(service=>config[service].DefaultTarget),[0,2]);
+  controls[1].value=''; controls[1].handlers.change();
+  runInNewContext('fillFields()',context);
+  assert.equal(config.RDP.DefaultTarget,0);
+  assert.equal(controls[1].value,0);
+});
+
+test('default target menus display names and store shortcut numbers', () => {
+  const source=readFileSync(new URL('../settings_page.go',import.meta.url),'utf8');
+  const script=source.split('<script>')[1].split('\nbindFields();')[0];
+  const controls=['VNC', 'RDP'].map(service=>({dataset:{path:service+'.DefaultTarget'},replaceChildren(...children){this.children=children}}));
+  const config={Targets:[{Name:'Desktop'},{Name:'Phone'}],VNC:{DefaultTarget:1},RDP:{DefaultTarget:2}};
+  const context={config,document:{getElementById:()=>({}),querySelectorAll:selector=>selector==='[data-default-target]'?controls:[],createElement:()=>({})}};
+  runInNewContext(script+'\ncfg=config;renderDefaultTargets();',context);
+  for(const control of controls){
+    assert.deepEqual(control.children.map(option=>option.value),['0','1','2']);
+    assert.deepEqual(control.children.map(option=>option.textContent),['Current','Desktop','Phone']);
+  }
+  assert.deepEqual(controls.map(control=>control.value),['1','2']);
+  config.Targets[1].Name='Renamed';
+  config.Targets.push({Name:'Third'});
+  runInNewContext('renderDefaultTargets()',context);
+  assert.deepEqual(controls[1].children.map(option=>option.textContent),['Current','Desktop','Renamed','Third']);
+  assert.equal(controls[1].value,'2');
+  assert.equal(config.RDP.DefaultTarget,2);
+});
+
+test('shared shortcut toggle stays in Behaviour and preserves explicit false', () => {
+  const source=readFileSync(new URL('../settings_page.go',import.meta.url),'utf8');
+  const script=source.split('<script>')[1].split('\nbindFields();')[0];
+  const path='AutoShortcutMapping';
+  assert.equal(source.split(`data-path="${path}"`).length-1,1);
+  const panel=source.split('<h2>Behaviour</h2>')[1].split('</section>')[0];
+  assert.ok(panel.includes(`data-path="${path}" type="checkbox"> Auto shortcut mapping`));
+  for(const service of ['RDP','GameStream']) assert.ok(!source.includes(`data-path="${service}.${path}"`));
+  const toggle={type:'checkbox',dataset:{path},handlers:{},addEventListener(k,v){this.handlers[k]=v}};
+  for(const enabled of [true,false]){
+    const config={AutoShortcutMapping:enabled,RDP:{},GameStream:{},VNC:{},Web:{}};
+    const context={config,document:{getElementById:()=>({}),querySelectorAll:s=>s==='[data-path]'?[toggle]:[]}};
+    runInNewContext(script+'\ncfg=config;fillFields();bindFields();',context);
+    assert.equal(toggle.checked,enabled);
+    for(const value of [false,true]){
+      toggle.checked=value;toggle.handlers.change();
+      runInNewContext('fillFields()',context);
+      assert.equal(config.AutoShortcutMapping,value);
+      assert.equal(toggle.checked,value);
+      assert.deepEqual(config.RDP,{});
+      assert.deepEqual(config.GameStream,{});
+    }
+  }
+});
+
 test('Behaviour and Encoder toggles preserve explicit false and can be re-enabled', () => {
   const source=readFileSync(new URL('../settings_page.go',import.meta.url),'utf8');
   const script=source.split('<script>')[1].split('\nbindFields();')[0];
-  const fields=['ReduceTransparency','LowLatencyEncoding','YUV444','CPUGPUPreprocessing','GPUJPEGEncoding','GPUProgressiveEncoding'];
+  const fields=['ReduceVisualEffects','DisableClearType','LowLatencyEncoding','YUV444','CPUGPUPreprocessing','GPUJPEGEncoding','GPUProgressiveEncoding'];
   const toggles=fields.map(path=>({type:'checkbox',dataset:{path},handlers:{},addEventListener(k,v){this.handlers[k]=v}}));
-  const config={ReduceTransparency:true,CPUGPUPreprocessing:true,GPUJPEGEncoding:true,GPUProgressiveEncoding:true,LowLatencyEncoding:true,YUV444:true,VNC:{},Web:{}};
+  const config={ReduceVisualEffects:true,DisableClearType:true,CPUGPUPreprocessing:true,GPUJPEGEncoding:true,GPUProgressiveEncoding:true,LowLatencyEncoding:true,YUV444:true,VNC:{},Web:{}};
   const context={config,document:{getElementById:()=>({}),querySelectorAll:s=>s==='[data-path]'?toggles:[]}};
   runInNewContext(script+'\ncfg=config;fillFields();bindFields();',context);
   for(const toggle of toggles){
@@ -331,7 +420,7 @@ test('WoL editor is available only for VNC targets and preserves hidden values',
   const sections=[];
   const paths=[];
   const target={Name:'Remote',Video:{Source:' VnC ://host'},WoL:{MAC:'02:11:22:33:44:55'}};
-  const context={config:{Targets:[target]},paths,element,document:{getElementById:element,createElement:tag=>{const node=element();if(tag==='section')sections.push(node);return node}}};
+  const context={config:{Targets:[target]},paths,element,document:{querySelectorAll:()=>[],getElementById:element,createElement:tag=>{const node=element();if(tag==='section')sections.push(node);return node}}};
   runInNewContext(script+`;cfg=config;targetInput=(target,path,label,type,kind,placeholder)=>{paths.push(path);return Object.assign(element(),{path,label,placeholder})};targetSelect=element;targetChoiceMatrix=element;targetWheelScale=element;targetModeEditor=element;renderTargets();`,context);
   assert.ok(paths.includes('WoL.MAC'));
   assert.ok(paths.includes('WoL.Broadcast'));
@@ -348,19 +437,33 @@ test('WoL editor is available only for VNC targets and preserves hidden values',
   assert.equal(target.WoL.MAC,'02:11:22:33:44:55');
 });
 
-test('RDP certificate checkbox is opt-in, target-specific and preserves hidden state', () => {
+test('RDP certificate verification is target-specific; Unicode conversion belongs to the service', () => {
   const source=readFileSync(new URL('../settings_page.go',import.meta.url),'utf8');
   const script=source.split('<script>')[1].split('\nbindFields();')[0];
   const element=()=>({children:[],append(...nodes){this.children.push(...nodes)},replaceChildren(...nodes){this.children=nodes}});
   const detail=element();
   const target={Name:'Remote',Video:{Source:'rdp://host'}};
   const other={Name:'Other',Video:{Source:'rdp://other'},RDP:{InsecureSkipVerify:false}};
-  const config={Targets:[target,other],RDP:{Addr:':3389'}};
-  const context={config,element,document:{getElementById:id=>id==='targetDetail'?detail:element(),createElement:element,createTextNode:text=>({textContent:text})}};
+  const config={Targets:[target,other],RDP:{Addr:':3389'},VNC:{},Web:{}};
+  const context={config,element,document:{querySelectorAll:()=>[],getElementById:id=>id==='targetDetail'?detail:element(),createElement:element,createTextNode:text=>({textContent:text})}};
   runInNewContext(script+`;cfg=config;targetInput=element;targetModeEditor=element;targetMouseGroup=element;renderTargets();`,context);
   const group=()=>detail.children.find(node=>node.children[0]?.textContent==='RDP connection');
   const checkbox=()=>group().children[1].children[0].children[0];
   assert.equal(checkbox().checked,false);
+  assert.equal(group().children[1].children.length,1);
+  const panel=source.split('data-service="RDP"')[1].split('</section>')[0];
+  assert.ok(panel.includes('data-path="RDP.ForceUnicodeScancodes" type="checkbox"> Force Scancode</label>'));
+  const toggle={type:'checkbox',dataset:{path:'RDP.ForceUnicodeScancodes'},handlers:{},addEventListener(k,v){this.handlers[k]=v}};
+  const binding={config,document:{getElementById:()=>({}),querySelectorAll:s=>s==='[data-path]'?[toggle]:[]}};
+  runInNewContext(script+'\ncfg=config;fillFields();bindFields();',binding);
+  assert.equal(toggle.checked,false);
+  for(const enabled of [true,false]) {
+    toggle.checked=enabled;toggle.handlers.change();
+    assert.equal(config.RDP.ForceUnicodeScancodes,enabled);
+    assert.equal(target.RDP,undefined);
+    assert.equal(other.RDP.ForceUnicodeScancodes,undefined);
+  }
+
   assert.equal(target.RDP,undefined);
   checkbox().checked=true;
   checkbox().onchange();
@@ -377,12 +480,112 @@ test('RDP certificate checkbox is opt-in, target-specific and preserves hidden s
   checkbox().checked=false;
   checkbox().onchange();
   assert.equal(target.RDP.InsecureSkipVerify,false);
+  assert.equal(target.RDP.ForceUnicodeScancodes,undefined);
 });
 
-test('RemoteFX profiles expose exactly Simple and Balanced string settings', () => {
+test('RDP target credentials follow Source and Mode and retain masked passwords', () => {
+  const source=readFileSync(new URL('../settings_page.go',import.meta.url),'utf8');
+  const script=source.split('<script>')[1].split('\nbindFields();')[0];
+  const element=()=>({children:[],dataset:{},handlers:{},
+    append(...nodes){this.children.push(...nodes)},
+    replaceChildren(...nodes){this.children=nodes},
+    addEventListener(name,handler){this.handlers[name]=handler},
+    setAttribute(name,value){this[name]=value}});
+  const detail=element();
+  const marker='__ANYKVM_KEEP_EXISTING_SECRET__';
+  const target={Name:'Remote',Video:{Source:'rdp://198.51.100.10:3389'},RDP:{Username:'old-user',Password:marker}};
+  const other={Name:'Other',Video:{Source:'screen:virtual'}};
+  const config={Targets:[target,other],RDP:{Username:'listener-user',Password:marker}};
+  const context={config,element,document:{body:element(),querySelectorAll:()=>[],
+    getElementById:id=>id==='targetDetail'?detail:element(),createElement:element,
+    createTextNode:text=>({textContent:text})}};
+  runInNewContext(script+`;cfg=config;targetModeEditor=()=>Object.assign(element(),{textContent:'Mode'});targetMouseGroup=element;renderTargets();`,context);
+  const video=()=>detail.children.find(node=>node.children[0]?.textContent==='Video').children[1].children;
+  assert.deepEqual(video().map(node=>node.textContent),['Source','Mode','Username','Password']);
+  const username=video()[2].children[0],password=video()[3].children[0];
+  assert.equal(username.autocomplete,'username');
+  assert.equal(username.value,'old-user');
+  assert.equal(password.type,'password');
+  assert.equal(password.autocomplete,'new-password');
+  assert.equal(password.placeholder,'Unchanged');
+  assert.equal(password.value,'xxxxxxxx');
+  assert.equal(target.RDP.Password,marker);
+  password.onfocus();
+  assert.equal(password.value,'');
+  password.handlers.change();
+  assert.equal(target.RDP.Password,marker);
+  username.value='DOMAIN\\work-user';username.handlers.input();
+  assert.equal(target.RDP.Username,'DOMAIN\\work-user');
+  password.value='replacement-secret';password.handlers.input();password.handlers.change();
+  assert.equal(target.RDP.Password,'replacement-secret');
+  assert.equal(config.RDP.Username,'listener-user');
+  assert.equal(config.RDP.Password,marker);
+  assert.equal(other.RDP,undefined);
+  target.Video.Source='screen:virtual';
+  runInNewContext('renderTargets()',context);
+  assert.deepEqual(video().map(node=>node.textContent),['Source','Mode']);
+  assert.equal(target.RDP.Password,'replacement-secret');
+  target.Video.Source='RDP://198.51.100.10:3389';
+  runInNewContext('renderTargets()',context);
+  assert.equal(video()[3].children[0].value,'xxxxxxxx');
+  const edited=video()[3].children[0];edited.onfocus();edited.handlers.change();
+  assert.equal(target.RDP.Password,'replacement-secret');
+  target.RDP.Password='';
+  runInNewContext('renderTargets()',context);
+  assert.equal(video()[3].children[0].value,'');
+});
+
+test('upstream credential fields match each protocol without copying hidden passwords', () => {
+  const source=readFileSync(new URL('../settings_page.go',import.meta.url),'utf8');
+  const script=source.split('<script>')[1].split('\nbindFields();')[0];
+  const element=()=>({children:[],dataset:{},handlers:{},append(...nodes){this.children.push(...nodes)},
+    replaceChildren(...nodes){this.children=nodes},addEventListener(name,handler){this.handlers[name]=handler},setAttribute(name,value){this[name]=value}});
+  const detail=element(),marker='__ANYKVM_KEEP_EXISTING_SECRET__';
+  const target={Name:'Remote',Video:{Source:'vnc://host'},VNC:{Password:marker},RTSP:{Username:'camera-user',Password:marker},
+    ARD:{Username:'mac-user',Password:marker},SPICE:{Password:marker},RDP:{Username:'work-user',Password:marker}};
+  const config={Targets:[target],VNC:{Password:marker},RDP:{Username:'listener-user',Password:marker}};
+  const context={config,element,document:{body:element(),querySelectorAll:()=>[],getElementById:id=>id==='targetDetail'?detail:element(),
+    createElement:element,createTextNode:text=>({textContent:text})}};
+  runInNewContext(script+`;cfg=config;targetModeEditor=()=>Object.assign(element(),{textContent:'Mode'});targetMouseGroup=element;`,context);
+  for(const [uri,section,hasUsername] of [['vnc://host','VNC',false],['rtsp://host/live','RTSP',true],['rtsps://host/live','RTSP',true],
+    ['ard://host','ARD',true],['spice://host:5900','SPICE',false],['rdp://host','RDP',true]]){
+    target.Video.Source=uri;
+    runInNewContext('renderTargets()',context);
+    const fields=detail.children.find(node=>node.children[0]?.textContent==='Video').children[1].children;
+    assert.deepEqual(fields.map(node=>node.textContent),hasUsername?['Source','Mode','Username','Password']:['Source','Mode','Password']);
+    const password=fields.at(-1).children[0],before=target[section].Password;
+    assert.equal(password.type,'password');assert.equal(password.value,'xxxxxxxx');
+    password.onfocus();password.handlers.change();assert.equal(target[section].Password,before);
+    password.value=section+'-replacement';password.handlers.input();assert.equal(target[section].Password,section+'-replacement');
+    if(hasUsername){const username=fields[2].children[0];username.value=section+'-user';username.handlers.input();assert.equal(target[section].Username,section+'-user')}
+    else assert.equal(target[section].Username,undefined);
+    assert.equal(config.VNC.Password,marker);assert.equal(config.RDP.Password,marker);assert.equal(config.RDP.Username,'listener-user');
+  }
+  target.Video.Source='screen:virtual';runInNewContext('renderTargets()',context);
+  const fields=detail.children.find(node=>node.children[0]?.textContent==='Video').children[1].children;
+  assert.deepEqual(fields.map(node=>node.textContent),['Source','Mode']);
+  for(const section of ['VNC','RTSP','ARD','SPICE','RDP']) assert.equal(target[section].Password,section+'-replacement');
+});
+
+test('typed upstream passwords replace environment references and blank edits restore them', () => {
+  const source=readFileSync(new URL('../settings_page.go',import.meta.url),'utf8');
+  const script=source.split('<script>')[1].split('\nbindFields();')[0];
+  const element=()=>({children:[],dataset:{},handlers:{},append(...nodes){this.children.push(...nodes)},addEventListener(name,handler){this.handlers[name]=handler}});
+  for(const section of ['RDP','RTSP','ARD','SPICE']){
+    const target={[section]:{Password:'',PasswordEnv:'UPSTREAM_PASSWORD'}},path=section+'.Password';
+    const wrap=runInNewContext(script+`;targetInput(target,path,'Password','password')`,{target,path,document:{getElementById:element,createElement:element}});
+    const input=wrap.children[0];input.onfocus();
+    input.value='new-password';input.handlers.input();
+    assert.equal(target[section].Password,'new-password');assert.equal(target[section].PasswordEnv,'');
+    input.value='';input.handlers.input();
+    assert.equal(target[section].Password,'');assert.equal(target[section].PasswordEnv,'UPSTREAM_PASSWORD');
+  }
+});
+
+test('RemoteFX profiles expose Simple, Balanced and MaxCompression string settings', () => {
  const source=readFileSync(new URL('../settings_page.go',import.meta.url),'utf8');
  const markup=source.match(/RemoteFX Profile<select[^>]+>(.*?)<\/select>/)[0];
- assert.equal((markup.match(/<option /g)||[]).length,2);
+ assert.deepEqual([...markup.matchAll(/<option value="([^"]+)">/g)].map(m=>m[1]),['simple','balanced','max-compression']);
  assert.match(markup,/data-path="RDP.RemoteFXProfile"/);
  assert.ok(!source.includes('RDP.ProgressiveRefinement'));
  const script=source.split('<script>')[1].split('\nbindFields();')[0];
@@ -390,6 +593,9 @@ test('RemoteFX profiles expose exactly Simple and Balanced string settings', () 
  const config={RDP:{RemoteFXProfile:'balanced'},VNC:{},Web:{}};
  const context={config,document:{getElementById:()=>({}),querySelectorAll:s=>s==='[data-path]'?[control]:[]}};
  runInNewContext(script+'\ncfg=config;fillFields();bindFields();',context);
- assert.equal(control.value,'balanced');control.value='simple';control.handlers.change();assert.equal(config.RDP.RemoteFXProfile,'simple');
- runInNewContext('fillFields()',context);assert.equal(control.value,'simple');control.value='balanced';control.handlers.change();assert.equal(config.RDP.RemoteFXProfile,'balanced');
+ assert.equal(control.value,'balanced');
+ for(const value of ['simple','balanced','max-compression']){
+   control.value=value;control.handlers.change();assert.equal(config.RDP.RemoteFXProfile,value);
+   runInNewContext('fillFields()',context);assert.equal(control.value,value);
+ }
 });

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -14,7 +15,7 @@ import (
 )
 
 func TestNetworkSourcesURLSelectionAndAutoDevices(t *testing.T) {
-	for _, uri := range []string{"rtsp://user:secret@camera/live", "rdp://user:secret@desktop:3389"} {
+	for _, uri := range []string{"rtsp://camera/live", "rdp://desktop:3389"} {
 		t.Run(uri[:4], func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "config.yaml")
 			if e := os.WriteFile(path, []byte("targets:\n  - name: Remote\n    video: {source: '"+uri+"'}\n"), 0600); e != nil {
@@ -46,7 +47,7 @@ func TestNetworkSourcesURLSelectionAndAutoDevices(t *testing.T) {
 				t.Fatal(e)
 			}
 			info, _ := os.Stat(path)
-			if info.Mode().Perm() != 0600 {
+			if runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
 				t.Fatal("source password permissions")
 			}
 			view := webConfigView(cfg)
@@ -68,7 +69,7 @@ func TestNetworkSourcesURLSelectionAndAutoDevices(t *testing.T) {
 	}
 }
 func TestNetworkSourceValidationPreservesFailure(t *testing.T) {
-	for _, uri := range []string{"rdp://host:0", "rdp://host/path", "rtsp://host:99999/live", "rtsp://"} {
+	for _, uri := range []string{"rdp://host:0", "rdp://host/path", "rdp://user:secret@host", "rtsp://host:99999/live", "rtsp://", "rtsp://user:secret@host/live", "rtsps://user:secret@host/live", "vnc://secret@host", "vnc://host?password=secret"} {
 		target := TargetConfig{Video: VideoConfig{Source: uri}}
 		dev, _ := newCaptureSession(target)
 		if e := dev.Open(); e == nil {

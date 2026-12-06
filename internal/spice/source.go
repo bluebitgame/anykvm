@@ -44,6 +44,7 @@ type Stats struct {
 // lock. Close waits for both GPU completion and active audio reads before freeing
 // the session or acknowledging an outstanding scanout.
 type Device struct {
+	capture.SourceCredentialsStore
 	// mu serializes video, input and cursor geometry. Session replacement holds
 	// mu followed by sessionMu; audio readers need only sessionMu.
 	mu        sync.Mutex
@@ -103,10 +104,11 @@ func (d *Device) OpenWithFormat(w, h, fps int) error {
 		return err
 	}
 	d.remote = e.remote()
-	password := d.opts.Password
-	if d.opts.PasswordEnv != "" {
+	auth := d.SourceCredentials(capture.SourceCredentials{Password: d.opts.Password, PasswordEnv: d.opts.PasswordEnv})
+	password := auth.Password
+	if auth.PasswordEnv != "" {
 		var ok bool
-		password, ok = os.LookupEnv(d.opts.PasswordEnv)
+		password, ok = os.LookupEnv(auth.PasswordEnv)
 		if !ok {
 			return fmt.Errorf("spice.password_env is not set")
 		}

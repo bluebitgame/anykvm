@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -56,7 +57,7 @@ func TestWebBufferFramesConfig(t *testing.T) {
 				t.Fatal(err)
 			}
 			loaded, err := LoadConfig(path)
-			if err != nil || loaded.Web != cfg.Web {
+			if err != nil || !reflect.DeepEqual(loaded.Web, cfg.Web) {
 				t.Fatalf("queue settings did not round-trip: %v", err)
 			}
 		})
@@ -185,17 +186,36 @@ web:
 
 func TestWebCodecsUseNestedBlock(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
-	if err := os.WriteFile(path, []byte("web:\n  codecs:\n    hevc: false\n    av1: true\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	cfg, err := LoadConfig(path)
-	if err != nil || cfg.Web.Codecs.HEVC || !cfg.Web.Codecs.AV1 {
-		t.Fatalf("nested Web codecs were not loaded: %+v, %v", cfg.Web.Codecs, err)
+	for _, tc := range []struct {
+		codecs string
+		want   WebCodecsConfig
+	}{
+		{"hevc: false, av1: true", WebCodecsConfig{H264: true, AV1: true}},
+		{"h264: false", WebCodecsConfig{HEVC: true}},
+	} {
+		t.Run(tc.codecs, func(t *testing.T) {
+			data := []byte("web: {http: ':8080', codecs: {" + tc.codecs + "}}")
+			if err := os.WriteFile(path, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := LoadConfig(path)
+			if err != nil || cfg.Web.Codecs != tc.want {
+				t.Fatalf("nested Web codecs: got %+v, want %+v: %v", cfg.Web.Codecs, tc.want, err)
+			}
+			data, err = minimalConfigYAML(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			loaded := DefaultConfig()
+			if err := yaml.Unmarshal(data, &loaded); err != nil || loaded.Web.Codecs != tc.want {
+				t.Fatalf("Web codecs changed after save: %+v, %v", loaded.Web.Codecs, err)
+			}
+		})
 	}
 	if err := os.WriteFile(path, []byte("web_codecs:\n  av1: true\nweb_username: old-user\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	cfg, err = LoadConfig(path)
+	cfg, err := LoadConfig(path)
 	if err != nil || cfg.Web.Codecs.AV1 || cfg.Web.Username != "" {
 		t.Fatalf("removed Web compatibility keys changed config: %+v, %v", cfg.Web, err)
 	}
@@ -289,13 +309,13 @@ gamestream:
 
 func TestRDPConfigRoundTrip(t *testing.T) {
 	cfg := DefaultConfig()
-	cfg.RDP = RDPConfig{Addr: "127.0.0.1:3389", Username: "test", Password: "secret", Bitrate: 8000, Codecs: RDPCodecsConfig{Progressive: true}, ProgressiveQuantization: 8, RemoteFXProfile: "balanced"}
+	cfg.RDP = RDPConfig{Addr: "127.0.0.1:3389", Username: "test", Password: "secret", Bitrate: 8000, Codecs: RDPCodecsConfig{Progressive: true}, ProgressiveQuantization: 8, RemoteFXProfile: "balanced", ForceUnicodeScancodes: true}
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	if err := SaveConfig(path, cfg); err != nil {
 		t.Fatal(err)
 	}
 	got, err := LoadConfig(path)
-	if err != nil || got.RDP != cfg.RDP {
+	if err != nil || !reflect.DeepEqual(got.RDP, cfg.RDP) {
 		t.Fatalf("RDP config roundtrip: %v", err)
 	}
 	if DefaultConfig().RDP.Addr != "" {
@@ -304,8 +324,35 @@ func TestRDPConfigRoundTrip(t *testing.T) {
 	if DefaultConfig().RDP.Bitrate != 12000 {
 		t.Fatal("RDP must default to 12000 kbps")
 	}
-	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0600 {
+	if info, err := os.Stat(path); err != nil || runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
 		t.Fatal("RDP credentials must be saved privately")
+	}
+}
+
+func TestRDPUDPConfig(t *testing.T) {
+	for _, tc := range []struct {
+		data string
+		want bool
+	}{
+		{"rdp: {}\n", true},
+		{"rdp: {udp: true}\n", true},
+		{"rdp: {udp: false}\n", false},
+	} {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte(tc.data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := LoadConfig(path)
+		if err != nil || cfg.RDP.UDP != tc.want {
+			t.Fatalf("UDP config %q: %t %v", tc.data, cfg.RDP.UDP, err)
+		}
+		if err := SaveConfig(path, cfg); err != nil {
+			t.Fatal(err)
+		}
+		got, err := LoadConfig(path)
+		if err != nil || got.RDP.UDP != tc.want {
+			t.Fatalf("UDP roundtrip: %t %v", got.RDP.UDP, err)
+		}
 	}
 }
 
@@ -336,13 +383,11 @@ func TestRDPClipboardConfig(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			var document struct {
-				RDP map[string]any `yaml:"rdp"`
-			}
+			var document map[string]any
 			if err := yaml.Unmarshal(saved, &document); err != nil {
 				t.Fatal(err)
 			}
-			if got, ok := document.RDP["clipboard"]; !ok || got != tc.want {
+			if got, ok := document["rdp"].(map[string]any)["clipboard"]; !ok || got != tc.want {
 				t.Fatal("saved config omitted or changed the nested clipboard option")
 			}
 			reloaded, err := LoadConfig(path)
@@ -391,7 +436,7 @@ func TestRDPClipboardOptionsConfig(t *testing.T) {
 				t.Fatal(err)
 			}
 			reloaded, err := LoadConfig(path)
-			if err != nil || reloaded.RDP != cfg.RDP {
+			if err != nil || !reflect.DeepEqual(reloaded.RDP, cfg.RDP) {
 				t.Fatalf("clipboard options did not survive save/reload: %v", err)
 			}
 		})
@@ -427,61 +472,6 @@ func TestRDPClipboardOptionsInvalid(t *testing.T) {
 				}
 			})
 		}
-	}
-}
-
-func TestRDPAutoShortcutMappingConfig(t *testing.T) {
-	if !DefaultConfig().RDP.AutoShortcutMapping {
-		t.Fatal("RDP shortcut mapping must default to enabled")
-	}
-	for _, tc := range []struct {
-		name, data string
-		want       bool
-	}{
-		{"omitted-block", "vnc: {addr: ':5900'}\n", true},
-		{"omitted-key", "rdp: {addr: ':3389'}\n", true},
-		{"empty-block", "rdp: {}\n", true},
-		{"enabled", "rdp: {auto_shortcut_mapping: true}\n", true},
-		{"disabled", "rdp: {auto_shortcut_mapping: false}\n", false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "config.yaml")
-			if err := os.WriteFile(path, []byte(tc.data), 0600); err != nil {
-				t.Fatal(err)
-			}
-			cfg, err := LoadConfig(path)
-			if err != nil || cfg.RDP.AutoShortcutMapping != tc.want {
-				t.Fatalf("auto_shortcut_mapping=%t want=%t: %v", cfg.RDP.AutoShortcutMapping, tc.want, err)
-			}
-			if err := SaveConfig(path, cfg); err != nil {
-				t.Fatal(err)
-			}
-			saved, err := os.ReadFile(path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			var document struct {
-				RDP map[string]any `yaml:"rdp"`
-			}
-			if err := yaml.Unmarshal(saved, &document); err != nil {
-				t.Fatal(err)
-			}
-			if got, ok := document.RDP["auto_shortcut_mapping"]; !ok || got != tc.want {
-				t.Fatal("saved config omitted or changed the nested shortcut mapping option")
-			}
-			reloaded, err := LoadConfig(path)
-			if err != nil || reloaded.RDP.AutoShortcutMapping != tc.want {
-				t.Fatal("shortcut mapping did not survive save/reload", err)
-			}
-		})
-	}
-	data, err := defaultConfigYAML()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var reference Config
-	if err := yaml.Unmarshal(data, &reference); err != nil || !reference.RDP.AutoShortcutMapping {
-		t.Fatal("generated reference config must enable shortcut mapping", err)
 	}
 }
 

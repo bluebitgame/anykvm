@@ -95,9 +95,9 @@ func TestCPUJPEGCompleteTileCopyBypassesEncoding(t *testing.T) {
 			pixels[i], pixels[i+1], pixels[i+2], pixels[i+3] = byte(x*17+y), byte(x+y*7), byte(x*3+y*11), 255
 		}
 	}
-	first := rawMoveFrame(0, 1, w, h, pixels)
+	first := rawWindowFrame(0, 1, w, h, pixels)
 	first.damage.Rects = []image.Rectangle{image.Rect(0, 0, w, h)}
-	first.damage.TileMotion = &jpegcodec.DesktopTileMotion{Previous: 0, Offsets: make([]jpegcodec.DesktopTileOffset, 2)}
+	first.damage.Window = &jpegcodec.DesktopWindow{ID: 1, Bounds: image.Rect(0, 0, 64, 64)}
 	viewer := make([]byte, len(pixels))
 	c.sendFrame(first)
 	applyCopyWire(t, conn, viewer, w)
@@ -105,9 +105,9 @@ func TestCPUJPEGCompleteTileCopyBypassesEncoding(t *testing.T) {
 	for y := 0; y < h; y++ {
 		copy(next[(y*w+64)*4:(y*w+128)*4], pixels[y*w*4:(y*w+64)*4])
 	}
-	moved := rawMoveFrame(1, 2, w, h, next)
+	moved := rawWindowFrame(1, 2, w, h, next)
 	moved.damage.Rects = []image.Rectangle{image.Rect(64, 0, w, h)}
-	moved.damage.TileMotion = &jpegcodec.DesktopTileMotion{Previous: 1, Offsets: []jpegcodec.DesktopTileOffset{{}, {DX: 64}}}
+	moved.damage.Window = &jpegcodec.DesktopWindow{ID: 1, Bounds: image.Rect(64, 0, 128, 64)}
 	c.sendFrame(moved)
 	encs := applyCopyWire(t, conn, viewer, w)
 	if len(encs) != 1 || encs[0] != encCopyRect {

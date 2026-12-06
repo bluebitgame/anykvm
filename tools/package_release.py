@@ -5,19 +5,22 @@ import argparse
 import hashlib
 from pathlib import Path
 import shutil
+import subprocess
 import tarfile
 import tempfile
 
 
+
 ROOT = Path(__file__).resolve().parent.parent
 TARGETS = tuple(f"{system}/{arch}" for system in ("linux", "windows", "darwin")
-                for arch in ("amd64", "arm64"))
+                for arch in ("amd64", "arm64")) + ("macOS",)
 
 
 def package(target, source, output, root=ROOT):
     if target not in TARGETS:
         raise ValueError(f"Unsupported target: {target}")
-    executable = "anykvm.exe" if target.startswith("windows/") else "anykvm"
+    executable = ("AnyKVM.app/Contents/MacOS/anykvm" if target == "macOS" else
+                  "anykvm.exe" if target.startswith("windows/") else "anykvm")
     if not (source / executable).is_file():
         raise ValueError(f"Missing executable: {source / executable}")
     name = "anykvm-" + target.replace("/", "-")
@@ -27,10 +30,15 @@ def package(target, source, output, root=ROOT):
         staging = Path(temporary) / name
 
         def exclude_docs(directory, names):
-            return set(names) & {"docs", "doc", "README.md"} if Path(directory) == source else set()
+            if Path(directory) != source:
+                return set()
+            if target == "macOS":
+                return set(names) - {"AnyKVM.app"}
+            return set(names) & {"docs", "doc", "README.md", "AnyKVM.app"}
 
         shutil.copytree(source, staging, symlinks=True, ignore=exclude_docs)
-        shutil.copy2(root / "LICENSE", staging / "LICENSE")
+        if target != "macOS":
+            shutil.copy2(root / "LICENSE", staging / "LICENSE")
         if target.startswith("windows/"):
             archive = Path(shutil.make_archive(str(output.resolve() / name), "zip",
                                                root_dir=temporary, base_dir=name))
@@ -40,7 +48,7 @@ def package(target, source, output, root=ROOT):
             def archive_permissions(member):
                 # Windows chmod cannot set POSIX execute bits. Set the tar
                 # metadata directly, without changing source permissions.
-                if member.isdir() or member.name == f"{name}/{executable}":
+                if member.isdir() or member.name in (f"{name}/{executable}", f"{name}/AnyKVM.app/Contents/MacOS/anykvm"):
                     member.mode = 0o755
                 return member
 
@@ -64,7 +72,7 @@ def main():
     source = args.source or ROOT / "build/releases" / args.target.replace("/", "-")
     try:
         archive = package(args.target, source, args.output)
-    except (OSError, ValueError, shutil.Error) as exc:
+    except (OSError, ValueError, shutil.Error, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"Release packaging failed: {exc}\n")
     print(f"Packaged {archive}")
 

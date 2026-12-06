@@ -40,6 +40,10 @@ static const char *metal_frame_export_body =
 #include "planar_export.h"
 #undef BK_PLANAR_SHADER
 
+#define BK_ICT8_SHADER(name,...) static const char *metal_ict8_##name=#__VA_ARGS__;
+#include "ict8_export.h"
+#undef BK_ICT8_SHADER
+
 // Source BGRA specializes sampling and quality with source macros. Standalone
 // transforms accept packed BGRA (0) or resident BGRA (2).
 enum {
@@ -75,7 +79,8 @@ struct bk_metal_progressive {
     CVMetalTextureRef baseline_texture;
     bool building_snapshot;
     id<MTLComputePipelineState> surface_frame_nv12,export_nv12;
-    id<MTLComputePipelineState> export_tiles,export_planar;
+    id<MTLComputePipelineState> export_tiles,export_planar,export_ict8;
+    id<MTLComputePipelineState> retained_export[2];
     id<MTLDevice> device;
     id<MTLComputePipelineState> surface_frame, idle_plan, select_tiles;
     id<MTLBuffer> frame_plan;
@@ -103,6 +108,7 @@ struct bk_metal_job {
     id<MTLBuffer> buffers[6], status_readback, output_readback;
     dispatch_semaphore_t done;
     uint32_t slots, bytes, pass, tiles;
+ uint32_t comparison[3];
     double submitted, gpu_ms, elapsed_ms, copy_ms;
     int failed, selected;
     id<MTLBuffer> plan;
@@ -150,8 +156,16 @@ static double metal_gpu_ms(id<MTLCommandBuffer> command) {
 }
 static int metal_wait(id<MTLCommandBuffer> command, char *error, size_t capacity) {
     if (!command) { metal_error(error, capacity, @"cannot allocate Metal command buffer"); return -1; }
+    // Wait on callback publication rather than the driver's completion wait,
+    // which may actively poll. Register before commit to retain fast completions.
+    dispatch_semaphore_t done=dispatch_semaphore_create(0);
+    [command addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+        (void)completed;
+        dispatch_semaphore_signal(done);
+    }];
     [command commit];
-    [command waitUntilCompleted];
+    dispatch_semaphore_wait(done,DISPATCH_TIME_FOREVER);
+    dispatch_release(done);
     if (command.status != MTLCommandBufferStatusCompleted) {
         metal_error(error, capacity, metal_failure(@"Metal command failed",command.error));
         return -1;
@@ -201,6 +215,8 @@ static NSString *metal_shader_source(bk_metal_progressive *p, const char *source
         withString:[NSString stringWithUTF8String:metal_planar_COLOR]];
     expanded=[expanded stringByReplacingOccurrencesOfString:@"// ANYKVM_PLANAR_EXPORT"
         withString:[NSString stringWithUTF8String:metal_planar_EXPORT]];
+    expanded=[expanded stringByReplacingOccurrencesOfString:@"// ANYKVM_ICT8_COLOR" withString:[NSString stringWithUTF8String:metal_ict8_COLOR]];
+    expanded=[expanded stringByReplacingOccurrencesOfString:@"// ANYKVM_ICT8_EXPORT" withString:[NSString stringWithUTF8String:metal_ict8_EXPORT]];
     const char *sections[]={metal_frame_POLICY,metal_frame_ANALYZE,metal_frame_IDLE,metal_frame_COLLECT};
     NSArray *markers=@[@"POLICY",@"ANALYZE",@"IDLE",@"COLLECT"];
     for(NSUInteger i=0;i<4;i++)expanded=[expanded stringByReplacingOccurrencesOfString:[@"// ANYKVM_FRAME_" stringByAppendingString:markers[i]]
@@ -229,7 +245,7 @@ static id<MTLComputePipelineState> metal_pipeline(bk_metal_progressive *p,NSStri
     NSString *key=[NSString stringWithFormat:@"%p:%@:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%lu",(void *)source,name,stage,target,wide,compact,input,first,direct,p->building_snapshot,p->reduce_enabled && stage!=0,borders,(unsigned long)thread_limit];
     id<MTLComputePipelineState> cached=[p->compiled_pipelines objectForKey:key];if(cached)return [cached retain];
     NSString *preamble=[NSString stringWithFormat:@"#define BK_STAGE_PASS %u\n#define BK_QUALITY_STAGE %u\n#define BK_ENTROPY_WIDE %u\n#define BK_ENTROPY_COMPACT %u\n#define BK_TRANSFORM_INPUT %u\n#define BK_FIRST %u\n#define BK_SAMPLE_DIRECT %u\n#define BK_RETAINED_SOURCE %u\n#define BK_SAMPLE_BORDERS %u\n#define BK_PROGRESSIVE_REDUCE %u\n",stage,target,wide,compact,input,first,direct,p->building_snapshot,borders,p->reduce_enabled && stage!=0];
-    NSString *text=[preamble stringByAppendingString:source];
+    NSString *text=[[preamble stringByAppendingFormat:@"#define BK_FRAME_GRAYSCALE %u\n",p->preprocessing!=0] stringByAppendingString:source];
     id<MTLLibrary> library=[p->compiled_libraries objectForKey:text];
     if(!library) {
         MTLCompileOptions *options=[MTLCompileOptions new];options.languageVersion=MTLLanguageVersion2_0;
@@ -278,6 +294,8 @@ void bk_metal_progressive_free(bk_metal_progressive *p) {
     [p->surface_frame_nv12 release];[p->export_nv12 release];
     [p->export_tiles release];
     [p->export_planar release];
+    [p->export_ict8 release];
+    for(int i=0;i<2;i++)[p->retained_export[i] release];
     [p->surface_frame release];[p->idle_plan release];[p->select_tiles release];
     bk_frame_analyzer_free(p,&p->analyzer);[p->frame_plan release];
     [p->upgrade_prepare release]; [p->upgrade_encode release];
@@ -540,11 +558,14 @@ int bk_metal_progressive_submit(bk_metal_progressive *p,const uint8_t *input,siz
             [clear fillBuffer:p->buffers[4] range:NSMakeRange(0,p->buffers[4].length) value:0];[clear endEncoding];
             id<MTLComputeCommandEncoder> exporter=[command computeCommandEncoder];
             if (!exporter) { metal_error(error,capacity,@"Metal exporter encoder unavailable"); return -1; }
-            [exporter setComputePipelineState:m[1]&2?p->export_planar:m[1]&1?p->export_nv12:p->export_tiles];
+            bool retained=(p->analyzer.options&BK_FRAME_RETAINED)&&p->frame_texture;
+            [exporter setComputePipelineState:retained?p->retained_export[(m[1]&4)!=0]:m[1]&4?p->export_ict8:m[1]&2?p->export_planar:m[1]&1?p->export_nv12:p->export_tiles];
+            if(retained)[exporter setTexture:CVMetalTextureGetTexture(p->frame_texture) atIndex:0];
             uint32_t dimensions[6]={0,0,0,0,p->analyzer.width,p->analyzer.height};
             [exporter setBytes:dimensions length:sizeof(dimensions) atIndex:0];
             [exporter setBuffer:p->buffers[1] offset:0 atIndex:1];
-            [exporter setBuffer:(p->analyzer.committed||p->analyzer.inplace)?p->analyzer.previous:p->analyzer.current offset:0 atIndex:2];
+            id<MTLBuffer> pixels=(p->analyzer.committed||p->analyzer.inplace)?p->analyzer.previous:p->analyzer.current;
+            [exporter setBuffer:pixels?:p->buffers[0] offset:0 atIndex:2];
             [exporter setBuffer:p->buffers[4] offset:0 atIndex:3];[exporter setBuffer:p->buffers[5] offset:0 atIndex:4];
             // One group always writes a valid empty header; payload groups return immediately when unselected.
             [exporter dispatchThreadgroupsWithIndirectBuffer:p->frame_plan indirectBufferOffset:bk_progressive_frame_dispatch_offset(m[5],2) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
@@ -742,6 +763,7 @@ int bk_metal_progressive_surface_init(bk_metal_progressive *p,const char *source
         p->idle_plan=metal_pipeline(p,library,@"progressiveIdlePlan",-1,false,error,capacity);
         p->select_tiles=metal_pipeline(p,library,@"progressiveSelect",-1,false,error,capacity);
         if(p->preprocessing)p->export_tiles=metal_pipeline(p,library,@"frameExport",-1,false,error,capacity);
+        if(p->preprocessing)p->export_ict8=metal_pipeline(p,library,@"frameExportICT8",-1,false,error,capacity);
         [library release];
         if(p->preprocessing) {
             NSString *nv12=[@"#define BK_FRAME_NV12 1\n" stringByAppendingString:[[[NSString alloc] initWithBytes:source length:bytes encoding:NSUTF8StringEncoding] autorelease]];
@@ -760,6 +782,19 @@ int bk_metal_progressive_surface_init(bk_metal_progressive *p,const char *source
             p->export_planar=metal_pipeline(p,library,@"frameExport",-1,false,error,capacity);
             [library release];
             if(!p->export_planar)return -1;
+        }
+        if(p->preprocessing) {
+            NSString *surface=[[[NSString alloc] initWithBytes:source length:bytes encoding:NSUTF8StringEncoding] autorelease];
+            NSString *joined=[@"#define BK_RETAINED_COMPARE 1\n" stringByAppendingString:surface];
+            library=metal_shader_source(p,joined.UTF8String,strlen(joined.UTF8String),error,capacity);
+            if(!library)return -1;
+            p->building_compare=true;p->building_snapshot=true;p->building_input=BK_SOURCE_BGRA_DIRECT;p->building_borders=false;
+            p->source_compare[2]=metal_pipeline(p,library,@"progressiveSurfaceFrame",-1,false,error,capacity);
+            p->retained_export[0]=metal_pipeline(p,library,@"frameExport",-1,false,error,capacity);
+            p->retained_export[1]=metal_pipeline(p,library,@"frameExportICT8",-1,false,error,capacity);
+            p->building_compare=false;p->building_snapshot=false;p->building_input=0;
+            [library release];
+            if(!p->source_compare[2]||!p->retained_export[0]||!p->retained_export[1])return -1;
         }
         if(!p->preprocessing) {
             NSString *surface=[[[NSString alloc] initWithBytes:source length:bytes encoding:NSUTF8StringEncoding] autorelease];
@@ -788,7 +823,7 @@ int bk_metal_progressive_surface_init(bk_metal_progressive *p,const char *source
             [library release];
         }
 
-        if (!p->surface || !p->surface_frame || !p->idle_plan || !p->select_tiles || (p->preprocessing && !p->export_tiles)) return -1;
+        if (!p->surface || !p->surface_frame || !p->idle_plan || !p->select_tiles || (p->preprocessing && (!p->export_tiles||!p->export_ict8))) return -1;
         CVReturn status = CVMetalTextureCacheCreate(NULL,NULL,p->device,NULL,&p->textures);
         if (status) { metal_error(error,capacity,@"CVMetalTextureCache unavailable"); return -1; }
         return 0;
@@ -821,7 +856,11 @@ int bk_metal_progressive_surface_prepare(bk_metal_progressive *p,uintptr_t handl
         if (status || !mapped) { metal_error(error,capacity,@"cannot map IOSurface to a Metal texture"); return -1; }
         // Keep the CVMetalTexture reference alive until its GPU commands finish.
         id<MTLCommandBuffer> command=[p->queue commandBuffer];
-        id<MTLComputeCommandEncoder> encoder=[command computeCommandEncoder];
+        bool sparse=(values[11]&2)&&!values[10];
+ if(sparse || ((values[11]&32)&&!values[10])){id<MTLBlitCommandEncoder> blit=[command blitCommandEncoder];
+ [blit copyFromBuffer:p->analyzer.previous sourceOffset:0 toBuffer:p->analyzer.current destinationOffset:0 size:w*h*12];
+ [blit fillBuffer:p->analyzer.flags range:NSMakeRange(0,tiles*4) value:0];[blit endEncoding];}
+ id<MTLComputeCommandEncoder> encoder=[command computeCommandEncoder];
         if (!encoder) { CFRelease(mapped); metal_error(error,capacity,@"Metal surface encoder unavailable"); return -1; }
         [encoder setComputePipelineState:p->surface];
         [encoder setTexture:CVMetalTextureGetTexture(mapped) atIndex:0];
@@ -830,7 +869,8 @@ int bk_metal_progressive_surface_prepare(bk_metal_progressive *p,uintptr_t handl
         [encoder setBuffer:p->analyzer.current offset:0 atIndex:1];
         [encoder setBuffer:p->analyzer.previous offset:0 atIndex:2];
         [encoder setBuffer:p->analyzer.flags offset:0 atIndex:3];
-        [encoder dispatchThreadgroups:MTLSizeMake((w+63)/64,(h+63)/64,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+        uint32_t comparisons=bk_progressive_surface_comparisons(values);
+ if(comparisons)[encoder dispatchThreadgroups:sparse?MTLSizeMake(comparisons,1,1):MTLSizeMake((w+63)/64,(h+63)/64,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
         [encoder endEncoding];
         int result=metal_wait(command,error,capacity);
         CFRelease(mapped);

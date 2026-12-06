@@ -16,6 +16,10 @@ const (
 	surfaceMetalPath     = "shaders/progressive_surface.metal"
 )
 
+func TestProgressiveICT8ExportMetal(t *testing.T) {
+	metalFixture(t, "ict8_export_metal.m", 90*time.Second)(surfaceMetalPath)
+}
+
 // Compile once per test, then run each argument set against the same fixture.
 func metalFixture(t *testing.T, source string, timeout time.Duration) func(...string) {
 	t.Helper()
@@ -145,4 +149,8 @@ func TestProgressiveCaptureDamageMetal(t *testing.T) {
 
 func TestMetalCommandAllocationFailure(t *testing.T) {
 	metalFixture(t, "frame_preprocessor_metal.m", 30*time.Second)(surfaceMetalPath, "0", "0", "missing-queue")
+}
+
+func TestMetalFrameBlockingCompletion(t *testing.T) {
+	metalFixture(t, "metal_frame_wait.m", 60*time.Second)(progressiveMetalPath, surfaceMetalPath)
 }

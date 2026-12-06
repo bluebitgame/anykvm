@@ -17,6 +17,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include "mediafoundation_windows.h"
+#define BK_VENDOR_IMPLEMENTATION
+#include "vendor_windows.h"
 
 // Every COM operation, including release, stays on one native MTA thread.
 // The Go wrapper serializes requests and keeps borrowed input alive until done.
@@ -30,6 +32,18 @@ struct bk_mf_encoder {
     HRESULT(WINAPI *create_type)(IMFMediaType **);
     HRESULT(WINAPI *create_sample)(IMFSample **);
     HRESULT(WINAPI *create_buffer)(DWORD, DWORD, IMFMediaBuffer **);
+    HRESULT(WINAPI *create_manager)(UINT *, IMFDXGIDeviceManager **);
+    HRESULT(WINAPI *surface_buffer)(REFIID, IUnknown *, UINT, BOOL, IMFMediaBuffer **);
+    bk_vendor_options gpu_options;
+    UINT vendor;
+    ID3D11Device *device;
+    ID3D11DeviceContext *context;
+    IMFDXGIDeviceManager *manager;
+    ID3D11Texture2D *texture;
+    ID3D11Query *completion;
+    bk_d3d_converter converter;
+    uintptr_t texture_handle;
+    int rotation;
     int width, height, rate_num, rate_den, bitrate, codec, hardware, low_latency, stop;
     const uint8_t *input;
     IMFSample *borrowed_sample;
@@ -64,6 +78,54 @@ struct bk_mf_encoder {
         if (FAILED(hr))                                                                            \
             goto done;                                                                             \
     } while (0)
+
+static HRESULT bk_gpu_initialize(bk_mf_encoder *e, UINT vendor) {
+    HRESULT hr = bk_vendor_device_compat(vendor, &e->gpu_options, &e->device, &e->context, NULL, NULL);
+    if (FAILED(hr)) return hr;
+    UINT token = 0;
+    hr = e->create_manager(&token, &e->manager);
+    if (SUCCEEDED(hr)) hr = IMFDXGIDeviceManager_ResetDevice(e->manager, (IUnknown *)e->device, token);
+    D3D11_QUERY_DESC query = {.Query = D3D11_QUERY_EVENT};
+    if (SUCCEEDED(hr)) hr = ID3D11Device_CreateQuery(e->device, &query, &e->completion);
+    return hr;
+}
+
+// Each input gets an immutable resource. A driver may retain its sample after
+// producing output; releasing our reference must not overwrite that resource.
+static HRESULT bk_gpu_texture(bk_mf_encoder *e, const uint8_t *probe) {
+    RELEASE(ID3D11Texture2D, e->texture);
+    D3D11_TEXTURE2D_DESC desc = {0};
+    desc.Width = e->width;
+    desc.Height = e->height;
+    desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+    desc.Format = DXGI_FORMAT_NV12;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+    D3D11_SUBRESOURCE_DATA initial = {.pSysMem = probe, .SysMemPitch = e->width};
+    return ID3D11Device_CreateTexture2D(e->device, &desc, probe ? &initial : NULL, &e->texture);
+}
+
+static HRESULT bk_gpu_picture(bk_mf_encoder *e) {
+    snprintf(e->operation, sizeof(e->operation), "Media Foundation GPU texture conversion");
+    HRESULT hr = bk_gpu_texture(e, NULL);
+    if (FAILED(hr)) return hr;
+    char detail[512] = {0};
+    if (bk_d3d_convert(&e->converter, e->device, e->context, e->texture, &e->gpu_options,
+                       e->texture_handle, e->rotation, detail, sizeof(detail)) != 0) {
+        snprintf(e->operation, sizeof(e->operation), "MF GPU conversion: %.70s", detail);
+        return E_FAIL;
+    }
+    // Order completion before handing the resource to the MFT's own contexts.
+    // GetData observes an event only; no raw pixels are mapped or copied to CPU.
+    ID3D11DeviceContext_End(e->context, (ID3D11Asynchronous *)e->completion);
+    ID3D11DeviceContext_Flush(e->context);
+    ULONGLONG deadline = GetTickCount64() + 5000;
+    while ((hr = ID3D11DeviceContext_GetData(e->context, (ID3D11Asynchronous *)e->completion, NULL, 0, 0)) == S_FALSE) {
+        if (GetTickCount64() >= deadline) return HRESULT_FROM_WIN32(WAIT_TIMEOUT);
+        Sleep(1);
+    }
+    return hr;
+}
 
 // MinGW's named codec GUID macros use C++ __uuidof even in C translation units.
 #define BK_GUID_VALUE(a, b, c, d, e, f, g, h, i, j, k)                                             \
@@ -184,6 +246,14 @@ static HRESULT bk_configure(bk_mf_encoder *e, IMFActivate *activation) {
         if (asynchronous)
             TRY(IMFAttributes_SetUINT32(attributes, &MF_TRANSFORM_ASYNC_UNLOCK, TRUE));
         IMFAttributes_SetUINT32(attributes, &bk_AVLowLatencyMode, e->low_latency);
+    }
+    if (e->device) {
+        UINT32 aware = 0;
+        if (!attributes || FAILED(IMFAttributes_GetUINT32(attributes, &MF_SA_D3D11_AWARE, &aware)) || !aware) {
+            hr = MF_E_UNSUPPORTED_D3D_TYPE;
+            goto done;
+        }
+        TRY(IMFTransform_ProcessMessage(e->transform, MFT_MESSAGE_SET_D3D_MANAGER, (ULONG_PTR)e->manager));
     }
     e->asynchronous = asynchronous != 0;
     if (e->asynchronous)
@@ -333,7 +403,10 @@ static HRESULT bk_encode_frame(bk_mf_encoder *e) {
         TRY(bk_wait(e, METransformNeedInput, deadline));
     TRY(IMFTransform_GetInputStreamInfo(e->transform, e->input_id, &info));
     TRY(e->create_sample(&sample));
-    if (e->borrowed_sample) {
+    if (e->device) {
+        TRY(e->surface_buffer(&IID_ID3D11Texture2D, (IUnknown *)e->texture, 0, FALSE, &buffer));
+        TRY(IMFSample_AddBuffer(sample, buffer));
+    } else if (e->borrowed_sample) {
         DWORD count = 0;
         TRY(IMFSample_GetBufferCount(e->borrowed_sample, &count));
         for (DWORD i = 0; i < count; i++) {
@@ -414,7 +487,8 @@ static HRESULT bk_initialize(bk_mf_encoder *e) {
             e->input = probe;
             e->input_size = size;
             e->force_idr = 1;
-            hr = bk_encode_frame(e);
+            if (e->device) hr = bk_gpu_texture(e, probe);
+            if (SUCCEEDED(hr)) hr = bk_encode_frame(e);
         }
         if (SUCCEEDED(hr)) {
             WCHAR *friendly = NULL;
@@ -425,8 +499,8 @@ static HRESULT bk_initialize(bk_mf_encoder *e) {
                 WideCharToMultiByte(CP_UTF8, 0, friendly, -1, utf8, sizeof(utf8), NULL, NULL);
                 CoTaskMemFree(friendly);
             }
-            snprintf(e->name, sizeof(e->name), "mediafoundation-%s: %s",
-                     e->hardware ? "hardware" : "software", utf8);
+            snprintf(e->name, sizeof(e->name), "mediafoundation-%s%s: %s",
+                     e->hardware ? "hardware" : "software", e->device ? "-d3d11" : "", utf8);
             break;
         }
         bk_reset(e);
@@ -462,6 +536,10 @@ static HRESULT bk_load(bk_mf_encoder *e) {
     LOAD(create_sample, "MFCreateSample", HRESULT(WINAPI *)(IMFSample **));
     LOAD(create_buffer, "MFCreateAlignedMemoryBuffer",
          HRESULT(WINAPI *)(DWORD, DWORD, IMFMediaBuffer **));
+    if (e->gpu_options.adapter_set) {
+        LOAD(create_manager, "MFCreateDXGIDeviceManager", HRESULT(WINAPI *)(UINT *, IMFDXGIDeviceManager **));
+        LOAD(surface_buffer, "MFCreateDXGISurfaceBuffer", HRESULT(WINAPI *)(REFIID, IUnknown *, UINT, BOOL, IMFMediaBuffer **));
+    }
 #undef LOAD
     return S_OK;
 }
@@ -512,6 +590,13 @@ static DWORD WINAPI bk_worker(void *context) {
         }
         if (SUCCEEDED(e->result)) {
             media = 1;
+            if (e->gpu_options.adapter_set) {
+                snprintf(e->operation, sizeof(e->operation), "Media Foundation desktop D3D11 device binding");
+                // The exact adapter was verified by the common D3D11 device helper.
+                e->result = bk_gpu_initialize(e, e->vendor);
+            }
+        }
+        if (SUCCEEDED(e->result)) {
             e->result = bk_initialize(e);
         }
     }
@@ -521,11 +606,18 @@ static DWORD WINAPI bk_worker(void *context) {
             WaitForSingleObject(e->request, INFINITE);
             if (e->stop)
                 break;
-            e->result = bk_encode_frame(e);
+            e->result = e->device ? bk_gpu_picture(e) : S_OK;
+            if (SUCCEEDED(e->result)) e->result = bk_encode_frame(e);
             SetEvent(e->done);
         }
     }
     bk_reset(e);
+    bk_d3d_converter_close(&e->converter);
+    RELEASE(ID3D11Texture2D, e->texture);
+    RELEASE(ID3D11Query, e->completion);
+    RELEASE(IMFDXGIDeviceManager, e->manager);
+    RELEASE(ID3D11DeviceContext, e->context);
+    RELEASE(ID3D11Device, e->device);
     if (media)
         e->shutdown();
     if (e->module)
@@ -536,7 +628,12 @@ static DWORD WINAPI bk_worker(void *context) {
 }
 
 bk_mf_encoder *bk_mf_open(int width, int height, int num, int den, int bitrate, int codec,
-                          int hardware, int low_latency, char *error, size_t capacity) {
+                          int hardware, int low_latency, int adapter_set, uint64_t luid, uint32_t vendor,
+                          char *error, size_t capacity) {
+    if (adapter_set && !hardware) {
+        snprintf(error, capacity, "desktop D3D11 binding requires a hardware MFT");
+        return NULL;
+    }
     bk_mf_encoder *e = calloc(1, sizeof(*e));
     if (!e) {
         snprintf(error, capacity, "out of memory");
@@ -550,6 +647,9 @@ bk_mf_encoder *bk_mf_open(int width, int height, int num, int den, int bitrate, 
     e->codec = codec;
     e->hardware = hardware;
     e->low_latency = low_latency;
+    e->gpu_options = (bk_vendor_options){.width=width, .height=height, .num=num, .den=den,
+        .bitrate=bitrate, .codec=codec, .adapter_set=adapter_set, .luid=luid};
+    e->vendor = vendor;
     e->request = CreateEventW(NULL, FALSE, FALSE, NULL);
     e->done = CreateEventW(NULL, FALSE, FALSE, NULL);
     if (e->request && e->done)
@@ -571,6 +671,10 @@ bk_mf_encoder *bk_mf_open(int width, int height, int num, int den, int bitrate, 
 
 int bk_mf_encode(bk_mf_encoder *e, const uint8_t *input, size_t size, int force, uint8_t **output,
                  size_t *output_size, char *error, size_t capacity) {
+    if (e->device) {
+        snprintf(error, capacity, "desktop hardware MFT requires GPU texture input; CPU upload is disabled");
+        return -1;
+    }
     e->input = input;
     e->input_size = size;
     e->force_idr = force;
@@ -617,6 +721,10 @@ void bk_mf_close(bk_mf_encoder *e) {
 
 int bk_mf_encode_sample(bk_mf_encoder *e, void *sample, int force, uint8_t **output, size_t *size,
                         char *error, size_t capacity) {
+    if (e->device) {
+        snprintf(error, capacity, "desktop hardware MFT requires an explicitly imported GPU texture");
+        return -1;
+    }
     e->borrowed_sample = (IMFSample *)sample;
     e->force_idr = force;
     e->borrowed_rejected = 0;
@@ -626,6 +734,29 @@ int bk_mf_encode_sample(bk_mf_encoder *e, void *sample, int force, uint8_t **out
     if (FAILED(e->result)) {
         bk_mf_error(e, error, capacity);
         return e->borrowed_rejected ? 1 : -1;
+    }
+    *output = e->output;
+    *size = e->output_size;
+    e->output = NULL;
+    e->output_size = 0;
+    return 0;
+}
+
+int bk_mf_encode_texture(bk_mf_encoder *e, uintptr_t handle, int rotation, int force,
+                         uint8_t **output, size_t *size, char *error, size_t capacity) {
+    if (!e->device || !handle) {
+        snprintf(error, capacity, "Media Foundation GPU texture mode is unavailable");
+        return -1;
+    }
+    e->texture_handle = handle;
+    e->rotation = rotation;
+    e->force_idr = force;
+    SetEvent(e->request);
+    WaitForSingleObject(e->done, INFINITE);
+    e->texture_handle = 0;
+    if (FAILED(e->result)) {
+        bk_mf_error(e, error, capacity);
+        return -1;
     }
     *output = e->output;
     *size = e->output_size;

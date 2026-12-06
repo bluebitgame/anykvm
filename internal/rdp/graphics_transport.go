@@ -82,12 +82,17 @@ func (c *client) sendGFXBatched(p []byte, ready func()) error {
 }
 
 func (c *client) sendGFXParts(parts [][]byte, ready func()) error {
+	c.graphicsSendMu.Lock()
+	defer c.graphicsSendMu.Unlock()
 	size := 0
 	for _, p := range parts {
 		size += len(p)
 	}
 	if size > maxMessage {
 		return errors.New("graphics message too large")
+	}
+	if conn := c.graphicsUDP(); conn != nil {
+		return c.sendGraphicsUDP(parts, ready, conn)
 	}
 	started := time.Now()
 	stats := graphicsTransportStats{messages: 1}

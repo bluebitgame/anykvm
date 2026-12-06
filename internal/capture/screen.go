@@ -1,4 +1,4 @@
-//go:build (!darwin && !windows && (!linux || !cgo)) || (darwin && !cgo)
+//go:build ((!darwin && !windows) && !linux)
 
 package capture
 

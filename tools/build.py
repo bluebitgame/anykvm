@@ -26,7 +26,9 @@ import cross_toolchain
 import build_dxbc
 import build_shaders
 import prepare_sources
+import build_remotefx_wasm
 import prepare_runtime
+import package_macos_app
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -94,10 +96,14 @@ def target_environment(target, host, native_cc):
             triple = "linux-gnu" if system == "linux" else "w64-mingw32"
             env["CC"] = f"{cpu}-{triple}-gcc"
     env.update(GOOS=system, GOARCH=arch, CGO_ENABLED="1")
-    # Keep include/ABI flags supplied by the caller, but make the release
-    # optimization level authoritative (GCC/Clang use the last -O option).
+    # Keep include/ABI flags supplied by the caller, make the release
+    # optimization level authoritative (GCC/Clang use the last -O option),
+    # and remap repository paths so C/ObjC objects do not embed host directories.
+    prefix_flag = f"-ffile-prefix-map={ROOT.as_posix()}=."
+    if " " in prefix_flag:
+        prefix_flag = f'"{prefix_flag}"'
     for name in ("CGO_CFLAGS", "CGO_CXXFLAGS"):
-        env[name] = " ".join(filter(None, (env.get(name, "-g"), "-O3")))
+        env[name] = " ".join(filter(None, (env.get(name, "-g"), "-O3", prefix_flag)))
     # The native macOS implementation uses ScreenCaptureKit (macOS 12.3+).
     if system == "darwin":
         env.setdefault("MACOSX_DEPLOYMENT_TARGET", "12.3")
@@ -134,6 +140,10 @@ def build_target(target, output, env, dry_run=False, runtime_files=(), tags=""):
             args += ["-tags", tags]
         return args + ["-o", str(directory / f"anykvm{suffix}"), "./cmd/anykvm"]
 
+    def launcher_command(directory):
+        return ["go", "build", "-trimpath", "-buildvcs=false", "-ldflags=-s -w -H=windowsgui",
+                "-o", str(directory / "launcher.exe"), "./cmd/launcher"]
+
     if dry_run:
         for name in VARIABLES:
             if env.get(name) and name != "CC":
@@ -141,6 +151,8 @@ def build_target(target, output, env, dry_run=False, runtime_files=(), tags=""):
         print(f"  GOOS={env['GOOS']} GOARCH={env['GOARCH']} CGO_ENABLED=1")
         join = subprocess.list2cmdline if os.name == "nt" else shlex.join
         print("  " + join(command(destination)))
+        if target.startswith("windows/"):
+            print("  " + join(launcher_command(destination)))
         return
 
     # Publish the binary after this target builds successfully.
@@ -149,6 +161,8 @@ def build_target(target, output, env, dry_run=False, runtime_files=(), tags=""):
         staging = Path(temporary)
         print("  Building anykvm...", flush=True)
         subprocess.run(command(staging), cwd=ROOT, env=env, check=True)
+        if target.startswith("windows/"):
+            subprocess.run(launcher_command(staging), cwd=ROOT, env=env, check=True)
         for source, relative in runtime_files:
             target_file = staging / relative
             target_file.parent.mkdir(parents=True, exist_ok=True)
@@ -164,6 +178,10 @@ def build_target(target, output, env, dry_run=False, runtime_files=(), tags=""):
         destination.mkdir(parents=True, exist_ok=True)
         name = f"anykvm{suffix}"
         os.replace(staging / name, destination / name)
+        if target.startswith("windows/"):
+            os.replace(staging / "launcher.exe", destination / "launcher.exe")
+            shutil.copy2(ROOT / "tools" / "install-service.bat", destination / "install-service.bat")
+            shutil.copy2(ROOT / "tools" / "install_windows_display.ps1", destination / "install-windows-display.ps1")
         for relative_name in current:
             relative = Path(relative_name)
             (destination / relative).parent.mkdir(parents=True, exist_ok=True)
@@ -174,6 +192,10 @@ def build_target(target, output, env, dry_run=False, runtime_files=(), tags=""):
             if not relative.is_absolute() and ".." not in relative.parts:
                 (destination / relative).unlink(missing_ok=True)
         manifest.write_text(json.dumps(current, indent=2) + "\n")
+    if target.startswith("darwin/"):
+        obsolete = destination / "AnyKVM.app"
+        if obsolete.exists():
+            shutil.rmtree(obsolete)
     print(f"  Built {destination}", flush=True)
 
 
@@ -245,6 +267,10 @@ def main(argv=None):
         prepare_sources.prepare(platforms={target.split('/')[0] for target in targets},
                                 ffmpeg="ffmpeg" in args.tags.replace(",", " ").split(),
                                 allow_download=not args.no_bootstrap, dry_run=args.dry_run)
+        if not args.dry_run:
+            build_remotefx_wasm.verify()
+            import build_progressive_wasm
+            build_progressive_wasm.verify()
         prepare_windows_cross_headers(host, targets, args.dry_run)
         if any(target.startswith("linux/") for target in targets):
             build_shaders.prepare(dry_run=args.dry_run, allow_download=not args.no_bootstrap)
@@ -280,6 +306,11 @@ def main(argv=None):
                 print(f"[{target}] FAILED: {exc}\n"
                       "  Check the target C toolchain/SDK and SDL2 development library; "
                       "Linux also needs V4L2 and ALSA development libraries.", file=sys.stderr, flush=True)
+        if all(target in succeeded for target in ("darwin/arm64", "darwin/amd64")):
+            if args.dry_run:
+                print(f"Would package universal app in {output / 'macOS/AnyKVM.app'}")
+            else:
+                print(f"Packaged {package_macos_app.package_universal(output)}", flush=True)
         print(f"\n{'Planned' if args.dry_run else 'Built'} {len(succeeded)}/{len(targets)} targets.", flush=True)
         if failed:
             print("Failed targets: " + ", ".join(failed), file=sys.stderr)

@@ -57,6 +57,11 @@ void bk_rfx_dwt_reduce_avx2(const int16_t *input, bk_rfx_dwt_scratch *scratch, i
 void bk_rfx_dwt_reduce_prepared_avx2(const int16_t *input, bk_rfx_dwt_scratch *scratch, int32_t *bands,
                                      int32_t *coeffs, unsigned quantization, int simd, int16_t *cache,
                                      unsigned quality, unsigned component);
+void bk_rfx_dwt_avx2_vertical(const int16_t *input,bk_rfx_dwt_scratch *scratch,int32_t *bands,int32_t *coeffs,unsigned quantization);
+void bk_rfx_dwt_avx512_vertical(const int16_t *input,bk_rfx_dwt_scratch *scratch,int32_t *bands,int32_t *coeffs,unsigned quantization);
+void bk_rfx_dwt_reduce_avx2_vertical(const int16_t *input,bk_rfx_dwt_scratch *scratch,int32_t *bands,int32_t *coeffs,unsigned quantization,int simd);
+void bk_rfx_dwt_reduce_avx512_vertical(const int16_t *input,bk_rfx_dwt_scratch *scratch,int32_t *bands,int32_t *coeffs,unsigned quantization,int simd);
+void bk_rfx_dwt_reduce_prepared_avx2_vertical(const int16_t *input,bk_rfx_dwt_scratch *scratch,int32_t *bands,int32_t *coeffs,unsigned quantization,int simd,int16_t *cache,unsigned quality,unsigned component);
 size_t bk_rfx_prepare_upgrade_avx512(const int16_t *base, int16_t *srl, uint8_t *counts,
         int16_t *raw, uint32_t *words, size_t *word_count, unsigned stage, unsigned component, int simd);
 size_t bk_rfx_prepare_upgrade_direct_avx512(const int16_t *base, int16_t *srl, uint8_t *counts,

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -51,7 +52,7 @@ func TestLegacyRDPBufferFramesIgnored(t *testing.T) {
 					t.Fatal("saved obsolete RDP buffer setting")
 				}
 				again, err := LoadConfig(path)
-				if err != nil || again.RDP != cfg.RDP || again.Web.BufferFrames != 3 {
+				if err != nil || !reflect.DeepEqual(again.RDP, cfg.RDP) || again.Web.BufferFrames != 3 {
 					t.Fatalf("round trip changed active settings: %v", err)
 				}
 			}

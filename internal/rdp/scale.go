@@ -15,9 +15,9 @@ func (c *client) requestedOutputSize(w, h int) (int, int) {
 	return w, h
 }
 
-// Fixed capture sources within the Target ceiling retain their encoded dimensions. Reset the RDPGFX
-// canvas to that size instead of decoding a native AU just to rescale it.
-// Keep the client's requested layout separately for local-screen targets.
+// Fixed capture sources within the Target ceiling retain their encoded
+// dimensions. The requested capture size is tracked separately from the actual
+// encoded output dimensions.
 func (c *client) videoOutputSize(f bridge.Frame) (int, int) {
 	if f.VirtualDesktop {
 		return f.Width, f.Height
@@ -46,7 +46,15 @@ func (c *client) bitmapOutputSize(f bridge.Frame, w, h int) (int, int) {
 		return sourceEncodingSize(w, h, f.OutputMaxW, f.OutputMaxH)
 	}
 	tw, th := c.requestedOutputSize(w, h)
-	return capture.LimitedOutputSize(w, h, tw, th, f.OutputMaxW, f.OutputMaxH)
+	// Without scaled surface mapping, encode the requested canvas and let the
+	// existing CPU/GPU fit preserve its aspect ratio.
+	if f.OutputMaxW > 0 {
+		tw = min(tw, f.OutputMaxW)
+	}
+	if f.OutputMaxH > 0 {
+		th = min(th, f.OutputMaxH)
+	}
+	return tw, th
 }
 
 func (c *client) setOutputSize(w, h int) {

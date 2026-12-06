@@ -72,10 +72,17 @@ func (c *client) finishNetworkActivation() error {
 	if err := c.sendMCS(ioChannel, license); err != nil {
 		return err
 	}
-	return c.sendMCS(ioChannel, demandActive(c.data.width, c.data.height))
+	if err := c.initiateUDP(); err != nil {
+		return err
+	}
+	c.coreSize.Store(uint64(c.data.width)<<32 | uint64(uint32(c.data.height)))
+	return c.sendMCS(ioChannel, demandActiveNamedInput(c.data.width, c.data.height, !c.s.cfg.DisableRelativeMouse && c.data.protocolVersion >= relativeMouseVersion, c.s.cfg.Name, c.s.cfg.OnSessionStartResult != nil && c.s.cfg.GraphicsPassthrough != nil && c.s.cfg.GraphicsPassthrough()))
 }
 
 func (c *client) startNetworkDetection(joined bool) error {
+	if !joined {
+		c.data.multitransport = 0
+	}
 	if !c.data.netAutoDetect || c.data.message == 0 || !joined {
 		return c.finishNetworkActivation()
 	}
@@ -89,7 +96,7 @@ func (c *client) startNetworkDetection(joined bool) error {
 			select {
 			case <-c.done:
 			default:
-				logging.Debugf("rdp: network detection: %v", err)
+				logging.Infof("rdp: %s: network detection ended: %v", c.conn.RemoteAddr(), err)
 			}
 			// Wake the reader. Its normal shutdown path owns session cleanup.
 			c.conn.Close()
@@ -107,6 +114,7 @@ type networkDetector struct {
 	haveRTT, haveBandwidth         bool
 	synced                         bool
 	statsLogged                    time.Time
+	lastRTT, variationRTT          uint32
 }
 
 func (d *networkDetector) nextSequence() uint16 {
@@ -185,9 +193,15 @@ func (d *networkDetector) measureRTT(connect bool) error {
 	if !d.haveRTT {
 		d.baseRTT, d.averageRTT = sample, sample
 	} else {
+		delta := int64(sample) - int64(d.averageRTT)
+		if delta < 0 {
+			delta = -delta
+		}
+		d.variationRTT = uint32((3*uint64(d.variationRTT) + uint64(delta)) / 4)
 		d.baseRTT = min(d.baseRTT, sample)
 		d.averageRTT = uint32((uint64(d.averageRTT)*7 + uint64(sample)) / 8)
 	}
+	d.lastRTT = sample
 	d.haveRTT = true
 	return nil
 }
@@ -259,6 +273,11 @@ func (d *networkDetector) publish() error {
 	if !d.haveRTT {
 		return nil
 	}
+	// Network PDUs bypass graphics decoding. Only this independent delay spread
+	// can justify extra graphics flight without treating decoder backlog as jitter.
+	d.c.ackMu.Lock()
+	d.c.graphicsFlow.observeNetworkRTT(d.baseRTT, d.averageRTT, d.lastRTT, d.variationRTT, time.Now())
+	d.c.ackMu.Unlock()
 	kind := uint16(0x840)
 	body := u32(d.baseRTT)
 	if d.haveBandwidth {

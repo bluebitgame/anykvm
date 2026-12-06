@@ -11,13 +11,13 @@ package capture
 #include "../h26x/nal.h"
 void bk_screen_list_displays(char *out, int outlen);
 void *bk_screen_open(int index, unsigned int display_id, int width, int height, int fps, int codec, int bitrate, int hide, int preserve_aspect, int disable_low_latency, int h264_profile, int encoder_buffer_frames, int rdp_full_range, int capture_audio, int downscale_only, int native_pixels, int gpu_surface, int max_w, int max_h, bk_vt_creation_info *creation, bk_screen_startup_info *startup, void *preparation, void *enumeration, char *error, int error_size);
-int bk_screen_audio_read(void *screen, void *out, int capacity, char *error, int error_size);
+int bk_screen_audio_read(void *screen, void *out, int capacity, uint64_t *epoch, uint64_t *age, int64_t *pts, char *error, int error_size);
 int bk_screen_take_geometry_info(void *screen, void **lease, void **data, void **pixel, int *size, int *w, int *h, int *sw, int *sh, int *content_rect, long long *age_ns, long long *pts_us, const bk_h26x_nal **nals, size_t *nal_count, char *error, int error_size);
 void bk_screen_release(void *lease);
 void bk_screen_lease_timing(void *lease, long long *present, long long *display, long long *acquired, long long *submitted, long long *completed, long long *now, int *repeated);
 void bk_screen_lease_texture_timing(void *lease, long long *ready_start, long long *ready_end, long long *imported);
 int bk_screen_copy_pixel(void *pixel, int nv12, unsigned char *dest, size_t size);
-void bk_screen_close(void *screen);
+int bk_screen_close_checked(void *screen, char *error, int error_size);
 int bk_screen_request_keyframe(void *screen);
 int bk_screen_idle_status(void *screen, char *detail, int size);
 */
@@ -49,6 +49,7 @@ type screenDevice struct {
 	mu                      sync.Mutex // protects the native handle against Capture/Close races
 	index                   int
 	session                 unsafe.Pointer
+	audioGeneration         uint64
 	ready                   chan struct{}
 	audioReady              chan struct{}
 	audioNotification       uintptr
@@ -222,9 +223,10 @@ func (d *screenDevice) AudioDevice() AudioDevice {
 }
 
 type screenAudioDevice struct {
-	screen *screenDevice
-	mu     sync.Mutex
-	opened bool
+	screen    *screenDevice
+	mu        sync.Mutex
+	opened    bool
+	lastEpoch uint64
 }
 
 func (a *screenAudioDevice) Open() error {
@@ -236,7 +238,7 @@ func (a *screenAudioDevice) Open() error {
 		return ErrStreamStopped
 	}
 	var message [512]C.char
-	if C.bk_screen_audio_read(a.screen.session, nil, 0, &message[0], C.int(len(message))) < 0 {
+	if C.bk_screen_audio_read(a.screen.session, nil, 0, nil, nil, nil, &message[0], C.int(len(message))) < 0 {
 		return fmt.Errorf("ScreenCaptureKit audio: %s", C.GoString(&message[0]))
 	}
 	a.opened = true
@@ -259,14 +261,19 @@ func (a *screenAudioDevice) Capture() (*AudioFrame, error) {
 	}
 	var data [960 * 2 * 4]byte // Up to 20ms of stereo Float32.
 	var message [512]C.char
-	n := int(C.bk_screen_audio_read(d.session, unsafe.Pointer(&data[0]), C.int(len(data)), &message[0], C.int(len(message))))
+	var epoch, age C.uint64_t
+	var pts C.int64_t
+	n := int(C.bk_screen_audio_read(d.session, unsafe.Pointer(&data[0]), C.int(len(data)), &epoch, &age, &pts, &message[0], C.int(len(message))))
 	if n < 0 {
 		return nil, fmt.Errorf("ScreenCaptureKit audio: %s", C.GoString(&message[0]))
 	}
 	if n == 0 {
 		return nil, nil
 	}
-	return &AudioFrame{PCM: screenAudioPCM(data[:n]), SampleRate: AudioSampleRate, Channels: AudioChannels}, nil
+	outputEpoch := d.audioGeneration<<32 | uint64(epoch)&0xffffffff
+	gap := outputEpoch != a.lastEpoch
+	a.lastEpoch = outputEpoch
+	return &AudioFrame{PCM: screenAudioPCM(data[:n]), SampleRate: AudioSampleRate, Channels: AudioChannels, Epoch: outputEpoch, Discontinuity: gap, CapturedAt: audioCapturedAt(time.Now(), uint64(age)), Timestamp: int64(pts)}, nil
 }
 
 func (a *screenAudioDevice) Close() error {
@@ -484,6 +491,7 @@ func (d *screenDevice) OpenWithDesktopSize(requested *DesktopSize, w, h, fps int
 		return fmt.Errorf("ScreenCaptureKit: %s", C.GoString(&message[0]))
 	}
 	d.restoreTransparency = releaseTransparency
+	d.audioGeneration++
 	keepTransparency = true
 	d.attachFrameReadyLocked()
 	d.preserveAspect = preserveAspect != 0
@@ -547,7 +555,7 @@ func (d *screenDevice) Capture() (*Frame, error) {
 	capturedAt := time.Now().Add(-time.Duration(age))
 	if result < 0 {
 		if result == -2 {
-			// Full-range verification failed. The bridge will reopen
+			// Trusted-range verification failed. The bridge will reopen
 			// this device with video-range pixels.
 			d.fullRangeDisabled = true
 			logging.Infof("capture: RDP full-range verification failed: %s; next open uses video range", C.GoString(&message[0]))
@@ -570,22 +578,15 @@ func (d *screenDevice) Capture() (*Frame, error) {
 		var damage C.bk_screen_damage
 		if C.bk_screen_lease_damage(lease, &damage) != 0 {
 			f.Damage = &jpegcodec.DesktopDamage{Stream: uint64(damage.stream), Previous: uint64(damage.previous), Sequence: uint64(damage.sequence), SourceWidth: int(w), SourceHeight: int(h), Valid: damage.valid != 0, Coalesced: damage.coalesced != 0}
-			if damage.tile_count == C.int(((int(w)+63)/64)*((int(h)+63)/64)) && damage.tile_previous != 0 {
-				offsets := make([]jpegcodec.DesktopTileOffset, int(damage.tile_count))
-				for i, v := range unsafe.Slice(damage.tiles, int(damage.tile_count)) {
-					offsets[i] = jpegcodec.DesktopTileOffset{DX: int32(v.dx), DY: int32(v.dy)}
-				}
-				f.Damage.TileMotion = &jpegcodec.DesktopTileMotion{Previous: uint64(damage.tile_previous), Offsets: offsets}
+			if damage.foreground.identity != 0 {
+				r := damage.foreground.bounds
+				f.Damage.Window = &jpegcodec.DesktopWindow{ID: uint64(damage.foreground.identity), Bounds: image.Rect(int(r.x0), int(r.y0), int(r.x1), int(r.y1))}
 			}
+
 			for _, r := range unsafe.Slice(damage.rects, int(damage.count)) {
 				f.Damage.Rects = append(f.Damage.Rects, image.Rect(int(r.x0), int(r.y0), int(r.x1), int(r.y1)))
 			}
-			for _, m := range unsafe.Slice(damage.moves, int(damage.move_count)) {
-				f.Damage.Moves = append(f.Damage.Moves, jpegcodec.DesktopMove{
-					Source:      image.Rect(int(m.source.x0), int(m.source.y0), int(m.source.x1), int(m.source.y1)),
-					Destination: image.Rect(int(m.destination.x0), int(m.destination.y0), int(m.destination.x1), int(m.destination.y1)),
-				})
-			}
+
 		}
 	}
 	if videotiming.Sample() {
@@ -685,24 +686,28 @@ func (d *screenDevice) Capture() (*Frame, error) {
 func (d *screenDevice) Close() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.closeScreenLocked()
-	return nil
+	return d.closeScreenLocked()
 }
 
-func (d *screenDevice) closeScreenLocked() {
+func (d *screenDevice) closeScreenLocked() error {
+	var closeErr error
 	if d.session != nil {
 		started := time.Now()
 		d.detachFrameReadyLocked()
-		C.bk_screen_close(d.session)
-		d.session = nil
-		if d.virtual {
-			logging.Infof("capture: ScreenCaptureKit screen:virtual close_ms=%.1f", float64(time.Since(started))/float64(time.Millisecond))
+		var message [1024]C.char
+		if C.bk_screen_close_checked(d.session, &message[0], C.int(len(message))) == 0 {
+			closeErr = fmt.Errorf("ScreenCaptureKit: %s; native resources released, system stop unconfirmed", C.GoString(&message[0]))
+			logging.Basicf("capture: %s close failed close_ms=%.1f: %v", d.screenSelector(), float64(time.Since(started))/float64(time.Millisecond), closeErr)
+		} else {
+			logging.Infof("capture: ScreenCaptureKit %s stopped and released close_ms=%.1f", d.screenSelector(), float64(time.Since(started))/float64(time.Millisecond))
 		}
+		d.session = nil
 	}
 	if d.restoreTransparency != nil {
 		d.restoreTransparency()
 		d.restoreTransparency = nil
 	}
+	return closeErr
 }
 
 // CaptureIdleStatus distinguishes a static desktop from an encoder that has

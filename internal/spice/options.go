@@ -3,7 +3,7 @@ package spice
 
 import (
 	"fmt"
-	"path/filepath"
+	"path"
 	"strings"
 	"time"
 
@@ -34,7 +34,7 @@ func ValidateSource(raw string, o Options) error {
 	if strings.ContainsAny(o.Password+o.PasswordEnv+o.RenderNode, "\x00\r\n") {
 		return fmt.Errorf("invalid SPICE option")
 	}
-	if o.RenderNode != "" && (!strings.HasPrefix(o.RenderNode, "/dev/dri/renderD") || strings.Contains(o.RenderNode, "..") || filepath.Clean(o.RenderNode) != o.RenderNode) {
+	if o.RenderNode != "" && (!strings.HasPrefix(o.RenderNode, "/dev/dri/renderD") || strings.Contains(o.RenderNode, "..") || path.Clean(o.RenderNode) != o.RenderNode) {
 		return fmt.Errorf("spice.render_node must name /dev/dri/renderD*")
 	}
 	if o.Timeout < 0 || o.Timeout > 5*time.Minute {

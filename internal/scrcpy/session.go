@@ -8,7 +8,9 @@ package scrcpy
 
 import (
 	"bufio"
+	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand"
@@ -58,8 +60,17 @@ type Session struct {
 	opts Options
 
 	mu                 sync.Mutex // guards lifecycle state below
+	life               sync.Mutex // serializes startup/retirement, never state readers
+	startCancel        context.CancelFunc
+	stopping           int
+	startContext       context.Context // private startup snapshot only
+	command            func(context.Context, string, ...string) *exec.Cmd
+	startupTimeout     time.Duration
+	cleanupTimeout     time.Duration
+	serverDone         <-chan error
 	running            bool
 	adbPath            string
+	forwardSerial      string
 	scid               string
 	port               int
 	server             *exec.Cmd
@@ -115,12 +126,39 @@ func DeviceSerial(deviceID string) string {
 // video, optional audio, and control sockets. maxSize limits the larger video dimension
 // (0 = device native); fps limits the frame rate (0 = unlimited). Idempotent
 // while running.
-func (s *Session) Start(maxSize, fps int) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.running {
+func (owner *Session) Start(maxSize, fps int) (result error) {
+	owner.life.Lock()
+	defer owner.life.Unlock()
+	owner.mu.Lock()
+	if owner.stopping != 0 {
+		owner.mu.Unlock()
+		return fmt.Errorf("scrcpy: session is stopping")
+	}
+	if owner.running {
+		owner.mu.Unlock()
 		return nil
 	}
+	s := &Session{opts: owner.opts, videoCodec: owner.videoCodec,
+		displayWidth: owner.displayWidth, displayHeight: owner.displayHeight,
+		captureOrientation: owner.captureOrientation, captureBitRate: owner.captureBitRate,
+		command: owner.command, cleanupTimeout: owner.cleanupTimeout}
+	deadline := owner.startupTimeout
+	if deadline <= 0 {
+		deadline = 45 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), deadline)
+	owner.startCancel = cancel
+	s.startContext = ctx
+	owner.mu.Unlock()
+	defer func() {
+		cancel()
+		if result != nil {
+			result = errors.Join(result, s.cleanup())
+		}
+		owner.mu.Lock()
+		owner.startCancel = nil
+		owner.mu.Unlock()
+	}()
 	if err := ValidateCaptureOrientation(s.captureOrientation); err != nil {
 		return err
 	}
@@ -146,12 +184,21 @@ func (s *Session) Start(maxSize, fps int) error {
 	if s.opts.KeepActive && !s.sessionPackets {
 		return fmt.Errorf("scrcpy.keep_active requires scrcpy-server >= 4.0 (got %s)", version)
 	}
+	serial, err := s.adbCmd("get-serialno").Output()
+	if err != nil {
+		return fmt.Errorf("scrcpy: resolve device: %w", err)
+	}
+	s.opts.Serial = strings.TrimSpace(string(serial))
+	if s.opts.Serial == "" || s.opts.Serial == "unknown" || strings.ContainsAny(s.opts.Serial, " \t\r\n") {
+		return fmt.Errorf("scrcpy: invalid device identity")
+	}
 
 	if out, err := s.adbCmd("push", jar, remoteJarPath).CombinedOutput(); err != nil {
 		return fmt.Errorf("scrcpy: adb push: %v: %s", err, strings.TrimSpace(string(out)))
 	}
 
 	scid := randomSCID()
+	s.scid = scid // Retain ownership even if forward output cannot be parsed.
 	socketName := "localabstract:scrcpy_" + scid
 
 	out, err := s.adbCmd("forward", "tcp:0", socketName).Output()
@@ -159,41 +206,42 @@ func (s *Session) Start(maxSize, fps int) error {
 		return fmt.Errorf("scrcpy: adb forward: %w", err)
 	}
 	port, err := strconv.Atoi(strings.TrimSpace(string(out)))
-	if err != nil || port <= 0 {
+	if err != nil || port <= 0 || port > 65535 {
 		return fmt.Errorf("scrcpy: adb forward: unexpected output %q", strings.TrimSpace(string(out)))
 	}
+	s.port = port
 
 	args := s.serverArgs(version, scid, maxSize, fps)
-	server := s.adbCmd(args...)
-	logCmdOutput(server, "scrcpy-server")
+	server := s.commandFor(context.Background(), args...)
 	logging.Infof("scrcpy: launching server v%s (scid=%s, port=%d, crop=%q, capture_orientation=%q, video_bit_rate=%d bps)", version, scid, port, s.opts.Crop, s.captureOrientation, s.captureBitRate)
-	if err := server.Start(); err != nil {
-		s.removeForward(port)
+	done, err := startLoggedCommand(server, "scrcpy-server")
+	if err != nil {
 		return fmt.Errorf("scrcpy: start server: %w", err)
 	}
+	s.server, s.serverDone = server, done
 
 	fail := func(e error) error {
-		if server.Process != nil {
-			server.Process.Kill()
-		}
-		s.removeForward(port)
 		return e
 	}
 
-	video, err := connectVideo(port, 10*time.Second)
+	video, err := connectVideoContext(ctx, port, 10*time.Second)
 	if err != nil {
 		return fail(err)
 	}
+	s.video = video
+	stopVideo := context.AfterFunc(ctx, func() { video.Close() })
+	defer stopVideo()
 
 	// All sockets must connect in order (video, optional audio, control) before
 	// reading metadata, since the server waits for them before streaming.
 	var audio net.Conn
 	if s.opts.Audio {
-		audio, err = net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 3*time.Second)
+		audio, err = (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "tcp", fmt.Sprintf("127.0.0.1:%d", port))
 		if err != nil {
 			video.Close()
 			return fail(fmt.Errorf("scrcpy: connect audio socket: %w", err))
 		}
+		s.audio = audio
 	}
 	closeSockets := func() {
 		video.Close()
@@ -201,11 +249,12 @@ func (s *Session) Start(maxSize, fps int) error {
 			audio.Close()
 		}
 	}
-	control, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 3*time.Second)
+	control, err := (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "tcp", fmt.Sprintf("127.0.0.1:%d", port))
 	if err != nil {
 		closeSockets()
 		return fail(fmt.Errorf("scrcpy: connect control socket: %w", err))
 	}
+	s.control = control
 
 	vr := bufio.NewReaderSize(video, 128*1024)
 	video.SetReadDeadline(time.Now().Add(10 * time.Second))
@@ -226,22 +275,29 @@ func (s *Session) Start(maxSize, fps int) error {
 		return fail(fmt.Errorf("scrcpy: unexpected video codec id 0x%08x (want %s)", codecID, s.videoCodec))
 	}
 
-	s.scid = scid
-	s.port = port
-	s.server = server
-	s.video = video
-	s.audio = audio
-	s.audioFrames = nil
-	if audio != nil {
-		s.audioEpoch++
-		s.audioFrames = make(chan *capture.AudioFrame, 5)
-		go receiveAudio(audio, s.audioFrames, s.audioEpoch, s.sessionPackets)
+	owner.mu.Lock()
+	defer owner.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	s.control = control
-	s.vr = vr
-	s.fps = fps
-	s.setSize(w, h)
-	s.running = true
+	// Disarm cancellation before the deferred cancel; ownership moves to owner.
+	if !stopVideo() {
+		return ctx.Err()
+	}
+	owner.adbPath, owner.scid, owner.port = s.adbPath, s.scid, s.port
+	owner.forwardSerial = s.opts.Serial
+	owner.server, owner.serverDone = server, done
+	owner.video, owner.audio, owner.control, owner.vr = video, audio, control, vr
+	owner.sessionPackets, owner.scroll16 = s.sessionPackets, s.scroll16
+	owner.audioFrames = nil
+	if audio != nil {
+		owner.audioEpoch++
+		owner.audioFrames = make(chan *capture.AudioFrame, 5)
+		go receiveAudio(audio, owner.audioFrames, owner.audioEpoch, s.sessionPackets)
+	}
+	owner.fps = fps
+	owner.setSize(w, h)
+	owner.running = true
 	logging.Infof("scrcpy: connected to device (%dx%d)", w, h)
 	return nil
 }
@@ -249,36 +305,37 @@ func (s *Session) Start(maxSize, fps int) error {
 // Stop tears down the session: sockets, server process, and adb forward.
 func (s *Session) Stop() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.running {
-		return
+	s.stopping++
+	defer func() { s.mu.Lock(); s.stopping--; s.mu.Unlock() }()
+	if s.startCancel != nil {
+		s.startCancel()
 	}
+	connections := []net.Conn{s.audio, s.control, s.video}
+	s.mu.Unlock()
+	for _, conn := range connections {
+		if conn != nil {
+			conn.Close()
+		}
+	}
+	s.life.Lock()
+	defer s.life.Unlock()
+	s.mu.Lock()
+	retired := &Session{opts: Options{Serial: s.forwardSerial}, adbPath: s.adbPath,
+		scid: s.scid, port: s.port, server: s.server, serverDone: s.serverDone,
+		video: s.video, audio: s.audio, control: s.control, command: s.command, cleanupTimeout: s.cleanupTimeout}
 	s.running = false
-	if s.audio != nil {
-		s.audio.Close()
-		s.audio = nil
-	}
-	s.audioFrames = nil
-	if s.control != nil {
-		s.control.Close()
-		s.control = nil
-	}
-	if s.video != nil {
-		s.video.Close()
-		s.video = nil
-	}
-	s.vr = nil
-	if s.server != nil && s.server.Process != nil {
-		s.server.Process.Kill()
-	}
-	s.server = nil
-	s.removeForward(s.port)
-	s.port = 0
+	s.video, s.audio, s.control, s.vr = nil, nil, nil, nil
+	s.audioFrames, s.server, s.serverDone = nil, nil, nil
+	s.scid, s.port = "", 0
+	s.mu.Unlock()
 
 	s.inMu.Lock()
 	s.pressed = make(map[uint8]bool)
 	s.buttons = 0
 	s.inMu.Unlock()
+	if err := retired.cleanup(); err != nil {
+		logging.Infof("scrcpy: cleanup: %v", err)
+	}
 	logging.Infof("scrcpy: session stopped")
 }
 
@@ -362,41 +419,52 @@ func (s *Session) ReadPacket() (data []byte, config bool, err error) {
 
 // adbCmd builds an adb command targeting the configured device serial.
 func (s *Session) adbCmd(args ...string) *exec.Cmd {
+	return s.commandFor(s.startContext, args...)
+}
+
+func (s *Session) commandFor(ctx context.Context, args ...string) *exec.Cmd {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if s.opts.Serial != "" {
 		args = append([]string{"-s", s.opts.Serial}, args...)
 	}
-	return exec.Command(s.adbPath, args...)
-}
-
-func (s *Session) removeForward(port int) {
-	if port <= 0 {
-		return
+	factory := s.command
+	if factory == nil {
+		factory = exec.CommandContext
 	}
-	s.adbCmd("forward", "--remove", fmt.Sprintf("tcp:%d", port)).Run()
+	cmd := factory(ctx, s.adbPath, args...)
+	cmd.WaitDelay = 500 * time.Millisecond
+	return cmd
 }
 
-// connectVideo dials the forwarded port until the server's dummy byte arrives.
-// With a forward tunnel the local TCP connect succeeds even before the server
-// is listening on the device, so only a successful 1-byte read confirms the
-// video socket is live.
-func connectVideo(port int, timeout time.Duration) (net.Conn, error) {
+func connectVideoContext(parent context.Context, port int, timeout time.Duration) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
 	deadline := time.Now().Add(timeout)
 	for {
-		conn, err := net.DialTimeout("tcp", addr, time.Second)
+		conn, err := (&net.Dialer{Timeout: time.Second}).DialContext(ctx, "tcp", addr)
 		if err == nil {
+			stop := context.AfterFunc(ctx, func() { conn.Close() })
 			conn.SetReadDeadline(time.Now().Add(time.Second))
 			var b [1]byte
 			if _, err = io.ReadFull(conn, b[:]); err == nil {
+				stop()
 				conn.SetReadDeadline(time.Time{})
 				return conn, nil
 			}
+			stop()
 			conn.Close()
 		}
 		if time.Now().After(deadline) {
 			return nil, fmt.Errorf("scrcpy: server did not come up within %s (last error: %v)", timeout, err)
 		}
-		time.Sleep(100 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
 }
 
@@ -445,30 +513,22 @@ func randomSCID() string {
 	return fmt.Sprintf("%08x", rand.Int31())
 }
 
-// logCmdOutput forwards the command's stdout/stderr lines to the log with a
-// tag, and reaps the process when the streams end. Must be called before Start.
-func logCmdOutput(cmd *exec.Cmd, tag string) {
-	stdout, err1 := cmd.StdoutPipe()
-	stderr, err2 := cmd.StderrPipe()
-	if err1 != nil || err2 != nil {
-		return
+type commandLog string
+
+func (tag commandLog) Write(p []byte) (int, error) {
+	if line := strings.TrimSpace(string(p)); line != "" {
+		logging.Infof("%s: %s", tag, line)
 	}
-	var wg sync.WaitGroup
-	scan := func(r io.Reader) {
-		defer wg.Done()
-		sc := bufio.NewScanner(r)
-		for sc.Scan() {
-			line := strings.TrimSpace(sc.Text())
-			if line != "" {
-				logging.Infof("%s: %s", tag, line)
-			}
-		}
+	return len(p), nil
+}
+
+// Start before Wait, and reap this exact child even when output pipes fail.
+func startLoggedCommand(cmd *exec.Cmd, tag string) (<-chan error, error) {
+	cmd.Stdout, cmd.Stderr = commandLog(tag), commandLog(tag)
+	if err := cmd.Start(); err != nil {
+		return nil, err
 	}
-	wg.Add(2)
-	go scan(stdout)
-	go scan(stderr)
-	go func() {
-		wg.Wait()
-		cmd.Wait()
-	}()
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait(); close(done) }()
+	return done, nil
 }

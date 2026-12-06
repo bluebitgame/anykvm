@@ -6,6 +6,7 @@ package wsmedia
 //
 //	0x00 metadata (JSON: {"w":int,"h":int,"rotation":0|90|180|270,"sampleRate":int,"channels":int,"bufferH264":bool})
 //	     Initial metadata includes mouseMode (absolute/relative) and videoBufferFrames (1..8, default 1).
+//	     autoShortcutMapping reports whether this connection maps Apple Command chords.
 //	     Later metadata may omit it to preserve the connection's queue capacity.
 //	     This listener setting supersedes the legacy bufferH264 source hint.
 //	     audioAvailable reports successful audio delivery and source shutdown.
@@ -47,6 +48,7 @@ const (
 	msgH264         = 0x10
 	msgHEVC         = 0x11
 	msgAV1          = 0x12
+	msgRemoteFX     = 0x13 // [u64 LE stream epoch][u64 LE server send Unix microseconds][RDPGFX commands]
 	// client->server
 	msgInputKeyboard      = 0x80
 	msgInputMouse         = 0x81

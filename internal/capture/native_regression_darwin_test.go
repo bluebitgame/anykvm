@@ -19,9 +19,13 @@ func TestNativeCaptureRegression(t *testing.T) {
 		sources         []string
 		outputDirectory bool
 	}{
+		{name: "clipboard_rich"},
+		{name: "audio_ready"},
+		{name: "capture_ready"},
 		{name: "cursor_geometry"},
 		{name: "cursor_seed"},
 		{name: "screen_geometry"},
+		{name: "screen_stop"},
 		{name: "screen_encode_queue", hardware: true, outputDirectory: true},
 		{name: "videotoolbox_h264_compat", hardware: true},
 		{name: "capture_buffer_codec", hardware: true, sources: []string{

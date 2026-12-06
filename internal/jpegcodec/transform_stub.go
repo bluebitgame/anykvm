@@ -1,4 +1,4 @@
-//go:build ffmpeg || !cgo || (!linux && !windows && !darwin)
+//go:build (ffmpeg || ((!linux && !windows) && !darwin))
 
 package jpegcodec
 

@@ -41,7 +41,7 @@ func TestStartVideoAudioControl(t *testing.T) {
 			port := listener.Addr().(*net.TCPAddr).Port
 			dir := t.TempDir()
 			adb := filepath.Join(dir, "adb")
-			script := fmt.Sprintf("#!/bin/sh\ncase \"$1\" in\npush) exit 0;;\nforward) if [ \"$2\" != \"--remove\" ]; then echo %d; fi;;\nshell) exec /bin/sleep 60;;\nesac\n", port)
+			script := fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = '-s' ]; then shift 2; fi\ncase \"$1\" in\nget-serialno) echo fixture-device;;\npush) exit 0;;\nforward) case \"$2\" in\n--list) cat \"$0.mapping\";;\n--remove) : > \"$0.mapping\";;\n*) echo \"fixture-device tcp:%d $3\" > \"$0.mapping\"; echo %d;;\nesac;;\nshell) exec /bin/sleep 60;;\nesac\n", port, port)
 			if err := os.WriteFile(adb, []byte(script), 0755); err != nil {
 				t.Fatal(err)
 			}

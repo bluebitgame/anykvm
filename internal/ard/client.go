@@ -21,6 +21,7 @@ const maxSinglePicturePixels = 8912896
 var ErrUnsupported = errors.New("ARD capability unsupported")
 
 type Client struct {
+	capture.SourceCredentialsStore
 	address string
 	opts    Options
 	life    sync.Mutex // serializes open, close and input against session replacement
@@ -94,7 +95,10 @@ func (c *Client) OpenWithFormat(w, h, fps int) error {
 	if c.opts.DisplayMode == "private" {
 		return fmt.Errorf("%w: private display mode is not implemented", ErrUnsupported)
 	}
-	password, err := c.opts.credentials()
+	opts := c.opts
+	auth := c.SourceCredentials(capture.SourceCredentials{Username: opts.Username, Password: opts.Password, PasswordEnv: opts.PasswordEnv})
+	opts.Username, opts.Password, opts.PasswordEnv = auth.Username, auth.Password, auth.PasswordEnv
+	password, err := opts.credentials()
 	if err != nil {
 		return err
 	}
@@ -105,22 +109,22 @@ func (c *Client) OpenWithFormat(w, h, fps int) error {
 		}
 		standard = true
 	}
-	err = c.openSession(password, standard, w, h, fps)
+	err = c.openSession(opts.Username, password, standard, w, h, fps)
 	if !standard && errors.Is(err, ErrUnsupported) && c.opts.Fallback == "vnc" {
 		logging.Infof("ard: High Performance unavailable (%v); using configured VNC fallback", err)
-		err = c.openSession(password, true, w, h, fps)
+		err = c.openSession(opts.Username, password, true, w, h, fps)
 	}
 	return err
 }
 func (c *Client) current() *session { c.mu.Lock(); defer c.mu.Unlock(); return c.s }
-func (c *Client) openSession(password string, standard bool, w, h, fps int) error {
+func (c *Client) openSession(username, password string, standard bool, w, h, fps int) error {
 	conn, err := net.DialTimeout("tcp", c.address, c.opts.Timeout)
 	if err != nil {
 		return fmt.Errorf("ard: connect: %w", err)
 	}
 	s := &session{conn: conn, reader: conn, standard: standard, fps: fps, frames: make(chan *capture.Frame, 2), done: make(chan struct{}), ready: make(chan struct{}), pressed: make(map[uint8]uint32), udp: make(map[int]*net.UDPConn), datagrams: make(chan []byte, 256)}
 	conn.SetDeadline(time.Now().Add(c.opts.Timeout))
-	if err = s.handshake(c.opts.Username, password); err != nil {
+	if err = s.handshake(username, password); err != nil {
 		s.stop(err)
 		return err
 	}

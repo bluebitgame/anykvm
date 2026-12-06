@@ -1,4 +1,4 @@
-//go:build !cgo || (!darwin && !windows) || (windows && ffmpeg)
+//go:build ((!darwin && !windows) || (windows && ffmpeg))
 
 package videoenc
 

@@ -29,6 +29,8 @@ func (e *avEncoder) EncodePixels(data []byte, w, h int, pixfmt string, idr bool)
 func (e *avEncoder) Close()       { e.session.Close() }
 func (e *avEncoder) Name() string { return e.name }
 
+func (e *avEncoder) desktopSoftwareEncoder() bool { return e.name == "libx264" }
+
 func (e *avEncoder) EncodePixelsOwned(data []byte, w, h int, pixfmt string, idr bool) (*framebuf.Buffer, error) {
 	return e.session.EncodeOwned(data, w, h, pixfmt, idr)
 }

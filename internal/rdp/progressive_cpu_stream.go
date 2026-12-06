@@ -61,24 +61,30 @@ func (c *cpuPreparedCompute) submitNativeInput(s *gpuconv.Surface, pixels []byte
 		}
 	}
 	force = force || mode != c.streamMode
+	if pixels == nil && mode == 1 {
+		format = c.streamFormat
+	}
 	if c.nativePreprocessor != nil {
-		if mode == 3 {
+		if mode == 3 || (mode == 1 && format == progressiveBGRA) {
+			force = force || !c.nativeGPUInput
 			var result progressiveCPUStreamFrame
 			var err error
 			if native, ok := c.nativePreprocessor.(progressiveNativeDamageStream); ok && len(damage) > 0 {
-				result, err = native.SubmitDamage(s, nil, nil, format, w, h, quality, budget, force, damage[0])
+				result, err = native.SubmitDamage(s, pixels, owner, format, w, h, quality, budget, force, damage[0])
 			} else {
-				result, err = c.nativePreprocessor.Submit(s, nil, nil, format, w, h, quality, budget, force, nil)
+				result, err = c.nativePreprocessor.Submit(s, pixels, owner, format, w, h, quality, budget, force, nil)
 			}
 			if err == nil {
-				c.streamMode = 3
-				c.surface = true
+				c.streamMode, c.streamFormat = mode, format
+				c.surface = mode == 3
+				c.nativeGPUInput = true
 			}
 			return result, err
 		}
 		// Native GPU preprocessing must hand its earlier captures to the C CPU
 		// queue before an independent raw source changes that queue's input mode.
 		c.nativePreprocessor.Sync()
+		c.nativeGPUInput = false
 	}
 	if mode == 0 {
 		return nil, fmt.Errorf("native stream has no baseline")
@@ -120,7 +126,25 @@ func (c *cpuPreparedCompute) submitNativeInput(s *gpuconv.Surface, pixels []byte
 		}
 		return frame, err
 	}
+	var copyMoves []gpuconv.SurfaceMove
 	options := gpuconv.FramePreparationOptions{FirstQuality: gpuconv.ProgressiveQuality(quality), RefinementBudget: budget}
+	if s != nil && len(damage) > 0 && damage[0] != nil {
+		copy := c.damageState.Copy(damage[0], damage[0].SourceWidth, damage[0].SourceHeight, force)
+		if copy != nil {
+			d := *damage[0]
+			d.Copy = copy
+			sw, sh := d.SourceWidth, d.SourceHeight
+			if s.Rotation == 90 || s.Rotation == 270 {
+				sw, sh = sh, sw
+			}
+			mapped := jpegcodec.MapDesktopCopy(&d, w, h, s.Rotation, fittedFrameRect(sw, sh, w, h, false))
+			if mapped != nil {
+				copyMoves = []gpuconv.SurfaceMove{{SourceX: mapped.Source.Min.X, SourceY: mapped.Source.Min.Y, DestinationX: mapped.Destination.Min.X, DestinationY: mapped.Destination.Min.Y, Width: mapped.Source.Dx(), Height: mapped.Source.Dy()}}
+			}
+		}
+		options.DirtyRectangles, options.FilterRectangles = c.damageState.CandidateRectangles(damage[0], w, h, s.Rotation)
+		options.TrustedCopies = trustedTileCopies(c.damageState, damage[0], w, h, s.Rotation, force)
+	}
 	var prepare func() (gpuconv.PreparedFrame, error)
 	if mode == 3 {
 		if c.analyzer == nil {
@@ -128,9 +152,12 @@ func (c *cpuPreparedCompute) submitNativeInput(s *gpuconv.Surface, pixels []byte
 		}
 		// Copies require a separate surface dependency graph. Comparing the
 		// destination normally is always correct and keeps this C stream self-contained.
-		source, err := c.analyzer.Submit(s, w, h, force, nil, options)
+		source, err := c.analyzer.Submit(s, w, h, force, copyMoves, options)
 		if err != nil {
 			return nil, err
+		}
+		if len(damage) > 0 {
+			c.damageState.Commit(damage[0])
 		}
 		prepare = source.Wait
 
@@ -152,7 +179,7 @@ func (c *cpuPreparedCompute) submitNativeInput(s *gpuconv.Surface, pixels []byte
 
 func (c *client) submitNativePlanned(e *progressiveEncoder, q *progressiveFlights, compute *cpuPreparedCompute, s *gpuconv.Surface, pixels []byte, owner *framebuf.Buffer, format progressivePixelFormat, w, h int, force bool, stamp time.Time, complete func(progressivePlannedFrame, *progressiveFrameWriter), damage ...*jpegcodec.DesktopDamage) (*progressiveFrameWriter, error) {
 	g := e.asyncGPU()
-	budget, quality := c.plannedRefinementBudget(e, w, h, s == nil && pixels == nil), 50
+	budget, quality := c.plannedRefinementBudget(e, w, h, s == nil && pixels == nil), e.firstQuality()
 	if c.captureRefinementBlocked(0) {
 		budget = 0
 	}
@@ -256,6 +283,11 @@ func (c *client) submitNativeOutput(e *progressiveEncoder, q *progressiveFlights
 		}
 		if err == nil {
 			g.frameContext = context
+			if timed, ok := result.(interface {
+				completePlan(*progressivePlannedFrame)
+			}); ok {
+				timed.completePlan(&planned)
+			}
 		}
 		return err
 	}, func() {

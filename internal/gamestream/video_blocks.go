@@ -9,7 +9,7 @@ import (
 // Send each complete FEC block immediately; overlap its UDP writes with packing
 // the next block. A block needs all its data shards for parity, but later blocks
 // of the picture are independent. Only one send plus one prepared block exists.
-func (v *videoPacketizer) sendBlocks(ctx context.Context, conn *net.UDPConn, peer *net.UDPAddr, au []byte, key bool, timestamp uint32, size, minFEC int) (result error) {
+func (v *videoPacketizer) sendBlocks(ctx context.Context, conn mediaSocket, peer *net.UDPAddr, au []byte, key bool, timestamp uint32, size, minFEC int) (result error) {
 	var sending videopipe.Flight[struct{}]
 	defer func() {
 		if err := sending.Close(); result == nil {

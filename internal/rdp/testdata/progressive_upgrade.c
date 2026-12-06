@@ -2,8 +2,18 @@
 #include "../progressive_native.c"
 #include "../progressive_avx2.c"
 #include "../progressive_avx512.c"
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 int main(void) {
+#ifdef _WIN32
+    // Coefficients and entropy payloads are binary; text-mode pipes translate
+    // CR/LF and treat 0x1a as EOF on the Windows CRT.
+    if (_setmode(_fileno(stdin), _O_BINARY) == -1 ||
+        _setmode(_fileno(stdout), _O_BINARY) == -1) return 6;
+#endif
     char error[256];
     rfx_encoder *e = bk_rfx_open(error,sizeof(error));
     if (!e) return 1;

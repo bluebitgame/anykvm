@@ -5,7 +5,9 @@ package capture
 func Failed(err error) Device { return &failedDevice{err: err} }
 
 // Invalid remote configuration must never turn into local device discovery.
-type failedDevice struct{ err error }
+type failedDevice struct {
+	err error
+}
 
 func (d *failedDevice) Open() error                        { return d.err }
 func (d *failedDevice) OpenWithFormat(int, int, int) error { return d.err }

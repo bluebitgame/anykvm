@@ -1,6 +1,32 @@
 // GPU half of the frame analyzer. Backends provide bindings and entry-point
 // declarations; codec adapters consume actions without reimplementing policy.
 BK_FRAME_SHADER(POLICY,
+#ifndef BK_FRAME_TRUSTED
+#define BK_FRAME_TRUSTED(i) false
+#endif
+#ifndef BK_FRAME_FIRST_AUX
+#define BK_FRAME_FIRST_AUX(comparison) 0u
+#endif
+#ifndef BK_FRAME_NONFILL_COLOR
+#define BK_FRAME_NONFILL_COLOR(value) BK_COMPARE_PACK_COLOR(value)
+#endif
+#ifndef BK_FRAME_RECT_DAMAGE
+#define BK_FRAME_RECT_DAMAGE false
+#define BK_FRAME_RECT_WORD(i) 0u
+#endif
+#ifndef BK_FRAME_DIRTY_PARAMS
+#define BK_FRAME_DIRTY_PARAMS
+#define BK_FRAME_DIRTY_ARGS
+#endif
+bool frameDirty(uint tile,uint columns BK_FRAME_DIRTY_PARAMS) {
+ if(!BK_FRAME_RECT_DAMAGE)return true;
+ uint x=tile%columns*64,y=tile/columns*64;
+ for(uint r=0;r<BK_FRAME_RECT_WORD(0);r++) {
+  uint at=1+r*4;
+  if(x<BK_FRAME_RECT_WORD(at+2)&&y<BK_FRAME_RECT_WORD(at+3)&&x+64>BK_FRAME_RECT_WORD(at)&&y+64>BK_FRAME_RECT_WORD(at+1))return true;
+ }
+ return false;
+}
 BK_FRAME_CONSTANT uint TileNone=0,TileSolidFill=1,TileCopy=2,TileFirst=3,TileUpgrade=4;
 BK_FRAME_CONSTANT uint TileSelected=0x80000000u;
 BK_FRAME_CONSTANT uint CopySourceIncomplete=0x01000000u,CopyPixelsDiffer=0x02000000u;
@@ -14,26 +40,45 @@ uint frameDecision(uint comparison,bool moved,uint quality,uint first) {
 BK_FRAME_SHADER(ANALYZE,
     uint columns=(BK_COMPARE_WIDTH+63)/64,tile=group.y*columns+group.x;
     uint n=columns*((BK_COMPARE_HEIGHT+63)/64),sx=0xffffffff,sy=0;
+    bool copyIncomplete=false;
     if(BK_FRAME_HAS_DAMAGE&&BK_COMPARE_FORCE==0){tile=BK_FRAME_DAMAGE_TILE(group.x);group.x=tile%columns;group.y=tile/columns;}
 
+#if !BK_FRAME_RECTANGLE && !BK_FRAME_FULLSCREEN
+    if(!frameDirty(tile,columns BK_FRAME_DIRTY_ARGS)) {
+        if(lane==0){BK_FRAME_PLAN[tile]=tileRefinement(BK_FRAME_QUALITY(tile));BK_FRAME_PLAN[n+3+tile]=0;}
+        return;
+    }
+
+#endif
+    if(BK_FRAME_TRUSTED(tile)) {
+        // Materialized baselines still retain this capture's current pixels.
+        // Retained-texture adapters make STORE a no-op and eliminate the loop.
+        for(uint i=lane;i<4096;i+=BK_COMPARE_THREADS){uint x=group.x*64+i%64,y=group.y*64+i/64;
+            if(x<BK_COMPARE_WIDTH&&y<BK_COMPARE_HEIGHT){BK_COMPARE_COLOR_TYPE pixel=BK_COMPARE_PIXEL(x,y);BK_COMPARE_STORE((y*BK_COMPARE_WIDTH+x)*4,pixel);}}
+        if(lane==0){BK_FRAME_PLAN[tile]=TileCopy;BK_FRAME_PLAN[n+3+tile]=0x08000000u;
+            if(tile==0){BK_FRAME_PLAN[n]=0;BK_FRAME_PLAN[n+1]=0;BK_FRAME_PLAN[n+2]=budget;}}
+        return;
+    }
     if(BK_FRAME_HAS_MOVES&&BK_COMPARE_FORCE==0) {
         sx=BK_FRAME_SOURCE_X(tile);sy=BK_FRAME_SOURCE_Y(tile);
         if(sx!=0xffffffff) {
             bool complete=true;
             for(uint y=sy/64;y<(sy+127)/64;y++)for(uint x=sx/64;x<(sx+127)/64;x++)
                 complete=complete&&BK_FRAME_QUALITY(y*columns+x)==100;
-            if(!complete)sx=0xffffffff;
+            if(!complete){sx=0xffffffff;copyIncomplete=true;}
         }
     }
     ANYKVM_COMPARE_BODY
     if(lane==0) {
+        if(copyIncomplete)comparison|=1;
         uint decision=frameDecision(comparison,sx!=0xffffffff,BK_FRAME_QUALITY(tile),first);
-        uint wireColor=BK_COMPARE_PACK_COLOR(color);
+        uint wireColor=(decision&255)==TileSolidFill?BK_COMPARE_PACK_COLOR(color):BK_FRAME_NONFILL_COLOR(color);
         // Non-fill payloads may carry diagnostics; they never supply wire colors.
         if(BK_FRAME_HAS_MOVES&&BK_COMPARE_FORCE==0) {
             if((decision&255)==TileFirst&&BK_FRAME_SOURCE_X(tile)!=0xffffffff)
                 wireColor=sx==0xffffffff?CopySourceIncomplete:CopyPixelsDiffer;
         }
+        if((decision&255)==TileFirst)wireColor|=BK_FRAME_FIRST_AUX(comparison);
         BK_FRAME_PLAN[n+3+tile]=wireColor;
         BK_FRAME_PLAN[tile]=decision;
         if(tile==0){BK_FRAME_PLAN[n]=0;BK_FRAME_PLAN[n+1]=0;BK_FRAME_PLAN[n+2]=budget;}
@@ -42,6 +87,7 @@ BK_FRAME_SHADER(ANALYZE,
 BK_FRAME_SHADER(IDLE,
     if(i>=n)return;
     BK_FRAME_PLAN[i]=tileRefinement(BK_FRAME_QUALITY(i));BK_FRAME_PLAN[n+3+i]=0;
+    if(BK_FRAME_TRUSTED(i)&&frameDirty(i,(BK_COMPARE_WIDTH+63)/64 BK_FRAME_DIRTY_ARGS)){BK_FRAME_PLAN[i]=TileCopy;BK_FRAME_PLAN[n+3+i]=0x08000000u;}
     if(i==0){BK_FRAME_PLAN[n]=0;BK_FRAME_PLAN[n+1]=0;BK_FRAME_PLAN[n+2]=budget;}
 )
 BK_FRAME_SHADER(COLLECT,

@@ -183,7 +183,7 @@ func (p *parallelProgressive) encodePass(pixels []byte, w, h int, rects []bitmap
 			format: format, bits: bits, upgrade: upgrade, cache: cache, result: &results[i], completed: &completed}
 	}
 	// Drain every job before returning, including on failure. The caller may
-	// then replace/release input and caches, retry in Go, resize, or close safely.
+	// then replace/release input and caches, resize, or close safely.
 	completed.Wait()
 	size := 0
 	for _, result := range results {

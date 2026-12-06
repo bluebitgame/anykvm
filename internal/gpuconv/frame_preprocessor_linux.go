@@ -72,6 +72,24 @@ func NativeFrameSPIRV() [][]byte {
 	return [][]byte{frameSurfaceSPV, frameExportSPV, frameNV12PlanSPV, frameNV12IdleSPV, frameNV12SelectSPV, frameNV12ExportSPV, framePlanarExportSPV}
 }
 
+//go:embed shaders/frame_surface_exportICT8Tiles.spv
+var frameICT8ExportSPV []byte
+
+func NativeICT8ExportSPIRV() []byte { return frameICT8ExportSPV }
+
+//go:embed shaders/frame_surface_retained_framePlan.spv
+var frameRetainedPlanSPV []byte
+
+//go:embed shaders/frame_surface_retained_exportTiles.spv
+var frameRetainedExportSPV []byte
+
+//go:embed shaders/frame_surface_retained_exportICT8Tiles.spv
+var frameRetainedICT8SPV []byte
+
+func NativeRetainedFrameSPIRV() [][]byte {
+	return [][]byte{frameRetainedPlanSPV, frameRetainedExportSPV, frameRetainedICT8SPV}
+}
+
 //go:embed shaders/frame_surface_float_main.spv
 var nativeFloatSurfaceSPV []byte
 

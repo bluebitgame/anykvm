@@ -19,16 +19,20 @@ static NSString *offerMarker(uint64_t offer) {
 @property BOOL failed;
 @property NSUInteger readers;
 @property NSTimeInterval lastAccess;
+@property BOOL retired;
+@property (retain) NSLock *materialization;
 @end
 @implementation BKDeferredClipboardLease
+- (id)init {
+    if ((self = [super init])) { _lockFD = -1; _materialization = [NSLock new]; }
+    return self;
+}
 - (void)dealloc {
-    if (_directory) {
-        NSError *error = nil;
-        if ([[NSFileManager defaultManager] removeItemAtPath:_directory error:&error])
-            NSLog(@"clipboard: removed temporary directory %@", _directory);
-        else NSLog(@"clipboard: temporary cleanup %@: %@", _directory, error);
-    }
+    // Go owns immutable parent/name/identity records. Never follow a presenter's
+    // current URL or recursively delete a directory by pathname.
+    if (_offer) bk_clipboard_cleanup_files(_offer);
     if (_lockFD >= 0) close(_lockFD);
+    [_materialization release];
     [_directory release];
     [super dealloc];
 }
@@ -41,17 +45,27 @@ static NSString *offerMarker(uint64_t offer) {
 @end
 @implementation BKDeferredFilePresenter
 - (NSError *)ensureContent {
-    @synchronized(self.lease) {
-        self.lease.lastAccess = NSDate.date.timeIntervalSince1970;
-        if (!self.lease.ready && !self.lease.failed) {
-            self.lease.ready = bk_clipboard_materialize(self.lease.offer) == 1;
-            self.lease.failed = !self.lease.ready;
-        }
-        if (self.lease.failed)
-            return [NSError errorWithDomain:@"AnyKVMClipboard" code:1
-                userInfo:@{NSLocalizedDescriptionKey: @"The remote clipboard file could not be downloaded."}];
-        return nil;
+    BKDeferredClipboardLease *lease = [self.lease retain];
+    [lease.materialization lock];
+    BOOL download;
+    @synchronized(lease) {
+        lease.lastAccess = NSDate.date.timeIntervalSince1970;
+        download = !lease.ready && !lease.failed && !lease.retired;
     }
+    // Only readers serialize here. Retirement never takes this lock.
+    if (download) {
+        BOOL ready = bk_clipboard_materialize(lease.offer) == 1;
+        @synchronized(lease) {
+            lease.ready = ready && !lease.retired;
+            lease.failed = !lease.ready;
+        }
+    }
+    BOOL ready;
+    @synchronized(lease) { ready = lease.ready; }
+    [lease.materialization unlock];
+    [lease release];
+    return ready ? nil : [NSError errorWithDomain:@"AnyKVMClipboard" code:1
+        userInfo:@{NSLocalizedDescriptionKey: @"The remote clipboard file could not be downloaded."}];
 }
 - (void)savePresentedItemChangesWithCompletionHandler:(void (^)(NSError *))completion {
     completion([self ensureContent]);
@@ -63,7 +77,7 @@ static NSString *offerMarker(uint64_t offer) {
     if (error) {
         // This handshake cannot return an error. Make the source unavailable
         // before releasing Finder rather than letting it copy partial content.
-        [[NSFileManager defaultManager] removeItemAtURL:self.presentedItemURL error:NULL];
+        bk_clipboard_fail_files(lease.offer);
     }
     // Capturing the lease keeps files (and their lifetime lock) alive until the
     // consumer finishes, including after clipboard replacement or disconnect.
@@ -211,6 +225,7 @@ void bk_clipboard_retire_files(uint64_t offer) {
     if (presenters.count) {
         BKDeferredClipboardLease *lease = [(BKDeferredFilePresenter *)presenters[0] lease];
         @synchronized(lease) {
+            lease.retired = YES;
             complete = lease.ready;
             lease.lastAccess = NSDate.date.timeIntervalSince1970;
         }

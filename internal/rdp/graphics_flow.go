@@ -42,10 +42,26 @@ type graphicsFlowControl struct {
 	batchCount, singleBatches          int
 	windowLimit, windowCandidate       int
 	windowCandidateAt                  time.Time
+	networkJitter                      time.Duration // independently measured by the network detector
+	networkUpdated                     time.Time
 }
 
 func (f *graphicsFlowControl) reset() {
-	*f = graphicsFlowControl{interval: f.interval}
+	*f = graphicsFlowControl{interval: f.interval, networkJitter: f.networkJitter, networkUpdated: f.networkUpdated}
+}
+
+func (f *graphicsFlowControl) transportJitter(now time.Time) time.Duration {
+	if f.networkUpdated.IsZero() || now.Sub(f.networkUpdated) > 15*time.Second {
+		return 0
+	}
+	return f.networkJitter
+}
+
+func (f *graphicsFlowControl) observeNetworkRTT(base, average, latest, variation uint32, now time.Time) {
+	current := max(average, latest)
+	spread := time.Duration(current-min(base, current)) * time.Millisecond
+	f.networkJitter = min(250*time.Millisecond, spread+2*time.Duration(variation)*time.Millisecond)
+	f.networkUpdated = now
 }
 
 func (f *graphicsFlowControl) period() time.Duration {
@@ -96,8 +112,10 @@ func (f *graphicsFlowControl) window(now time.Time) int {
 	// A burst may acknowledge frames already decoded/rendered long ago. Account
 	// for that reporting cadence separately from the decoder queue allowance.
 	margin = max(margin, min(f.batchDelay, 250*time.Millisecond))
+	transport := f.transportJitter(now)
+	margin += transport
 	window := graphicsFlightFrames(f.baseline+margin, period)
-	ceiling := graphicsFlightFrames(f.baseline+f.queueBudget()+min(f.batchDelay, 250*time.Millisecond), period)
+	ceiling := graphicsFlightFrames(f.baseline+f.queueBudget()+min(f.batchDelay, 250*time.Millisecond)+transport, period)
 	window = max(graphicsFrameWindowMin, min(window, ceiling, graphicsFrameWindowMax))
 	if now.Before(f.recoverUntil) || f.queueDepth >= graphicsByteBudget {
 		// A slow decoder cannot be distinguished from a growing network queue
@@ -154,10 +172,14 @@ func (f *graphicsFlowControl) ack(sample time.Duration, probe bool, now time.Tim
 		f.variation += (difference - f.variation) / 4
 		f.rtt += (sample - f.rtt) / 8
 	}
-	if f.rtt > f.baseline+f.queueBudget() || f.queueFull() {
+	// ACK RTT includes transport jitter as well as decoder queueing. A WAN
+	// delay spread must not turn our window-limited ACK rate into a permanent
+	// decoder-capacity estimate. Keep explicit queue feedback authoritative.
+	pressureBudget := f.queueBudget() + f.transportJitter(now)
+	if f.rtt > f.baseline+pressureBudget || f.queueFull() {
 		f.learnService = true
 	}
-	if f.rtt > f.baseline+f.queueBudget()+f.batchDelay || f.queueFull() {
+	if f.rtt > f.baseline+pressureBudget+f.batchDelay || f.queueFull() {
 		f.learnService = true
 		f.pressure++
 		if f.pressure >= 3 {
@@ -253,7 +275,7 @@ func (f *graphicsFlowControl) updateACKRate(now time.Time) {
 				} else {
 					f.servicePeriod += (period - f.servicePeriod) / 4
 				}
-				if !now.Before(f.recoverUntil) && !f.queueFull() && f.rtt <= f.baseline+f.queueBudget()/2 {
+				if !now.Before(f.recoverUntil) && !f.queueFull() && f.rtt <= f.baseline+f.queueBudget()/2+f.transportJitter(now) {
 					// Probe available capacity when queues have drained. Otherwise
 					// the throughput of our own reduced window becomes a permanent
 					// rate cap even after the client/network has recovered.
@@ -342,7 +364,7 @@ func (c *client) graphicsWindowFullExcept(now time.Time, refinement bool, reserv
 		}
 		bytes += pending.bytes
 		if c.graphicsFlow.baseline > 0 && !pending.ready.IsZero() &&
-			now.Sub(pending.ready) > c.graphicsFlow.baseline+2*c.graphicsFlow.queueBudget()+min(c.graphicsFlow.batchDelay, 250*time.Millisecond) {
+			now.Sub(pending.ready) > c.graphicsFlow.baseline+2*c.graphicsFlow.queueBudget()+min(c.graphicsFlow.batchDelay, 250*time.Millisecond)+c.graphicsFlow.transportJitter(now) {
 			return true
 		}
 	}
@@ -367,9 +389,9 @@ func (c *client) graphicsFlowStatus() string {
 	for _, pending := range c.pendingFrames {
 		bytes += pending.bytes
 	}
-	return fmt.Sprintf("pending=%d/%d pending_kib=%d ack_rtt_ms=%.1f ack_base_ms=%.1f ack_jitter_ms=%.1f ack_batch_ms=%.1f flow_fps=%.1f client_queue_kib=%d ack_suspended=%t last_ack=%d",
+	return fmt.Sprintf("pending=%d/%d pending_kib=%d ack_rtt_ms=%.1f ack_base_ms=%.1f ack_jitter_ms=%.1f ack_batch_ms=%.1f flow_fps=%.1f client_queue_kib=%d ack_suspended=%t last_ack=%d net_jitter_ms=%.1f",
 		len(c.pendingFrames), c.graphicsFlow.window(time.Now()), bytes/1024,
 		float64(c.graphicsFlow.rtt)/float64(time.Millisecond), float64(c.graphicsFlow.baseline)/float64(time.Millisecond),
 		float64(c.graphicsFlow.variation)/float64(time.Millisecond), float64(c.graphicsFlow.batchDelay)/float64(time.Millisecond), float64(time.Second)/float64(c.graphicsFlow.period()),
-		c.graphicsFlow.queueDepth/1024, c.suspendAck, c.acknowledged)
+		c.graphicsFlow.queueDepth/1024, c.suspendAck, c.acknowledged, float64(c.graphicsFlow.transportJitter(time.Now()))/float64(time.Millisecond))
 }

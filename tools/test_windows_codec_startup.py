@@ -39,7 +39,7 @@ typedef int ID3D11DeviceContext, ID3D10Multithread;
 typedef struct { unsigned LowPart; int HighPart; } LUID;
 typedef struct { unsigned VendorId,DeviceId,Flags; LUID AdapterLuid; } DXGI_ADAPTER_DESC1;
 typedef struct { int adapter_set; uint64_t luid; } bk_vendor_options;
-typedef struct { ID3D11Device *device; ID3D11DeviceContext *context; } bk_win_capture;
+typedef struct { ID3D11Device *device; ID3D11DeviceContext *context; int use_wgc; } bk_win_capture;
 #define S_OK 0
 #define E_FAIL (-1)
 #define DXGI_ERROR_NOT_FOUND (-2)
@@ -89,6 +89,10 @@ static HRESULT D3D11CreateDevice(IDXGIAdapter *adapter,int driver,void *software
 }
 static HRESULT ID3D11Device_QueryInterface(ID3D11Device *d,const int *id,void **out) {
     assert(d==&device && id==&IID_ID3D10Multithread);
+    if(query_fails) return E_FAIL;*out=&multithread;return S_OK;
+}
+static HRESULT ID3D11DeviceContext_QueryInterface(ID3D11DeviceContext *c,const int *id,void **out) {
+    assert(c==&context && id==&IID_ID3D10Multithread);
     if(query_fails) return E_FAIL;*out=&multithread;return S_OK;
 }
 static void ID3D10Multithread_SetMultithreadProtected(ID3D10Multithread *m,int value) {
@@ -158,8 +162,13 @@ typedef int HRESULT;
 #define COINIT_MULTITHREADED 0
 #define SUCCEEDED(hr) ((hr)>=0)
 #define INFINITE 0xffffffff
+#define REALTIME_PRIORITY_CLASS 0x100
+#define THREAD_PRIORITY_ABOVE_NORMAL 1
+#define THREAD_PRIORITY_HIGHEST 2
+#define THREAD_PRIORITY_TIME_CRITICAL 15
+#define THREAD_PRIORITY_ERROR_RETURN 0x7fffffff
 static int encoded, opened, closed, signaled, phases;
-typedef struct { int width,height,codec; } bk_vendor_options;
+typedef struct { int width,height,codec,adapter_set,cqp,target_usage; } bk_vendor_options;
 static void bk_vendor_phase(const bk_vendor_options *o, const char *phase) {
     assert(o && strcmp(phase, "closing encoder") == 0);
     phases++;
@@ -175,8 +184,22 @@ typedef struct {
     void *backend,*done,*request;
     uint8_t *output;size_t output_size;
     const uint8_t *input; uintptr_t texture_handle;
-    int result,stop,rotation,force;char error[512];
+    int result,stop,rotation,force,caller_priority,picture_qp,command,completion_wait;
+    uint64_t frame_id; int timing;
+    char error[512];
 } bk_vendor_encoder;
+static void *GetCurrentProcess(void) {return NULL;}
+static DWORD GetPriorityClass(void *p) {(void)p;return 0;}
+static void *GetCurrentThread(void) {return NULL;}
+static int GetThreadPriority(void *t) {(void)t;return 0;}
+static int SetThreadPriority(void *t,int p) {(void)t;(void)p;return 1;}
+static void bk_qsv_picture_qp(void *b,int qp) {(void)b;(void)qp;}
+static int bk_qsv_async_submit(void *b,uintptr_t h,int rot,int f,int qp,uint64_t id,char *err,size_t n) {
+    (void)b;(void)h;(void)rot;(void)f;(void)qp;(void)id;(void)err;(void)n;return 0;
+}
+static int bk_qsv_async_receive(void *b,int wait,uint64_t *id,int *timing,uint8_t **out,size_t *sz,char *err,size_t n) {
+    (void)b;(void)wait;(void)id;(void)timing;(void)out;(void)sz;(void)err;(void)n;return 0;
+}
 static HRESULT CoInitializeEx(void *unused,int flags) {(void)unused;(void)flags;return 0;}
 static void CoUninitialize(void) {}
 static void SetEvent(void *event) {(void)event;signaled++;}
@@ -232,7 +255,7 @@ int main(void) {
     }
     for (int modern=0;modern<=2;modern++) for (int gpu=0;gpu<=2;gpu++) for (int legacy=0;legacy<=1;legacy++) {
         fail_modern=modern;fail_gpu=gpu;fail_legacy=legacy;gpu_calls=legacy_calls=gpu_probes=0;
-        bk_vendor_encoder e={.options={.width=640,.height=480,.codec=0},.api=&bk_qsv_api,.stop=1};
+        bk_vendor_encoder e={.options={.width=640,.height=480,.codec=0,.target_usage=7},.api=&bk_qsv_api,.stop=1};
         bk_vendor_worker(&e);
         assert(gpu_calls==(modern!=0));
         assert(gpu_probes==((modern!=0)&&(gpu!=1)));
@@ -245,12 +268,12 @@ int main(void) {
     fail_modern=1;fail_gpu=fail_legacy=0;
     for(int codec=1;codec<=2;codec++) {
         gpu_calls=legacy_calls=0;
-        bk_vendor_encoder e={.options={.width=640,.height=480,.codec=codec},.api=&bk_qsv_api,.stop=1};
+        bk_vendor_encoder e={.options={.width=640,.height=480,.codec=codec,.target_usage=7},.api=&bk_qsv_api,.stop=1};
         bk_vendor_worker(&e);
         assert(e.result<0 && gpu_calls==0 && legacy_calls==0);
     }
     fail_modern=2;gpu_calls=legacy_calls=closed=0;
-    bk_vendor_encoder probe={.options={.width=640,.height=480,.codec=0},.api=&bk_qsv_api,.stop=1};
+    bk_vendor_encoder probe={.options={.width=640,.height=480,.codec=0,.target_usage=7},.api=&bk_qsv_api,.stop=1};
     bk_vendor_worker(&probe);
     assert(probe.result==0 && gpu_calls==1 && legacy_calls==0 && closed==2 && !probe.output && !probe.output_size);
 
@@ -267,7 +290,7 @@ int main(void) {
 #include <string.h>
 typedef unsigned UINT;
 typedef void ID3D11Resource;
-typedef struct { int width,height; } bk_vendor_options;
+typedef struct { int width,height,cqp,target_usage; } bk_vendor_options;
 typedef struct {
     int compatibility; void *cpu_fallback; bk_vendor_options options;
     struct {struct {int Locked;} Data; struct {UINT Width,Height;} Info;} surface;
@@ -289,7 +312,7 @@ static void ID3D11DeviceContext_UpdateSubresource(void *context,ID3D11Resource *
     (void)context;(void)texture;(void)sub;(void)box;(void)depth;assert(pixels && pitch);uploads++;
 }
 static void ID3D11DeviceContext_Flush(void *context) {(void)context;}
-static int bk_qsv_complete(bk_qsv *e,char *error,size_t capacity) {(void)e;(void)error;(void)capacity;return 0;}
+static int bk_qsv_complete(bk_qsv *e,const bk_vendor_options *o,char *error,size_t capacity) {(void)e;(void)o;(void)error;(void)capacity;return 0;}
 static int bk_qsv_submit(bk_qsv *e,int force,uint8_t **out,size_t *size,char *error,size_t capacity) {
     (void)e;(void)force;(void)out;(void)size;(void)error;(void)capacity;submits++;return 0;
 }
@@ -298,7 +321,7 @@ static int bk_qsv_submit(bk_qsv *e,int force,uint8_t **out,size_t *size,char *er
         source += r'''
 int main(void) {
     uint8_t input[12]={0},pixels[12]={0},*out=NULL;size_t size=0;char error[128]={0};
-    bk_qsv e={.compatibility=1,.options={4,2},.pixels=pixels};
+    bk_qsv e={.compatibility=1,.options={4,2,0,7},.pixels=pixels};
     e.surface.Info.Width=4;e.surface.Info.Height=2;
     assert(bk_qsv_encode(&e,input,0,&out,&size,error,sizeof(error))==0);
     assert(opens==1 && encodes==1 && last_force==1 && !uploads && !submits && size==7);
@@ -342,12 +365,14 @@ static const int MFT_FRIENDLY_NAME_Attribute = 0;
 static int encoded, configured;
 typedef struct {
     int hardware,codec,width,height,force_idr;
+    void *device;
     const uint8_t *input;size_t input_size;
     char operation[512],name[256];
     HRESULT (*enumerate)(int,UINT32,const MFT_REGISTER_TYPE_INFO *,const MFT_REGISTER_TYPE_INFO *,IMFActivate ***,UINT32 *);
 } bk_mf_encoder;
 static int *bk_subtype(int codec) {static int subtypes[3]={0,1,2};return &subtypes[codec];}
 static HRESULT bk_configure(bk_mf_encoder *e,IMFActivate *a) {(void)e;(void)a;configured++;return 0;}
+static HRESULT bk_gpu_texture(bk_mf_encoder *e,const uint8_t *probe) {(void)e;(void)probe;return 0;}
 static HRESULT bk_encode_frame(bk_mf_encoder *e) {assert(e->input && e->input_size);encoded++;return 0;}
 static void bk_reset(bk_mf_encoder *e) {(void)e;}
 static HRESULT IMFActivate_GetAllocatedString(IMFActivate *a,const int *key,WCHAR **friendly,UINT32 *n) {

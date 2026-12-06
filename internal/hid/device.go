@@ -7,6 +7,12 @@ type TextSender interface {
 	SendText(text string) error
 }
 
+// UnicodeKeySender preserves an already received UTF-16 keyboard event.
+// ErrTextUnsupported asks the caller to use its ordinary key fallback.
+type UnicodeKeySender interface {
+	SendUnicodeKey(unit uint16, release bool) error
+}
+
 var ErrTextUnsupported = errors.New("HID backend does not support Unicode text")
 
 // Device wraps a platform-specific HID implementation.
@@ -49,26 +55,27 @@ func (d *Device) SendText(text string) error {
 	return ErrTextUnsupported
 }
 
-// GamepadReport is a snapshot of a game controller state. Reserved for a future
-// gamepad iteration; no backend implements GamepadSender yet.
+// GamepadReport preserves GameStream flags and signed 16-bit stick precision.
+// A disconnected report releases the slot and ignores its control values.
 type GamepadReport struct {
-	Buttons uint16 // button bitmask
-	LX, LY  int8   // left stick
-	RX, RY  int8   // right stick
-	LT, RT  uint8  // triggers
-	Hat     uint8  // D-pad hat switch
+	Index     uint8
+	Connected bool
+	Buttons   uint32 // GameStream button flags, including protocol extensions
+	LX, LY    int16  // left stick
+	RX, RY    int16  // right stick
+	LT, RT    uint8  // triggers
+	Hat       uint8  // D-pad hat switch
 }
 
 // GamepadSender is an optional capability for HID backends that can emit game
 // controller reports. Backends implement it as needed; callers detect support
-// via Device.Gamepad(). Reserved: not yet implemented by any backend.
+// via Device.Gamepad().
 type GamepadSender interface {
 	GamepadState(g GamepadReport) error
 }
 
 // Gamepad returns the underlying gamepad sender if the active backend supports
-// it. Currently always (nil, false) — the interface exists so the input path
-// and serial/USB protocol can grow gamepad support without breaking callers.
+// it. Keyboard/mouse-only backends return (nil, false).
 func (d *Device) Gamepad() (GamepadSender, bool) {
 	gs, ok := d.impl.(GamepadSender)
 	return gs, ok

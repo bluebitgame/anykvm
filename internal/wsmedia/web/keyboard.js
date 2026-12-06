@@ -8,6 +8,7 @@ export class Keyboard {
     this._send = send;       // (Uint8Array) => void
     this._down = new Set();  // codes currently held
     this._grabbed = false;
+    this._apple = /Macintosh|Mac OS X|iPad|iPhone|iPod/i.test(globalThis.navigator?.userAgent || '');
 
     this._onKeyDown = this._onKeyDown.bind(this);
     this._onKeyUp = this._onKeyUp.bind(this);
@@ -57,7 +58,13 @@ export class Keyboard {
     e.stopPropagation();
     const code = e.code;
     if (!code) return;
-    if (this._down.has(code)) return; // suppress auto-repeat
+    if (this._down.has(code)) {
+      // Apple browsers can omit letter keyup while Command is held. A fresh
+      // non-repeating keydown is another physical press, not auto-repeat.
+      if (!this._apple || !e.metaKey || e.repeat !== false || isModifier(code)) return;
+      this._msg(false, code);
+      this._down.delete(code);
+    }
     this._down.add(code);
     this._msg(true, code);
   }
@@ -69,11 +76,29 @@ export class Keyboard {
     e.stopPropagation();
     const code = e.code;
     if (!code) return;
+    if (this._apple && /^Meta(Left|Right)$/.test(code) &&
+        ![...this._down].some(held => held !== code && /^Meta(Left|Right)$/.test(held))) {
+      this._releaseLetters();
+    }
     if (this._down.delete(code)) this._msg(false, code);
   }
 
   releaseAll() {
+    this._releaseLetters();
     for (const code of this._down) this._msg(false, code);
     this._down.clear();
   }
+
+  _releaseLetters() {
+    for (const code of this._down) {
+      if (!isModifier(code)) {
+        this._msg(false, code);
+        this._down.delete(code);
+      }
+    }
+  }
+}
+
+function isModifier(code) {
+  return /^(Meta|Control|Alt|Shift)(Left|Right)$/.test(code);
 }

@@ -85,21 +85,6 @@ func TestAUParserFlushPending(t *testing.T) {
 	}
 }
 
-func TestDropArgPair(t *testing.T) {
-	in := []string{"-f", "avfoundation", "-framerate", "60", "-i", "1:none", "-r", "60"}
-	out, changed := dropArgPair(in, "-framerate")
-	if !changed {
-		t.Fatal("expected changed=true")
-	}
-	want := []string{"-f", "avfoundation", "-i", "1:none", "-r", "60"}
-	if len(out) != len(want) || !containsSeq(out, want...) {
-		t.Fatalf("dropArgPair = %v, want %v", out, want)
-	}
-	if _, changed := dropArgPair([]string{"-i", "x"}, "-framerate"); changed {
-		t.Fatal("expected changed=false when flag absent")
-	}
-}
-
 // --- test helpers ---
 
 func splitNALs(b []byte) [][]byte {

@@ -135,6 +135,7 @@ void comparisonStore(device uint *pixels,uint index,float3 color) {reinterpret_c
 #define BK_COMPARE_LOAD atomic_load_explicit(&groupDirty,memory_order_relaxed)
 #define BK_COMPARE_BARRIER() threadgroup_barrier(mem_flags::mem_threadgroup)
 #define BK_COMPARE_SOLID 0
+#define BK_COMPARE_NON_GRAY(pixel) false
 #define ANYKVM_COMPARE_STATE uint
 #define ANYKVM_COMPARE_BEGIN(state,lane) state=0
 #define ANYKVM_COMPARE_SAMPLE(state,x,y,pixel)
@@ -150,26 +151,52 @@ kernel void progressiveSurface(texture2d<float, BK_SURFACE_ACCESS> texture [[tex
     threadgroup atomic_uint groupDirty;
     threadgroup float3 groupColor;
     uint columns=(p[4]+63)/64,tile=group.y*columns+group.x;
-    uint sx=p[11]?p[12+tile*2]:0xffffffff,sy=p[11]?p[13+tile*2]:0;
+ if((p[11]&2)!=0 && !p[10]){tile=p[13+((p[11]&1)?columns*((p[5]+63)/64)*2:0)+group.x];group.x=tile%columns;group.y=tile/columns;}
+    uint sx=(p[11]&1)?p[12+tile*2]:0xffffffff,sy=(p[11]&1)?p[13+tile*2]:0;
     SurfaceSampler sampler{texture,p,filtering,matrix
 #ifdef BK_FRAME_NV12
         ,chroma
 #endif
     };
+    if((p[11]&32)!=0 && p[10]==0){
+        uint base=12+((p[11]&1)!=0?columns*((p[5]+63)/64)*2:0);bool dirty=false;
+        for(uint i=0;i<p[base];i++){uint r=base+1+i*4;dirty=dirty||(group.x*64<p[r+2]&&group.y*64<p[r+3]&&group.x*64+64>p[r]&&group.y*64+64>p[r+1]);}
+        if(!dirty){if(lane==0)flags[tile]=0;return;}
+    }
+    if((p[11]&4)!=0 && p[10]==0 && sx!=0xffffffffu){
+        for(uint i=lane;i<4096;i+=64){uint x=group.x*64+i%64,y=group.y*64+i/64;if(x<p[4]&&y<p[5])comparisonStore(current,y*p[4]+x,sampler.comparePixel(x,y));}
+        if(lane==0)flags[tile]=0;return;
+    }
     // ANYKVM_COMPARE_BODY
     if(lane==0)flags[tile]=comparison;
 }
+
+#undef BK_COMPARE_NON_GRAY
+#if defined(BK_FRAME_NV12) || !BK_FRAME_GRAYSCALE
+#define BK_COMPARE_NON_GRAY(pixel) false
+#define BK_FRAME_FIRST_AUX(comparison) 0u
+#define BK_FRAME_NONFILL_COLOR(value) comparisonWireColor(value)
+#else
+#define BK_COMPARE_NON_GRAY(pixel) any((pixel).rg!=(pixel).gb)
+#define BK_FRAME_FIRST_AUX(comparison) (((comparison)&4u)==0?0x04000000u:0u)
+#define BK_FRAME_NONFILL_COLOR(value) 0u
+#endif
 
 #define BK_FRAME_CONSTANT constant
 #define BK_FRAME_PLAN plan
 #define BK_FRAME_QUALITY(i) quality[i]
 #define BK_FRAME_HAS_MOVES ((p[11]&1)!=0)
+#define BK_FRAME_TRUSTED(i) ((p[11]&4)!=0 && p[10]==0 && p[12+(i)*2]!=0xffffffffu)
 #define BK_FRAME_SOURCE_X(i) p[12+(i)*2]
 #define BK_FRAME_SOURCE_Y(i) p[13+(i)*2]
 #define BK_FRAME_META(i) m[i]
 #define BK_FRAME_META_STORE(i,value) m[i]=value
 #define BK_FRAME_HAS_DAMAGE ((p[11]&2)!=0)
 #define BK_FRAME_DAMAGE_TILE(i) p[13+((p[11]&1)?(((p[4]+63)/64)*((p[5]+63)/64)*2):0)+(i)]
+#define BK_FRAME_DIRTY_PARAMS ,constant uint *p
+#define BK_FRAME_DIRTY_ARGS ,p
+#define BK_FRAME_RECT_DAMAGE ((p[11]&32)!=0)
+#define BK_FRAME_RECT_WORD(i) p[12+((p[11]&1)!=0?((p[4]+63)/64)*((p[5]+63)/64)*2:0)+(i)]
 // ANYKVM_FRAME_POLICY
 // Queue-resident planning. Capture comparison snapshots each tile's eligibility
 // before any FIRST/UPGRADE changes quality, so one capture cannot grant two stages.
@@ -182,7 +209,7 @@ kernel void progressiveSurface(texture2d<float, BK_SURFACE_ACCESS> texture [[tex
 // Retained sources need neither pixel stores nor ICT during comparison. Once
 // a lane knows the tile changed and is not solid, its remaining comparisons
 // cannot change either vote. Materialized paths still visit every pixel.
-#define ANYKVM_COMPARE_SAMPLE(state,x,y,pixel) if(retainedSource) { if((force || (changed&1)) && (changed&2))break; }
+#define ANYKVM_COMPARE_SAMPLE(state,x,y,pixel) if(retainedSource) { if((force || (changed&1)) && (changed&2) && (!BK_FRAME_GRAYSCALE || (changed&4)))break; }
 kernel void progressiveSurfaceFrame(texture2d<float, BK_SURFACE_ACCESS> texture [[texture(0)]],
     texture2d<float,access::read> previousTexture [[texture(1)]],
     sampler filtering [[sampler(0)]],constant float4 *matrix [[buffer(8)]],constant uint *p [[buffer(0)]], device uint *current [[buffer(1)]],
@@ -283,7 +310,7 @@ kernel void progressiveSourceTransform(texture2d<float,access::sample> texture [
 // Explicit quiet-period work uses the latest committed GPU image; it does not
 // claim a new capture. The host admits at most one such job per quiet interval.
 kernel void progressiveIdlePlan(device uint *plan [[buffer(0)]],device const uint *quality [[buffer(1)]],
-    constant uint2 &options [[buffer(2)]],uint i [[thread_position_in_grid]]) {
+    constant uint2 &options [[buffer(2)]],constant uint *p [[buffer(3)]],uint i [[thread_position_in_grid]]) {
     uint n=options.x,budget=options.y;
     // ANYKVM_FRAME_IDLE
 }
@@ -299,12 +326,21 @@ kernel void progressiveSelect(device uint *plan [[buffer(0)]],device uint *quali
     // ANYKVM_FRAME_COLLECT
 }
 
+uint frameExportRead(device const uint *pixels,texture2d<float,access::read> texture,uint index,uint width) {
+#if BK_RETAINED_SOURCE
+    return pack_float_to_unorm4x8(float4(texture.read(uint2(index%width,index/width)).bgr,1));
+#else
+    return comparisonWireColor(comparisonHistory(pixels,index));
+#endif
+}
 #ifdef BK_EXPORT_PLANAR
 // ANYKVM_PLANAR_COLOR
 #else
 struct FrameExporter {
     device const uint *pixels;
-    #define BK_EXPORT_READ(i) comparisonWireColor(comparisonHistory(pixels,i))
+    texture2d<float,access::read> texture;
+    uint width;
+    #define BK_EXPORT_READ(i) frameExportRead(pixels,texture,i,width)
 
 #ifdef BK_FRAME_NV12
 #define BK_EXPORT_BYTES 6144u
@@ -329,19 +365,25 @@ uint exportValue(uint i,uint tx,uint ty,uint w,uint h) {
 };
 #endif
 #undef BK_EXPORT_READ
-#define BK_EXPORT_READ(i) comparisonWireColor(comparisonHistory(pixels,i))
+#define BK_EXPORT_READ(i) frameExportRead(pixels,texture,i,p[4])
 #define BK_EXPORT_META(i) metadata[i]
 #define BK_EXPORT_WIDTH p[4]
 #define BK_EXPORT_HEIGHT p[5]
 #define BK_EXPORT_INFO(i,v) info[i]=v
 #define BK_EXPORT_PIXEL(i,v) output[i]=v
-kernel void frameExport(sampler filtering [[sampler(0)]],constant uint *p [[buffer(0)]],device const uint *metadata [[buffer(1)]],
+// ANYKVM_ICT8_COLOR
+kernel void frameExportICT8(texture2d<float,access::read> texture [[texture(0)]],constant uint *p [[buffer(0)]],device const uint *metadata [[buffer(1)]],
+    device const uint *pixels [[buffer(2)]],device uint *info [[buffer(3)]],device uint *output [[buffer(4)]],
+    uint3 group [[threadgroup_position_in_grid]],uint lane [[thread_index_in_threadgroup]]) {
+    // ANYKVM_ICT8_EXPORT
+}
+kernel void frameExport(texture2d<float,access::read> texture [[texture(0)]],sampler filtering [[sampler(0)]],constant uint *p [[buffer(0)]],device const uint *metadata [[buffer(1)]],
     device const uint *pixels [[buffer(2)]],device uint *info [[buffer(3)]],device uint *output [[buffer(4)]],
     uint3 group [[threadgroup_position_in_grid]],uint lane [[thread_index_in_threadgroup]]) {
 #ifdef BK_EXPORT_PLANAR
     // ANYKVM_PLANAR_EXPORT
 #else
-    FrameExporter exporter{pixels};
+    FrameExporter exporter{pixels,texture,p[4]};
     #define exportValue(i,tx,ty,w,h) exporter.exportValue(i,tx,ty,w,h)
     // ANYKVM_FRAME_EXPORT
 #endif

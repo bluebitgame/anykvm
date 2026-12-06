@@ -5,21 +5,63 @@ import (
 	"testing"
 )
 
-func TestScreenTransparencySettingIsMacOnlyAndInsideBehaviour(t *testing.T) {
+func TestAutoShortcutMappingInPreferences(t *testing.T) {
+	for _, platform := range []string{"windows", "darwin", "linux"} {
+		page := SettingsPageForPlatform(platform)
+		start := strings.Index(page, "<h2>Preferences</h2>")
+		if start < 0 {
+			t.Fatalf("%s: missing Preferences", platform)
+		}
+		end := start + strings.Index(page[start:], "</section>")
+		field := `data-path="AutoShortcutMapping"`
+		position := strings.Index(page, field)
+		if position < start || position > end || strings.Count(page, field) != 1 {
+			t.Fatalf("%s: shared shortcut mapping control misplaced or duplicated", platform)
+		}
+		for _, service := range []string{"RDP", "GameStream"} {
+			if strings.Contains(page, `data-path="`+service+`.AutoShortcutMapping"`) {
+				t.Fatalf("%s: service-specific shortcut control remains", platform)
+			}
+		}
+	}
+}
+
+func TestWindowsDesktopEffectsPreferences(t *testing.T) {
+	for _, platform := range []string{"windows", "darwin", "linux"} {
+		page := SettingsPageForPlatform(platform)
+		for _, field := range []string{"DisableClearType"} {
+			needle := `data-path="` + field + `"`
+			if platform != "windows" {
+				if strings.Contains(page, needle) {
+					t.Fatalf("%s exposes %s", platform, field)
+				}
+				continue
+			}
+			start := strings.Index(page, "<h2>Preferences</h2>")
+			end := start + strings.Index(page[start:], "</section>")
+			pos := strings.Index(page, needle)
+			if pos < start || pos > end || strings.Count(page, needle) != 1 {
+				t.Fatalf("misplaced %s", field)
+			}
+		}
+	}
+}
+
+func TestReduceVisualEffectsPlatformAndPreferences(t *testing.T) {
 	for _, platform := range []string{"darwin", "windows", "linux"} {
 		page := SettingsPageForPlatform(platform)
-		field := `data-path="ReduceTransparency"`
-		if platform != "darwin" {
+		field := `data-path="ReduceVisualEffects"`
+		if platform != "darwin" && platform != "windows" {
 			if strings.Contains(page, field) {
-				t.Fatalf("%s exposes a macOS-only setting", platform)
+				t.Fatalf("%s exposes unsupported visual effects", platform)
 			}
 			continue
 		}
-		start := strings.Index(page, "<h2>Behaviour</h2>")
+		start := strings.Index(page, "<h2>Preferences</h2>")
 		end := start + strings.Index(page[start:], "</section>")
 		position := strings.Index(page, field)
 		if position < start || position > end || strings.Count(page, field) != 1 {
-			t.Fatal("transparency setting must appear once inside Behaviour")
+			t.Fatal("visual effects setting must appear once inside Preferences")
 		}
 	}
 }
@@ -30,15 +72,15 @@ func TestVirtualDisplayReuseSettingIsMacOnly(t *testing.T) {
 		field := `data-path="ReuseVirtualDisplay"`
 		if platform != "darwin" {
 			if strings.Contains(page, field) {
-				t.Fatalf("%s exposes a macOS-only setting", platform)
+				t.Fatalf("%s exposes unsupported visual effects", platform)
 			}
 			continue
 		}
-		start := strings.Index(page, "<h2>Behaviour</h2>")
+		start := strings.Index(page, "<h2>Preferences</h2>")
 		end := start + strings.Index(page[start:], "</section>")
 		position := strings.Index(page, field)
 		if position < start || position > end || strings.Count(page, field) != 1 {
-			t.Fatal("virtual display reuse must appear once inside Behaviour")
+			t.Fatal("virtual display reuse must appear once inside Preferences")
 		}
 	}
 }

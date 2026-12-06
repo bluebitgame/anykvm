@@ -1,4 +1,4 @@
-//go:build !cgo || !amd64 || !(darwin || linux || windows)
+//go:build !amd64 || !(darwin || linux || windows)
 
 package pixelconv
 

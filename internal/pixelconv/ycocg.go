@@ -8,7 +8,7 @@ type implementation struct {
 	delta   func(dst, row, previous []byte)
 }
 
-var scalar = implementation{"Go", convertGo, deltaGo}
+var scalar = implementation{"C scalar", convertScalar, deltaScalar}
 var selected = scalar
 
 func Backend() string { return selected.name }
@@ -68,47 +68,7 @@ func Delta(dst, row, previous []byte) {
 	selected.delta(dst[:len(row)], row, previous[:len(row)])
 }
 
-func deltaGo(dst, row, previous []byte) {
-	for i, value := range row {
-		d := int(int8(value - previous[i]))
-		if d < 0 {
-			dst[i] = byte(-2*d - 1)
-		} else {
-			dst[i] = byte(2 * d)
-		}
-	}
+func convertScalar(dst, first, second []byte, fs, ss, w, h int, nv12 bool) {
+	convertNative(-1, dst, first, second, fs, ss, w, h, nv12)
 }
-
-func convertGo(dst, first, second []byte, firstStride, secondStride, width, height int, nv12 bool) {
-	cw, ch := (width+1)/2, (height+1)/2
-	yPlane, co, cg := dst[:width*height], dst[width*height:width*height+cw*ch], dst[width*height+cw*ch:]
-	for y := 0; y < height; y += 2 {
-		for x := 0; x < width; x += 2 {
-			var sumCo, sumCg int
-			for dy := 0; dy < 2; dy++ {
-				yy := min(y+dy, height-1)
-				for dx := 0; dx < 2; dx++ {
-					xx := min(x+dx, width-1)
-					var b, g, r int
-					if nv12 {
-						i := (yy/2)*secondStride + (xx/2)*2
-						yv, u, v := 298*(int(first[yy*firstStride+xx])-16), int(second[i])-128, int(second[i+1])-128
-						b = min(255, max(0, (yv+541*u+128)>>8))
-						g = min(255, max(0, (yv-55*u-136*v+128)>>8))
-						r = min(255, max(0, (yv+459*v+128)>>8))
-					} else {
-						i := yy*firstStride + xx*4
-						b, g, r = int(first[i]), int(first[i+1]), int(first[i+2])
-					}
-					yPlane[yy*width+xx] = byte((r + 2*g + b) >> 2)
-					sumCo += b - r
-					sumCg += 2*g - r - b
-				}
-			}
-			i := (y/2)*cw + x/2
-			// Replicating odd edges makes their average identical to averaging
-			// only the existing 1x1, 1x2 or 2x1 pixels. Use signed wide sums.
-			co[i], cg[i] = byte(sumCo>>3), byte(sumCg>>4)
-		}
-	}
-}
+func deltaScalar(dst, row, previous []byte) { deltaNative(-1, dst, row, previous) }

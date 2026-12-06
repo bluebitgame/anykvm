@@ -38,10 +38,15 @@ __pycache__/
 /internal/gpuconv/progressive_dxbc.json
 /internal/gpuconv/progressive_surface_dxbc.h
 /internal/gpuconv/progressive_surface_dxbc.json
+/internal/gpuconv/remotefx_compose_dxbc.h
+/internal/gpuconv/remotefx_compose_dxbc.json
 /internal/jpegcodec/shaders/*.json
 /internal/jpegcodec/jpeg420_dxbc.h
 /internal/jpegcodec/jpeg420_dxbc.json
 /internal/rdp/shaders/*.json
+/internal/videoenc/shaders/*.json
+/internal/videoenc/full_range_nv12_dxbc.h
+/internal/videoenc/full_range_nv12_dxbc.json
 /tools/codec-bench/**/results*.json
 
 # Pinned third-party inputs restored by tools/prepare_sources.py

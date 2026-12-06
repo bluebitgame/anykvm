@@ -42,6 +42,19 @@ groupshared int b[4096];
 uint parameter(uint i) {
     return metadata.Load(i*4);
 }
+#if defined(__spirv__) || defined(ANYKVM_SHADER_EMULATOR)
+#define BK_BRANCH
+#define BK_LOOP
+#define BK_PASS_BRANCH
+#else
+#define BK_BRANCH [branch]
+#define BK_LOOP [loop]
+#ifdef BK_STAGE_PASS
+#define BK_PASS_BRANCH
+#else
+#define BK_PASS_BRANCH [branch]
+#endif
+#endif
 // Native pipelines define these fixed settings at compilation.
 #ifndef BK_STAGE_PASS
 #define BK_STAGE_PASS parameter(4)
@@ -79,12 +92,13 @@ uint eventOffset(uint tile,uint component,uint block) {
     return end+(component*128+block)*parameter(0)+tile;
 }
 uint nextNonzero(uint tile,uint component,uint i) {
-    while(i<4096) {
+    uint found=4096;
+    BK_LOOP while(i<4096 && found==4096) {
         uint mask=segments[eventOffset(tile,component,i/32)] & (0xffffffffu<<(i&31));
-        if(mask) return (i&~31u)+firstbitlow(mask);
-        i=(i&~31u)+32;
+        if(mask) found=(i&~31u)+firstbitlow(mask);
+        else i=(i&~31u)+32;
     }
-    return 4096;
+    return found;
 }
 uint qualityBit(uint stage,uint component,uint i) {
     // Fold the fixed quality profile into contiguous coefficient ranges.
@@ -159,34 +173,34 @@ void transformLevel(bool Dense,uint inputMode,uint base,uint lane,uint tile,uint
     int hl=hi*lo,lh=lo*hi,hh=hi*hi;
     if(size!=64) {
         float lowValues[9],highValues[9];
-        for(int i=int(lane);i<size*lo;i+=128) {
-            float2 v=waveletPair(size,true,i%size,i/size,reduced);
-            lowValues[i/128]=v.x;highValues[i/128]=v.y;
+        for(int vRead=int(lane);vRead<size*lo;vRead+=128) {
+            float2 v=waveletPair(size,true,vRead%size,vRead/size,reduced);
+            lowValues[vRead/128]=v.x;highValues[vRead/128]=v.y;
         }
         GroupMemoryBarrierWithGroupSync();
-        for(int i=int(lane);i<size*lo;i+=128) {
-            int x=i%size,y=i/size;
-            a[sharedOffset+min(2*y,size-1)*size+x]=asint(lowValues[i/128]);
-            if(y<hi)a[sharedOffset+(2*y+1)*size+x]=asint(highValues[i/128]);
+        for(int vWrite=int(lane);vWrite<size*lo;vWrite+=128) {
+            int x=vWrite%size,y=vWrite/size;
+            a[sharedOffset+min(2*y,size-1)*size+x]=asint(lowValues[vWrite/128]);
+            if(y<hi)a[sharedOffset+(2*y+1)*size+x]=asint(highValues[vWrite/128]);
         }
         GroupMemoryBarrierWithGroupSync();
     }
     float lows[9];
-    for(int i=int(lane);i<size*lo;i+=128) {
-        int x=i%lo,y=i/lo,row=y<lo?min(2*y,size-1):2*(y-lo)+1;
+    for(int hIndex=int(lane);hIndex<size*lo;hIndex+=128) {
+        int x=hIndex%lo,y=hIndex/lo,row=y<lo?min(2*y,size-1):2*(y-lo)+1;
         float2 v=waveletPair(size,false,row,x,reduced);
         if(x<hi) {
             int position=y<lo?y*hi+x:hl+lh+(y-lo)*hi+x;
             storeCoefficient(Dense,base,offset+position,int(round(v.y*scale)),tile,component);
         }
         if(y>=lo)storeCoefficient(Dense,base,offset+hl+(y-lo)*lo+x,int(round(v.x*scale)),tile,component);
-        else lows[i/128]=v.x;
+        else lows[hIndex/128]=v.x;
     }
     if(!last)GroupMemoryBarrierWithGroupSync();
-    for(int i=int(lane);i<lo*lo;i+=128) {
-        float v=lows[i/128];
-        if(last)storeCoefficient(Dense,base,offset+hl+lh+hh+i,int(round(v*scale)),tile,component);
-        else a[sharedOffset+i]=asint(v);
+    for(int lowIndex=int(lane);lowIndex<lo*lo;lowIndex+=128) {
+        float v=lows[lowIndex/128];
+        if(last)storeCoefficient(Dense,base,offset+hl+lh+hh+lowIndex,int(round(v*scale)),tile,component);
+        else a[sharedOffset+lowIndex]=asint(v);
     }
     if(!last)GroupMemoryBarrierWithGroupSync();
 }
@@ -285,30 +299,32 @@ uint networkWord(uint v) {
     return (v>>24)|((v>>8)&0xff00)|((v<<8)&0xff0000)|(v<<24);
 }
 Writer writer(uint segment) {
-    Writer w; w.start=segmentOffset(segment); w.bits=0; w.word=0; w.capacity=segmentCapacity(segment);
+    Writer w={0,0,0,0,0};
+    w.start=segmentOffset(segment); w.capacity=segmentCapacity(segment);
     // Hoist the interleave mapping out of the per-dword write loop.
     w.stride=BK_STAGE_PASS!=2 && (parameter(0)>=128 || (parameter(1)&2))?parameter(0)*3:1;
     w.start=outputWord(w.start);return w;
 }
 void writeBits(inout Writer w,uint value,uint count) {
-    if (count==0) return;
-    // Each append contains at most 32 bits and crosses at most one word.
-    value&=0xffffffffu>>(32-count);
-    uint remaining=32-(w.bits&31);
-    w.bits+=count;
-    if (count<remaining) {
-        w.word|=value<<(remaining-count);
-        return;
+    BK_BRANCH if (count!=0) {
+        // Each append contains at most 32 bits and crosses at most one word.
+        value&=0xffffffffu>>(32-count);
+        uint remaining=32-(w.bits&31);
+        w.bits+=count;
+        BK_BRANCH if (count<remaining) {
+            w.word|=value<<(remaining-count);
+        } else {
+            uint carry=count-remaining;
+            uint word=w.word|(value>>carry);
+            uint offset=(w.bits/32-1)*4;
+            BK_BRANCH if (offset<w.capacity) segments[w.start+(offset/4)*w.stride]=networkWord(word);
+            w.word=carry!=0?value<<(32-carry):0;
+        }
     }
-    uint carry=count-remaining;
-    uint word=w.word|(value>>carry);
-    uint offset=(w.bits/32-1)*4;
-    if (offset<w.capacity) segments[w.start+(offset/4)*w.stride]=networkWord(word);
-    w.word=carry!=0?value<<(32-carry):0;
 }
 void finish(Writer w,uint segment) {
     uint bytes=(w.bits+7)/8;
-    if ((w.bits&31)!=0 && bytes<=segmentCapacity(segment)) segments[w.start+(w.bits/32)*w.stride]=networkWord(w.word);
+    BK_BRANCH if ((w.bits&31)!=0 && bytes<=segmentCapacity(segment)) segments[w.start+(w.bits/32)*w.stride]=networkWord(w.word);
     info[segment]=bytes;
 }
 int entropyValue(uint base,uint i) {
@@ -394,7 +410,7 @@ void prepareEntropy(uint3 group,uint lane) {
     uint component=group.y,base=coefficientBase((BK_STAGE_PASS==0)?group.x:parameter(8+group.x),component);
     // Each lane owns a complete packed pair, avoiding half-word write races.
     uint limit=BK_STAGE_PASS==2?upgradeCount(component):4096;
-    for(uint pair=lane;pair<(limit+1)/2;pair+=64) {
+    BK_LOOP for(uint pair=lane;pair<(limit+1)/2;pair+=64) {
         int low=entropyPreparedValue(base,component,pair*2),high=pair*2+1<limit?entropyPreparedValue(base,component,pair*2+1):0;
         preparedWords[pair]=(uint(low)&65535u)|(uint(high)<<16);
     }
@@ -403,71 +419,74 @@ void prepareEntropy(uint3 group,uint lane) {
 // locate its next RLGR nonzero / SRL event; seven bits count eligible SRL
 // zeros to the block end. The first entry also carries that block's raw bits.
 void prepareEvents(uint3 group,uint lane) {
-    bool upgrade=BK_STAGE_PASS==2;
     uint next=4096,zeros=0,rawBits=0;
-    uint end=min((lane+1)*64,upgrade?upgradeCount(group.y):4096u);
+    uint end=min((lane+1)*64,upgradeCount(group.y));
     b[lane*64]=4096;
-    for(int reverseIndex=int(end)-1;reverseIndex>=int(lane*64);reverseIndex--) {
+    BK_LOOP for(int reverseIndex=int(end)-1;reverseIndex>=int(lane*64);reverseIndex--) {
         uint i=uint(reverseIndex),tag=uint(preparedAt(i));
-        if(upgrade) {
-            if((tag>>8)!=0 && (tag&32)==0) {
-                if((tag&15)!=0) next=i; else zeros++;
-            }
-            if((tag&32)!=0) rawBits+=tag>>8;
-        } else if(preparedAt(i)!=0) next=i; else zeros++;
+        if((tag>>8)!=0 && (tag&32)==0) {
+            if((tag&15)!=0) next=i; else zeros++;
+        }
+        if((tag&32)!=0) rawBits+=tag>>8;
         b[i]=int(next|(zeros<<13));
     }
     b[lane*64]|=int(rawBits<<20);
     GroupMemoryBarrierWithGroupSync();
-    if(!upgrade) return;
     uint prefix=0;
-    for(uint prefixLane=0;prefixLane<lane;prefixLane++) prefix+=uint(b[prefixLane*64])>>20;
+    BK_LOOP for(uint prefixLane=0;prefixLane<lane;prefixLane++) prefix+=uint(b[prefixLane*64])>>20;
     uint segment=group.x*6+group.y*2+1;
     uint rawBase=segmentOffset(segment)/4;
     // At most four raw bits per coefficient. Clear only the bounded 2 KiB
     // raw region; atomic OR lets adjacent chunks share an output dword safely.
-    for(uint clearWord=lane;clearWord<512;clearWord+=64) segments[rawBase+clearWord]=0;
+    BK_LOOP for(uint clearWord=lane;clearWord<512;clearWord+=64) segments[rawBase+clearWord]=0;
     DeviceMemoryBarrierWithGroupSync();
-    for(uint rawIndex=lane*64;rawIndex<end;rawIndex++) {
+    BK_LOOP for(uint rawIndex=lane*64;rawIndex<end;rawIndex++) {
         uint tag=uint(preparedAt(rawIndex));
-        if((tag&32)==0) continue;
-        uint count=tag>>8,value=tag&15,word=prefix/32,remaining=32-(prefix&31);
-        if(count<=remaining)
-            InterlockedOr(segments[rawBase+word],networkWord(value<<(remaining-count)));
-        else {
-            uint carry=count-remaining;
-            InterlockedOr(segments[rawBase+word],networkWord(value>>carry));
-            InterlockedOr(segments[rawBase+word+1],networkWord(value<<(32-carry)));
+        BK_BRANCH if((tag&32)!=0) {
+            uint count=tag>>8,value=tag&15,word=prefix/32,remaining=32-(prefix&31);
+            BK_BRANCH if(count<=remaining)
+                InterlockedOr(segments[rawBase+word],networkWord(value<<(remaining-count)));
+            else {
+                uint carry=count-remaining;
+                InterlockedOr(segments[rawBase+word],networkWord(value>>carry));
+                InterlockedOr(segments[rawBase+word+1],networkWord(value<<(32-carry)));
+            }
+            prefix+=count;
         }
-        prefix+=count;
     }
-    if(lane==63) info[segment]=(prefix+7)/8;
+    BK_BRANCH if(lane==63) info[segment]=(prefix+7)/8;
 }
 // Compact records contain cumulative eligible zeros and an 11-bit SRL tag.
 uint splitOffset(uint tile,uint c,uint i) { return segmentSlots()/2*(entropyBytes()+rawBytes())/4+(tile*3+c)*4098+i; }
 uint splitEvent(uint tile,uint c,uint i) {return segments[splitOffset(tile,c,i)];}
 uint cachedNextEvent(uint i,inout uint zeros,uint component) {
-    while(i<upgradeCount(component)) {
+    uint found=4096;
+    BK_LOOP while(i<upgradeCount(component) && found==4096) {
         uint tag=uint(b[i]),next=tag&8191;
         zeros+=(tag>>13)&127;
-        if(next!=4096) {zeros-=(uint(b[next])>>13)&127;return next;}
-        i=(i/64+1)*64;
+        if(next!=4096) {zeros-=(uint(b[next])>>13)&127;found=next;}
+        else i=(i/64+1)*64;
     }
-    return 4096;
+    return found;
 }
 uint nextEvent(uint base,uint i,inout uint zeros,inout Writer raw) {
     uint limit=upgradeCount((base/(BK_COEFFICIENT_TILED?16384:4096))%3);
-    for(;i<limit;i++) {
+    uint found=4096;
+    BK_LOOP while(i<limit && found==4096) {
         uint tag=upgradeTag(base,i);
-        if((tag>>8)==0) continue;
-        if(tag&32) {writeBits(raw,tag&15,tag>>8);continue;}
-        if(tag&15) return i;
-        zeros++;
+        BK_BRANCH if((tag>>8)!=0) {
+            BK_BRANCH if(tag&32) {
+                writeBits(raw,tag&15,tag>>8);
+            } else {
+                if(tag&15) found=i;
+                else zeros++;
+            }
+        }
+        i++;
     }
-    return 4096;
+    return found;
 }
-int deltaValue(bool Wide,uint component,uint i,uint tile) {
-    if(!Wide)return preparedAt(i);
+int wideDeltaValue(uint component,uint i,uint tile) {
     uint cacheTile=BK_STAGE_PASS==0?tile:parameter(8+tile);
     return coefficients[coefficientBase(cacheTile,component)+coefficientOffset(i)]>>16;
 }
@@ -475,93 +494,111 @@ int deltaValue(bool Wide,uint component,uint i,uint tile) {
 void golomb(inout Writer w,uint value,inout int krp) {
     uint kr=uint(krp>>3), quotient=value>>kr;
     uint count=quotient+1+kr;
-    if (count<=32) {
+    BK_BRANCH if (count<=32) {
         uint code=(0xffffffffu<<(kr+1))|(value&((1u<<kr)-1));
         writeBits(w,code,count);
     } else {
         uint unary=quotient;
-        while (unary>=32) { writeBits(w,0xffffffffu,32); unary-=32; }
-        if (unary!=0) writeBits(w,(1u<<unary)-1,unary);
+        BK_LOOP while (unary>=32) { writeBits(w,0xffffffffu,32); unary-=32; }
+        BK_BRANCH if (unary!=0) writeBits(w,(1u<<unary)-1,unary);
         writeBits(w,0,1); writeBits(w,value,kr);
     }
     // Equivalent bounded update without separate quotient==0/>1 paths.
     krp=clamp(krp+(quotient==0?-2:quotient==1?0:int(quotient)),0,80);
 }
 
-void encodeFirst(bool Wide,inout Writer w,uint c,uint tile) {
-    int kp=8,krp=8;
-        for (uint i=0;i<4096;i++) {
-            int k=kp>>3,v=deltaValue(Wide,c,i,tile);
-            uint code;
-            if(k>0) {
-                uint run=0;
-                if(Wide) {
-                    if(v==0) {
-                        uint next=nextNonzero(tile,c,i+1);
-                        run=next-i;i=next;
-                        if(i<4096)v=deltaValue(Wide,c,i,tile);
-                    }
-                } else {
-                    while(v==0) {
-                        run++;i++;
-                        if(i==4096)break;
-                        v=deltaValue(Wide,c,i,tile);
-                    }
-                }
-                while(run>=(1u<<k)) {writeBits(w,0,1);run-=1u<<k;kp=min(80,kp+4);k=kp>>3;}
-                writeBits(w,1,1);writeBits(w,run,k);
-                if(i==4096)break;
-                writeBits(w,v<0?1:0,1);
-                code=uint(abs(v)-1);kp=max(0,kp-6);
-            } else {
-                code=v<0?-v*2-1:v*2;
-                kp=code==0?min(80,kp+3):max(0,kp-3);
-            }
-            // Rejoin run and direct modes before the variable-length writer.
-            golomb(w,code,krp);
-        }
+// Specialize shared-memory and wide-memory writers at compile time so
+// independent entry points never reference uninitialized groupshared arrays.
+#define BK_DEFINE_ENCODE_FIRST(name, readValue, skipZeros) \
+void name(inout Writer w,uint c,uint tile) { \
+    int kp=8,krp=8; \
+    BK_LOOP for (uint i=0;i<4096;i++) { \
+        int k=kp>>3,v=(readValue); \
+        uint code=0; \
+        bool emit=true; \
+        BK_BRANCH if(k>0) { \
+            uint run=0; \
+            skipZeros \
+            BK_LOOP while(run>=(1u<<k)) {writeBits(w,0,1);run-=1u<<k;kp=min(80,kp+4);k=kp>>3;} \
+            writeBits(w,1,1);writeBits(w,run,k); \
+            BK_BRANCH if(i==4096) { \
+                emit=false; \
+            } else { \
+                writeBits(w,v<0?1:0,1); \
+                code=uint(abs(v)-1);kp=max(0,kp-6); \
+            } \
+        } else { \
+            code=v<0?-v*2-1:v*2; \
+            kp=code==0?min(80,kp+3):max(0,kp-3); \
+        } \
+        BK_BRANCH if(emit) golomb(w,code,krp); \
+    } \
 }
 
-void encodeStream(uint3 group,bool Wide,bool Compact) {
-    uint tile=group.x,c=group.y,segment=tile*6+c*2;
-    uint base=coefficientBase((BK_STAGE_PASS==0)?tile:parameter(8+tile),c);
-    Writer w=writer(segment),raw=writer(segment+1);
-    int kp=8,krp=8;
-    if (BK_STAGE_PASS==2) {
-        uint eventIndex=0,processedZeros=0;
-        uint eventCount=Compact?splitEvent(tile,c,0):4096;
-        for (;;) {
-            uint run=0;
-            uint record=0;
-            if(Compact) {
-                record=eventIndex<eventCount?splitEvent(tile,c,eventIndex+2):0;
-                uint zeros=eventIndex<eventCount?record>>11:splitEvent(tile,c,1);
-                run=zeros-processedZeros;processedZeros=zeros;
-            } else eventIndex=Wide?nextEvent(base,eventIndex,run,raw):cachedNextEvent(eventIndex,run,c);
-            if(eventIndex==eventCount && run==0) break;
-            uint k=kp>>3;
-            while(run>=(1u<<k)) {writeBits(w,0,1);run-=1u<<k;kp=min(80,kp+4);k=kp>>3;}
-            writeBits(w,1,1);writeBits(w,run,k);kp=max(0,kp-6);
-            if(eventIndex==eventCount) break;
-            uint tag=Compact?record&2047:Wide?upgradeTag(base,eventIndex):uint(preparedAt(eventIndex)),magnitude=tag&15,mask=(1u<<(tag>>8))-1;
-            writeBits(w,(tag>>4)&1,1);writeBits(w,0,magnitude-1);
-            if(magnitude<mask) writeBits(w,1,1);
-            eventIndex++;
-        }
-        // Pad to a byte before adding the required SRL lookahead byte.
-        if ((w.bits&7)!=0) writeBits(w,0,8-(w.bits&7));
-        writeBits(w,0,8);
-    } else {
-        encodeFirst(Wide,w,c,tile);
-    }
-    finish(w,segment);
-    if((Wide && !Compact) || BK_STAGE_PASS!=2) finish(raw,segment+1);
+BK_DEFINE_ENCODE_FIRST(encodeFirstShared, preparedAt(i),
+    BK_LOOP while(v==0 && i<4096) { run++;i++; if(i<4096)v=preparedAt(i); })
+BK_DEFINE_ENCODE_FIRST(encodeFirstWide, wideDeltaValue(c,i,tile),
+    if(v==0) { uint next=nextNonzero(tile,c,i+1); run=next-i;i=next; if(i<4096)v=wideDeltaValue(c,i,tile); })
+
+#define BK_DEFINE_ENCODE_STREAM(name, eventCountExpr, nextStep, tagExpr, encodeFirstFn, finishRawStmt) \
+void name(uint3 group) { \
+    uint tile=group.x,c=group.y,segment=tile*6+c*2; \
+    uint base=coefficientBase((BK_STAGE_PASS==0)?tile:parameter(8+tile),c); \
+    Writer w=writer(segment),raw=writer(segment+1); \
+    int kp=8; \
+    BK_PASS_BRANCH if (BK_STAGE_PASS==2) { \
+        uint eventIndex=0,processedZeros=0; \
+        uint eventCount=(eventCountExpr); \
+        bool running=true; \
+        BK_LOOP while (running) { \
+            uint run=0; \
+            uint record=0; \
+            nextStep \
+            BK_BRANCH if(eventIndex==eventCount && run==0) { \
+                running=false; \
+            } else { \
+                uint k=kp>>3; \
+                BK_LOOP while(run>=(1u<<k)) {writeBits(w,0,1);run-=1u<<k;kp=min(80,kp+4);k=kp>>3;} \
+                writeBits(w,1,1);writeBits(w,run,k);kp=max(0,kp-6); \
+                BK_BRANCH if(eventIndex==eventCount) { \
+                    running=false; \
+                } else { \
+                    uint tag=(tagExpr); \
+                    uint magnitude=tag&15,mask=(1u<<(tag>>8))-1; \
+                    writeBits(w,(tag>>4)&1,1);writeBits(w,0,magnitude-1); \
+                    BK_BRANCH if(magnitude<mask) writeBits(w,1,1); \
+                    eventIndex++; \
+                } \
+            } \
+        } \
+        BK_BRANCH if ((w.bits&7)!=0) writeBits(w,0,8-(w.bits&7)); \
+        writeBits(w,0,8); \
+    } else { \
+        encodeFirstFn(w,c,tile); \
+    } \
+    finish(w,segment); \
+    finishRawStmt \
 }
+
+BK_DEFINE_ENCODE_STREAM(encodeStreamShared, 4096u,
+    eventIndex=cachedNextEvent(eventIndex,run,c);,
+    uint(preparedAt(eventIndex)), encodeFirstShared,
+    BK_PASS_BRANCH if(BK_STAGE_PASS!=2) finish(raw,segment+1);)
+BK_DEFINE_ENCODE_STREAM(encodeStreamWide, 4096u,
+    eventIndex=nextEvent(base,eventIndex,run,raw);,
+    upgradeTag(base,eventIndex), encodeFirstWide,
+    finish(raw,segment+1);)
+BK_DEFINE_ENCODE_STREAM(encodeStreamCompact, splitEvent(tile,c,0),
+    record=eventIndex<eventCount?splitEvent(tile,c,eventIndex+2):0;
+    uint zeros=eventIndex<eventCount?record>>11:splitEvent(tile,c,1);
+    run=zeros-processedZeros;processedZeros=zeros;,
+    record&2047, encodeFirstWide,
+    BK_PASS_BRANCH if(BK_STAGE_PASS!=2) finish(raw,segment+1);)
 
 void indexStreams(uint lane) {
     uint count=parameter(0)*6,chunk=(count+63)/64;
     uint start=min(lane*chunk,count),end=min(start+chunk,count),total=0,invalid=0;
-    for(uint stream=start;stream<end;stream++) {
+    BK_LOOP for(uint stream=start;stream<end;stream++) {
         uint size=info[stream];
         if(size>segmentCapacity(stream)) invalid=1;
         info[segmentSlots()+16+stream]=total;
@@ -570,60 +607,65 @@ void indexStreams(uint lane) {
     sums[lane]=int(total);sums[64+lane]=int(invalid);
     GroupMemoryBarrierWithGroupSync();
     uint prefix=0;
-    for(uint prefixLane=0;prefixLane<lane;prefixLane++) prefix+=uint(sums[prefixLane]);
-    for(uint offsetStream=start;offsetStream<end;offsetStream++) info[segmentSlots()+16+offsetStream]+=prefix;
-    if(lane==63) info[segmentSlots()]=prefix+total;
-    if(lane==0) {
-        for(uint statusLane=0;statusLane<64;statusLane++) invalid|=uint(sums[64+statusLane]);
+    BK_LOOP for(uint prefixLane=0;prefixLane<lane;prefixLane++) prefix+=uint(sums[prefixLane]);
+    BK_LOOP for(uint offsetStream=start;offsetStream<end;offsetStream++) info[segmentSlots()+16+offsetStream]+=prefix;
+    BK_BRANCH if(lane==63) info[segmentSlots()]=prefix+total;
+    BK_BRANCH if(lane==0) {
+        BK_LOOP for(uint statusLane=0;statusLane<64;statusLane++) invalid|=uint(sums[64+statusLane]);
         info[segmentSlots()+1]=invalid;
     }
 }
 
 void packStreams(uint3 group,uint lane) {
-    if (info[segmentSlots()+1]!=0) return;
-    uint segment=group.x+group.y*1024;
-    if(segment>=parameter(0)*6) return;
-    for (uint i=lane*4;i<info[segment];i+=256)
-        output[(info[segmentSlots()+16+segment]+i)/4]=segments[outputWord(segmentOffset(segment)+i)];
+    BK_BRANCH if (info[segmentSlots()+1]==0) {
+        uint segment=group.x+group.y*1024;
+        BK_BRANCH if(segment<parameter(0)*6) {
+            BK_LOOP for (uint i=lane*4;i<info[segment];i+=256)
+                output[(info[segmentSlots()+16+segment]+i)/4]=segments[outputWord(segmentOffset(segment)+i)];
+        }
+    }
 }
 
 [numthreads(64,1,1)]
 void prepareUpgrade(uint3 group : SV_GroupID,uint lane : SV_GroupIndex) {
-    if(group.x>=parameter(0))return;
-    prepareEntropy(group,lane);
-    GroupMemoryBarrierWithGroupSync();
-    uint count=0,zeros=0,rawBits=0,end=min((lane+1)*64,upgradeCount(group.y));
-    for(uint scanIndex=lane*64;scanIndex<end;scanIndex++) {
-        uint tag=uint(preparedAt(scanIndex));
-        if(tag&32)rawBits+=tag>>8;
-        if((tag>>8)!=0 && !(tag&32)) {if(tag&15)count++;else zeros++;}
-    }
-    counts[lane]=count;zeroCounts[lane]=zeros;rawCounts[lane]=rawBits;
-    GroupMemoryBarrierWithGroupSync();
-    uint prefix=0,zeroPrefix=0,rawPrefix=0;
-    for(uint j=0;j<lane;j++){prefix+=counts[j];zeroPrefix+=zeroCounts[j];rawPrefix+=rawCounts[j];}
-    if(lane==63){segments[splitOffset(group.x,group.y,0)]=prefix+count;segments[splitOffset(group.x,group.y,1)]=zeroPrefix+zeros;}
-    uint segment=group.x*6+group.y*2+1;
-    uint rawBase=segmentOffset(segment)/4;
-    for(uint clearWord=lane;clearWord<512;clearWord+=64)segments[rawBase+clearWord]=0;
-    DeviceMemoryBarrierWithGroupSync();
-    uint packed=0;
-    for(uint eventIndex=lane*64;eventIndex<end;eventIndex++) {
-        uint tag=uint(preparedAt(eventIndex));
-        if(tag&32){
-            uint bits=tag>>8,value=tag&15,remaining=32-(rawPrefix&31);
-            if(bits<remaining)packed|=value<<(remaining-bits);
-            else {uint carry=bits-remaining;packed|=value>>carry;
-                if(packed)InterlockedOr(segments[rawBase+rawPrefix/32],networkWord(packed));
-                packed=carry?value<<(32-carry):0;}
-            rawPrefix+=bits;continue;
+    BK_BRANCH if(group.x<parameter(0)) {
+        prepareEntropy(group,lane);
+        GroupMemoryBarrierWithGroupSync();
+        uint count=0,zeros=0,rawBits=0,end=min((lane+1)*64,upgradeCount(group.y));
+        BK_LOOP for(uint scanIndex=lane*64;scanIndex<end;scanIndex++) {
+            uint tag=uint(preparedAt(scanIndex));
+            if(tag&32)rawBits+=tag>>8;
+            if((tag>>8)!=0 && !(tag&32)) {if(tag&15)count++;else zeros++;}
         }
-        if((tag>>8)==0)continue;
-        if(tag&15)segments[splitOffset(group.x,group.y,2+prefix++)]=(zeroPrefix<<11)|tag;
-        else zeroPrefix++;
+        counts[lane]=count;zeroCounts[lane]=zeros;rawCounts[lane]=rawBits;
+        GroupMemoryBarrierWithGroupSync();
+        uint prefix=0,zeroPrefix=0,rawPrefix=0;
+        BK_LOOP for(uint j=0;j<lane;j++){prefix+=counts[j];zeroPrefix+=zeroCounts[j];rawPrefix+=rawCounts[j];}
+        BK_BRANCH if(lane==63){segments[splitOffset(group.x,group.y,0)]=prefix+count;segments[splitOffset(group.x,group.y,1)]=zeroPrefix+zeros;}
+        uint segment=group.x*6+group.y*2+1;
+        uint rawBase=segmentOffset(segment)/4;
+        BK_LOOP for(uint clearWord=lane;clearWord<512;clearWord+=64)segments[rawBase+clearWord]=0;
+        DeviceMemoryBarrierWithGroupSync();
+        uint packed=0;
+        BK_LOOP for(uint eventIndex=lane*64;eventIndex<end;eventIndex++) {
+            uint tag=uint(preparedAt(eventIndex));
+            BK_BRANCH if(tag&32){
+                uint bits=tag>>8,value=tag&15,remaining=32-(rawPrefix&31);
+                BK_BRANCH if(bits<remaining)packed|=value<<(remaining-bits);
+                else {uint carry=bits-remaining;packed|=value>>carry;
+                    BK_BRANCH if(packed)InterlockedOr(segments[rawBase+rawPrefix/32],networkWord(packed));
+                    packed=carry?value<<(32-carry):0;}
+                rawPrefix+=bits;
+            } else {
+                BK_BRANCH if((tag>>8)!=0) {
+                    BK_BRANCH if(tag&15)segments[splitOffset(group.x,group.y,2+prefix++)]=(zeroPrefix<<11)|tag;
+                    else zeroPrefix++;
+                }
+            }
+        }
+        BK_BRANCH if(packed)InterlockedOr(segments[rawBase+rawPrefix/32],networkWord(packed));
+        BK_BRANCH if(lane==63)info[segment]=(rawPrefix+7)/8;
     }
-    if(packed)InterlockedOr(segments[rawBase+rawPrefix/32],networkWord(packed));
-    if(lane==63)info[segment]=(rawPrefix+7)/8;
 }
 
 #ifndef BK_TRANSFORM_INPUT
@@ -650,31 +692,32 @@ void mainResident(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
 
 [numthreads(64,1,1)]
 void encodeTiles(uint3 group : SV_GroupID,uint lane : SV_GroupIndex) {
-    if(group.x>=parameter(0))return;
-    prepareEntropy(group,lane);
-    GroupMemoryBarrierWithGroupSync();
-    if(BK_STAGE_PASS==2)prepareEvents(group,lane);
-    if(lane==0)encodeStream(group,false,false);
+    BK_BRANCH if(group.x<parameter(0)) {
+        prepareEntropy(group,lane);
+        GroupMemoryBarrierWithGroupSync();
+        BK_PASS_BRANCH if(BK_STAGE_PASS==2)prepareEvents(group,lane);
+        BK_BRANCH if(lane==0)encodeStreamShared(group);
+    }
 }
 [numthreads(64,1,1)]
 void encodeIndependent(uint3 group : SV_GroupID,uint lane : SV_GroupIndex) {
     // Match the GPU-selected sparse grid on every backend.
     group.x=(parameter(1)&2)!=0 && parameter(0)<128?
         group.x+lane*min(parameter(0),(parameter(5)+63)/64):group.x*64+lane;
-    if(group.x<parameter(0))encodeStream(group,true,false);
+    BK_BRANCH if(group.x<parameter(0))encodeStreamWide(group);
 }
 [numthreads(1,1,1)]
 void encodeIndependentSparse(uint3 group : SV_GroupID,uint lane : SV_GroupIndex) {
-    if(group.x<parameter(0))encodeStream(group,true,false);
+    BK_BRANCH if(group.x<parameter(0))encodeStreamWide(group);
 }
 [numthreads(64,1,1)]
 void encodeUpgrade(uint3 group : SV_GroupID,uint lane : SV_GroupIndex) {
     group.x=group.x*64+lane;
-    if(group.x<parameter(0))encodeStream(group,true,true);
+    BK_BRANCH if(group.x<parameter(0))encodeStreamCompact(group);
 }
 [numthreads(1,1,1)]
 void encodeUpgradeSparse(uint3 group : SV_GroupID,uint lane : SV_GroupIndex) {
-    if(group.x<parameter(0))encodeStream(group,true,true);
+    BK_BRANCH if(group.x<parameter(0))encodeStreamCompact(group);
 }
 [numthreads(64,1,1)]
 void indexSegments(uint3 group : SV_GroupID,uint lane : SV_GroupIndex) {indexStreams(lane);}

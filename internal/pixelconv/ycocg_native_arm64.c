@@ -87,14 +87,13 @@ static void edge(uint8_t *dst, const uint8_t *first, const uint8_t *uv, int fs, 
     dst[w * h + i] = (uint8_t)(co >> 3);
     dst[w * h + cw * ch + i] = (uint8_t)(cg >> 4);
 }
-void bk_ycocg420(int unused, int nv12, uint8_t *dst, const uint8_t *first, const uint8_t *uv,
+void bk_ycocg420(int simd, int nv12, uint8_t *dst, const uint8_t *first, const uint8_t *uv,
                  int fs, int us, int w, int h) {
-    (void)unused;
     const int cw = (w + 1) / 2, ch = (h + 1) / 2;
     for (int y = 0; y < h; y += 2) {
         const int yb = y + 1 < h ? y + 1 : y;
         int x = 0;
-        for (; x + 4 <= w; x += 4) {
+        for (; simd >= 0 && x + 4 <= w; x += 4) {
             rgb4 a, b;
             if (nv12) {
                 int32x4_t c = uv4(uv + (y / 2) * us + x);
@@ -114,10 +113,9 @@ void bk_ycocg420(int unused, int nv12, uint8_t *dst, const uint8_t *first, const
             edge(dst, first, uv, fs, us, w, h, x, y, nv12);
     }
 }
-void bk_planar_delta(int unused, uint8_t *dst, const uint8_t *row, const uint8_t *prev, int size) {
-    (void)unused;
+void bk_planar_delta(int simd, uint8_t *dst, const uint8_t *row, const uint8_t *prev, int size) {
     int i = 0;
-    for (; i + 16 <= size; i += 16) {
+    for (; simd >= 0 && i + 16 <= size; i += 16) {
         uint8x16_t d = vsubq_u8(vld1q_u8(row + i), vld1q_u8(prev + i));
         uint8x16_t sign = vcltq_s8(vreinterpretq_s8_u8(d), vdupq_n_s8(0));
         vst1q_u8(dst + i, veorq_u8(vaddq_u8(d, d), sign));

@@ -94,7 +94,7 @@ func TestProgressiveNV12ICT(t *testing.T) {
 }
 
 func TestProgressiveNV12Wire(t *testing.T) {
-	for _, backend := range []string{"go", "native-scalar", "native-sse2", "native-ssse3", "native-sse41", "native-sse42", "native-avx2", "native-avx512", "native"} {
+	for _, backend := range []string{"native-scalar", "native-sse2", "native-ssse3", "native-sse41", "native-sse42", "native-avx2", "native-avx512", "native"} {
 		t.Run(backend, func(t *testing.T) {
 			t.Setenv("ANYKVM_RDP_PROGRESSIVE_BACKEND", backend)
 			for q := 6; q <= 15; q++ {
@@ -136,11 +136,11 @@ func TestProgressiveNV12Wire(t *testing.T) {
 	}
 }
 
-func TestProgressiveNV12ValidationAndFallback(t *testing.T) {
+func TestProgressiveNV12ValidationAndInputSwitch(t *testing.T) {
 	const w, h = 67, 53
 	pixels := progressiveNV12Pixels(w, h, "gradient")
 	rects := dirtyProgressiveRectsFormat(pixels, nil, w, h, progressiveNV12)
-	native := &failedProgressiveCodec{}
+	native := newScalarProgressiveCodec(8)
 	e := &progressiveEncoder{native: native, first: true, quantization: 8}
 	defer e.close()
 	if _, err := e.encodeFormat(pixels[:len(pixels)-1], w, h, rects, 1, progressiveNV12); err == nil {
@@ -151,8 +151,8 @@ func TestProgressiveNV12ValidationAndFallback(t *testing.T) {
 	}
 	bgra, _ := bitmapBGRA(pixels, w, h, "nv12")
 	got, err := e.encodeFormat(pixels, w, h, rects, 1, progressiveNV12)
-	if err != nil || !bytes.Equal(got, encodeProgressiveRects(bgra, w, h, rects, 1, true, 8)) || !native.closed {
-		t.Fatalf("NV12 fallback changed output: %v", err)
+	if err != nil || !bytes.Equal(got, encodeProgressiveRects(bgra, w, h, rects, 1, true, 8)) {
+		t.Fatalf("native NV12 output changed: %v", err)
 	}
 	// A subsequent RGB source uses the same Progressive context safely.
 	got, err = e.encode(bgra, w, h, rects, 2)

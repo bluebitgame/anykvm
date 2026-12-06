@@ -23,6 +23,9 @@
 #ifndef BK_COMPARE_THREADS
 #define BK_COMPARE_THREADS 64
 #endif
+#ifndef BK_COMPARE_NON_GRAY
+#define BK_COMPARE_NON_GRAY(pixel) false
+#endif
 #define BK_COMPARE_WIDTH compareWidth()
 #define BK_COMPARE_HEIGHT compareHeight()
 #define BK_COMPARE_FORCE compareForce()
@@ -42,6 +45,9 @@ groupshared BK_COMPARE_COLOR_TYPE groupColor;
 [numthreads(64,1,1)]
 void compareTile(uint3 dispatchGroup : SV_GroupID,uint lane : SV_GroupIndex) {
     uint3 group=ANYKVM_COMPARE_GROUP(dispatchGroup);
+#ifdef ANYKVM_COMPARE_SKIP
+    ANYKVM_COMPARE_SKIP(group,lane)
+#endif
     // ANYKVM_COMPARE_BODY
     if (lane==0) compareFlag(group.y*((width+63)/64)+group.x,comparison);
 }

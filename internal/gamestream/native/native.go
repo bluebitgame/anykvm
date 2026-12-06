@@ -14,19 +14,41 @@ import "C"
 
 import (
 	"errors"
+	"fmt"
+	"io"
+	"net"
+	"strconv"
 	"sync"
+	"syscall"
 	"unsafe"
 )
 
 var once sync.Once
 var initErr error
 
-type Host struct{ ptr *C.ENetHost }
+// ErrTemporarySend marks a datagram that could not be queued right now.
+// Real-time media may discard it and continue at the next scheduled deadline.
+var ErrTemporarySend = errors.New("temporary media UDP send failure")
+
+func udpSendError(code int) error {
+	err := syscall.Errno(code)
+	if C.bk_udp_temporary_error(C.int(code)) != 0 {
+		return fmt.Errorf("%w: %w", ErrTemporarySend, err)
+	}
+	return err
+}
+
+type Host struct {
+	ptr      *C.ENetHost
+	socketMu sync.RWMutex // Protect concurrent raw media writes against Close.
+	addr     *net.UDPAddr
+}
 type Event struct {
 	Type        int
 	Peer        uint32
 	ConnectData uint32
 	Address     string
+	Port        int
 	Data        []byte
 	Channel     uint8
 }
@@ -35,6 +57,7 @@ const (
 	Connect    = 1
 	Disconnect = 2
 	Receive    = 3
+	MediaProbe = 4
 )
 
 func initialize() error {
@@ -57,10 +80,13 @@ func NewHost(ip string, port int) (*Host, error) {
 	if h == nil {
 		return nil, errors.New("ENet bind failed")
 	}
-	return &Host{h}, nil
+	addr, _ := net.ResolveUDPAddr("udp", net.JoinHostPort(ip, strconv.Itoa(int(C.bk_port(h)))))
+	return &Host{ptr: h, addr: addr}, nil
 }
 func (h *Host) Port() int { return int(C.bk_port(h.ptr)) }
 func (h *Host) Close() {
+	h.socketMu.Lock()
+	defer h.socketMu.Unlock()
 	if h.ptr != nil {
 		C.enet_host_destroy(h.ptr)
 		h.ptr = nil
@@ -75,6 +101,14 @@ func (h *Host) Poll(ms int) (Event, error) {
 	if n == 0 {
 		return Event{}, nil
 	}
+	if int(e._type) == MediaProbe {
+		var ip [128]C.char
+		var port [16]C.char
+		C.bk_probe_address(h.ptr, &ip[0], 128, &port[0], 16)
+		p, _ := strconv.Atoi(C.GoString(&port[0]))
+		return Event{Type: MediaProbe, Address: C.GoString(&ip[0]), Port: p,
+			Data: C.GoBytes(unsafe.Pointer(h.ptr.receivedData), C.int(h.ptr.receivedDataLength))}, nil
+	}
 	var addr [128]C.char
 	C.bk_address(e.peer, &addr[0], 128)
 	v := Event{Type: int(e._type), Peer: uint32(e.peer.incomingPeerID), ConnectData: uint32(e.data), Address: C.GoString(&addr[0]), Channel: uint8(e.channelID)}
@@ -83,6 +117,68 @@ func (h *Host) Poll(ms int) (Event, error) {
 		C.enet_packet_destroy(e.packet)
 	}
 	return v, nil
+}
+
+// SharedSocket enables media probe interception. Poll remains owned by the
+// control goroutine; the returned socket only sends raw UDP datagrams.
+func (h *Host) SharedSocket() *DatagramSocket {
+	C.bk_shared_udp(h.ptr)
+	return &DatagramSocket{host: h}
+}
+
+type DatagramSocket struct{ host *Host }
+
+func (s *DatagramSocket) LocalAddr() net.Addr { return s.host.addr }
+func (s *DatagramSocket) WriteToUDP(data []byte, peer *net.UDPAddr) (int, error) {
+	if peer == nil || peer.Port < 1 || peer.Port > 65535 {
+		return 0, errors.New("invalid media UDP destination")
+	}
+	ip := peer.IP.To16()
+	if ip == nil || len(data) == 0 || len(data) > 65507 {
+		return 0, errors.New("invalid media UDP address or packet")
+	}
+	var scope uint32
+	if peer.Zone != "" {
+		iface, err := net.InterfaceByName(peer.Zone)
+		if err != nil {
+			return 0, err
+		}
+		scope = uint32(iface.Index)
+	}
+	h := s.host
+	h.socketMu.RLock()
+	defer h.socketMu.RUnlock()
+	if h.ptr == nil {
+		return 0, net.ErrClosed
+	}
+	result := C.bk_udp_write(h.ptr, (*C.uchar)(unsafe.Pointer(&ip[0])), C.uint(peer.Port), C.uint(scope), unsafe.Pointer(&data[0]), C.size_t(len(data)))
+	n := int(result.sent)
+	if n < 0 {
+		return 0, &net.OpError{Op: "write", Net: "udp", Source: s.LocalAddr(), Addr: peer, Err: udpSendError(int(result.error))}
+	}
+	if n != len(data) {
+		return n, io.ErrShortWrite
+	}
+	return n, nil
+}
+
+// Control is used by the macOS pacer to duplicate the shared socket.
+func (s *DatagramSocket) SyscallConn() (syscall.RawConn, error) { return s, nil }
+func (s *DatagramSocket) Control(f func(uintptr)) error {
+	h := s.host
+	h.socketMu.RLock()
+	defer h.socketMu.RUnlock()
+	if h.ptr == nil {
+		return net.ErrClosed
+	}
+	f(uintptr(h.ptr.socket))
+	return nil
+}
+func (s *DatagramSocket) Read(func(uintptr) bool) error {
+	return errors.New("shared UDP reads belong to ENet")
+}
+func (s *DatagramSocket) Write(func(uintptr) bool) error {
+	return errors.New("use WriteToUDP for shared UDP")
 }
 func (h *Host) Send(peer uint32, data []byte) error {
 	if len(data) == 0 {

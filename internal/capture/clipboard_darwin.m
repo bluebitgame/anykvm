@@ -83,9 +83,9 @@ int bk_clipboard_read_rich(char **html, size_t *html_length, char **rtf, size_t 
     return status;
 }
 
-int bk_clipboard_write_rich(const char *html, size_t html_length, const char *rtf, size_t rtf_length, uint64_t *revision) {
+int bk_clipboard_write_rich(const char *html, size_t html_length, const char *rtf, size_t rtf_length, const char *text, size_t text_length, uint64_t *revision) {
     __block int status = 0;
-    if ((!html && html_length) || (!rtf && rtf_length) || html_length > (16 << 20) || rtf_length > (16 << 20)) return 0;
+    if ((!html && html_length) || (!rtf && rtf_length) || html_length > (16 << 20) || rtf_length > (16 << 20) || (!text && text_length) || text_length > (16 << 20)) return 0;
     void (^write)(void) = ^{
         @autoreleasepool {
             NSPasteboard *board = [NSPasteboard generalPasteboard];
@@ -98,8 +98,13 @@ int bk_clipboard_write_rich(const char *html, size_t html_length, const char *rt
             if (rtf_data) ok = ok && [board setData:rtf_data forType:NSPasteboardTypeRTF];
             NSAttributedString *attributed = nil;
             if (rtf_data) attributed = [[NSAttributedString alloc] initWithRTF:rtf_data documentAttributes:NULL];
-            else if (html_data) attributed = [[NSAttributedString alloc] initWithHTML:html_data documentAttributes:NULL];
+            // HTML's AppKit importer starts a synchronous XPC service and can
+            // block display notifications on cold start. The caller supplies
+            // its text fallback without invoking a renderer or loading URLs.
+            NSString *plain = text ? [[NSString alloc] initWithBytes:text length:text_length encoding:NSUTF8StringEncoding] : nil;
             if (attributed) ok = ok && [board setString:attributed.string forType:NSPasteboardTypeString];
+            else if (plain) ok = ok && [board setString:plain forType:NSPasteboardTypeString];
+            [plain release];
             [attributed release];
             status = ok ? 1 : 0;
             *revision = (uint64_t)board.changeCount;

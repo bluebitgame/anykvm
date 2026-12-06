@@ -21,7 +21,7 @@ const (
 )
 
 // TileQuality describes completion of an encoder's coefficient/precision stages,
-// not RGB fidelity or a JPEG quality parameter. 25 is reserved for future use.
+// not RGB fidelity or a JPEG quality parameter. 25 starts the MaxCompression quality ladder.
 type TileQuality uint8
 
 const (

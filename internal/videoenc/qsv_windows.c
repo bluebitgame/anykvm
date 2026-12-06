@@ -5,6 +5,10 @@
 #include "vendor_windows.h"
 #include <cfgmgr32.h>
 #include <malloc.h>
+// Ported from QsvMft: initialization-only ownership tracking and restoration.
+static void qsv_audit(const char *message) { fprintf(stderr, "videoenc: %s\n", message); }
+#include "qsv_thread_priority_windows.h"
+static SRWLOCK qsv_initialization_lock = SRWLOCK_INIT;
 
 typedef struct {
     ID3D11Texture2D *texture;
@@ -18,7 +22,19 @@ typedef struct bk_qsv_pool {
 } bk_qsv_pool;
 
 typedef struct {
+    bk_qsv_mid input;
+    mfxFrameSurface1 surface;
+    mfxBitstream bitstream;
+    mfxSyncPoint point;
+    mfxEncodeCtrl control;
+    bk_vendor_timing timing;
+    uint64_t id;
+    ULONGLONG deadline;
+} bk_qsv_slot;
+
+typedef struct {
     bk_vendor_options options;
+    qsv_priority_scope thread_priority;
     HMODULE module;
     mfxSession session;
     ID3D11Device *device;
@@ -39,20 +55,30 @@ typedef struct {
     mfxBitstream bitstream;
     ID3D11Query *completion;
     int compatibility;
-    int trace;
+    int picture_qp;
+    volatile LONG64 map_calls, map_ticks, map_max;
+    mfxEncodeCtrl control;
+    bk_qsv_slot slots[2];
+    unsigned head, pending;
+    int pipeline;
+    HMODULE timer_module;
+    UINT (WINAPI *end_period)(UINT);
+    int timer_active;
     void *cpu_fallback;
     uint8_t *pixels;
     uint64_t frame, clock, remainder;
 } bk_qsv;
 
+void bk_qsv_picture_qp(void *opaque, int qp) { ((bk_qsv *)opaque)->picture_qp = qp == 0 ? 1 : qp; }
+void bk_qsv_map_stats(void *opaque, int64_t *calls, int64_t *ticks, int64_t *maximum) {
+    bk_qsv *e = opaque;
+    *calls = InterlockedCompareExchange64(&e->map_calls, 0, 0);
+    *ticks = InterlockedCompareExchange64(&e->map_ticks, 0, 0);
+    *maximum = InterlockedCompareExchange64(&e->map_max, 0, 0);
+}
 static void bk_qsv_stage(bk_qsv *e, const char *stage) {
     if (!e || !e->compatibility) return;
     bk_vendor_phase(&e->options, stage);
-    if (e->trace) {
-        fprintf(stderr, "videoenc: QSV stage=%s frame=%llu thread=%lu\n", stage,
-                (unsigned long long)e->frame, (unsigned long)GetCurrentThreadId());
-        fflush(stderr);
-    }
 }
 
 // External NV12 allocation never creates staging resources or maps desktop
@@ -155,8 +181,22 @@ static mfxStatus MFX_CDECL bk_qsv_lock(mfxHDL opaque, mfxMemId memory, mfxFrameD
     if (!mid || !mid->bitstream || !data || mid->mapped)
         return MFX_ERR_LOCK_MEMORY;
     D3D11_MAPPED_SUBRESOURCE mapped = {0};
-    if (FAILED(ID3D11DeviceContext_Map(e->context, (ID3D11Resource *)mid->bitstream, 0, D3D11_MAP_READ, 0, &mapped)))
-        return MFX_ERR_LOCK_MEMORY;
+    LARGE_INTEGER started, ended;
+    if (e->options.timing) QueryPerformanceCounter(&started);
+    HRESULT hr = ID3D11DeviceContext_Map(e->context, (ID3D11Resource *)mid->bitstream, 0, D3D11_MAP_READ, 0, &mapped);
+    if (e->options.timing) {
+        QueryPerformanceCounter(&ended);
+        LONG64 elapsed = ended.QuadPart - started.QuadPart;
+        InterlockedIncrement64(&e->map_calls);
+        InterlockedAdd64(&e->map_ticks, elapsed);
+        LONG64 old = InterlockedCompareExchange64(&e->map_max, 0, 0);
+        while (elapsed > old) {
+            LONG64 seen = InterlockedCompareExchange64(&e->map_max, elapsed, old);
+            if (seen == old) break;
+            old = seen;
+        }
+    }
+    if (FAILED(hr)) return MFX_ERR_LOCK_MEMORY;
     mid->mapped = 1;
     data->Y = mapped.pData;
     data->Pitch = (mfxU16)mapped.RowPitch;
@@ -258,6 +298,7 @@ static void bk_qsv_close(void *opaque) {
     bk_qsv *e = opaque;
     if (!e)
         return;
+    qsv_priority_restore(&e->thread_priority);
     if (e->cpu_fallback) bk_qsv_legacy_api.close(e->cpu_fallback);
     if (e->session) {
         if (e->close_encoder)
@@ -265,6 +306,10 @@ static void bk_qsv_close(void *opaque) {
         e->close_session(e->session);
     }
     bk_d3d_converter_close(&e->converter);
+    for (unsigned i=0;i<2;i++) {
+        if(e->slots[i].input.texture) ID3D11Texture2D_Release(e->slots[i].input.texture);
+        _aligned_free(e->slots[i].bitstream.Data);
+    }
     while (e->pools) {
         bk_qsv_pool *pool = e->pools;
         e->pools = pool->next;
@@ -282,6 +327,8 @@ static void bk_qsv_close(void *opaque) {
         ID3D11Device_Release(e->device);
     if (e->module)
         FreeLibrary(e->module);
+    if (e->timer_active) e->end_period(1);
+    if (e->timer_module) FreeLibrary(e->timer_module);
     free(e);
 }
 
@@ -384,10 +431,9 @@ static void *bk_qsv_open_mode(const bk_vendor_options *o, char *error, size_t ca
         snprintf(error, capacity, "out of memory");
         return NULL;
     }
+    AcquireSRWLockExclusive(&qsv_initialization_lock);
     e->options = *o;
     e->compatibility = compatibility;
-    wchar_t trace[2] = {0};
-    e->trace = compatibility && GetEnvironmentVariableW(L"ANYKVM_QSV_TRACE", trace, 2) == 1 && trace[0] == L'1';
     UINT ordinal = 0, device_id = 0;
     HRESULT hr = S_OK;
     if (compatibility) {
@@ -435,6 +481,7 @@ static void *bk_qsv_open_mode(const bk_vendor_options *o, char *error, size_t ca
             snprintf(error, capacity, "legacy Intel runtime cannot initialize the selected D3D11 hardware adapter");
             goto failed;
         }
+        qsv_priority_begin(&e->thread_priority);
         api.Major = 1;
         QSV_TRY(basic_init(implementations[ordinal] | MFX_IMPL_VIA_D3D11, &api, &e->session));
         mfxIMPL actual = 0;
@@ -507,11 +554,13 @@ static void *bk_qsv_open_mode(const bk_vendor_options *o, char *error, size_t ca
     e->allocator.GetHDL = bk_qsv_handle;
     QSV_TRY(e->set_allocator(e->session, &e->allocator));
     mfxVideoParam params = {0};
-    params.AsyncDepth = 1;
+    wchar_t pipeline[2] = {0};
+    e->pipeline = compatibility && GetEnvironmentVariableW(L"ANYKVM_QSV_ASYNC",pipeline,2)==1 && pipeline[0]==L'1';
+    params.AsyncDepth = e->pipeline ? 2 : 1;
     params.IOPattern = MFX_IOPATTERN_IN_VIDEO_MEMORY;
     params.mfx.CodecId = o->codec == 2 ? MFX_CODEC_AV1 : o->codec == 1 ? MFX_CODEC_HEVC : MFX_CODEC_AVC;
     params.mfx.CodecProfile = o->codec == 2 ? MFX_PROFILE_AV1_MAIN : o->codec == 1 ? MFX_PROFILE_HEVC_MAIN : MFX_PROFILE_AVC_BASELINE;
-    params.mfx.TargetUsage = MFX_TARGETUSAGE_BEST_SPEED;
+    params.mfx.TargetUsage = o->target_usage;
     params.mfx.GopPicSize = (mfxU16)(((uint64_t)o->num * 2 + o->den - 1) / o->den);
     params.mfx.GopRefDist = 1;
     params.mfx.GopOptFlag = MFX_GOP_CLOSED;
@@ -519,6 +568,16 @@ static void *bk_qsv_open_mode(const bk_vendor_options *o, char *error, size_t ca
     mfxU16 multiplier = (mfxU16)((o->bitrate + 65534) / 65535);
     if (!compatibility) params.mfx.BRCParamMultiplier = multiplier;
     params.mfx.TargetKbps = params.mfx.MaxKbps = (mfxU16)((o->bitrate + multiplier - 1) / multiplier);
+    if (compatibility && o->low_latency && !o->legacy_qsv_rdp) {
+        // API 1.4 lacks LowDelayBRC, but supports the original HRD fields.
+        // Its default two-second buffer permits huge periodic IDRs that stall
+        // GameStream's paced UDP sender despite a low average bitrate.
+        // A quarter-second HRD is supported by older drivers that cannot
+        // maintain CBR with a one-picture buffer. Start it half full.
+        uint64_t buffer = ((uint64_t)o->bitrate + 31) / 32;
+        params.mfx.BufferSizeInKB = (mfxU16)(buffer < 1 ? 1 : buffer > 65535 ? 65535 : buffer);
+        params.mfx.InitialDelayInKB = (params.mfx.BufferSizeInKB + 1) / 2;
+    }
     mfxFrameInfo *info = &params.mfx.FrameInfo;
     info->FourCC = MFX_FOURCC_NV12;
     info->ChromaFormat = MFX_CHROMAFORMAT_YUV420;
@@ -530,12 +589,25 @@ static void *bk_qsv_open_mode(const bk_vendor_options *o, char *error, size_t ca
     info->CropH = o->height;
     info->FrameRateExtN = o->num;
     info->FrameRateExtD = o->den;
+    // CQP fields overlap bitrate storage; assign only after all HRD/bitrate fields.
+    if (o->cqp) {
+        params.mfx.RateControlMethod = MFX_RATECONTROL_CQP;
+        params.mfx.QPI = params.mfx.QPP = params.mfx.QPB = o->qp;
+    }
+    mfxExtVideoSignalInfo signal = {0};
+    signal.Header.BufferId = MFX_EXTBUFF_VIDEO_SIGNAL_INFO;
+    signal.Header.BufferSz = sizeof(signal);
+    signal.VideoFormat = 5;
+    signal.VideoFullRange = o->full_range;
+    signal.ColourDescriptionPresent = 1;
+    signal.ColourPrimaries = signal.TransferCharacteristics = signal.MatrixCoefficients = BK_VIDEO_BT709;
     mfxExtCodingOption coding = {0};
     mfxExtCodingOption2 coding2 = {0};
     mfxExtCodingOption3 coding3 = {0};
     mfxExtAV1BitstreamParam av1_bitstream = {0};
-    mfxExtBuffer *extensions[] = {(mfxExtBuffer *)&coding, (mfxExtBuffer *)&coding2, (mfxExtBuffer *)&coding3,
-                                  (mfxExtBuffer *)&av1_bitstream};
+    mfxExtBuffer *extensions[5];
+    params.ExtParam = extensions; params.NumExtParam = 0;
+    if (o->codec == 0) extensions[params.NumExtParam++] = (mfxExtBuffer *)&signal;
     coding.Header.BufferId = MFX_EXTBUFF_CODING_OPTION;
     coding.Header.BufferSz = sizeof(coding);
     coding2.Header.BufferId = MFX_EXTBUFF_CODING_OPTION2;
@@ -548,16 +620,34 @@ static void *bk_qsv_open_mode(const bk_vendor_options *o, char *error, size_t ca
     av1_bitstream.WriteIVFHeaders = MFX_CODINGOPTION_OFF;
     if (compatibility) {
         // API 1.4 does not support CodingOption2/3 or modern low-delay extensions.
+        if (o->legacy_qsv_rdp && o->codec == 0) {
+            // API 1.0 CodingOption fields: match constrained Baseline RDP
+            // fixtures at the encoder, rather than relabeling encoded slices.
+            // API 1.4 recognizes this profile enum; adding constraint-set0 to
+            // the request makes this driver silently clear all constraints.
+            params.mfx.CodecProfile = MFX_PROFILE_AVC_CONSTRAINED_BASELINE;
+            coding.CAVLC = MFX_CODINGOPTION_ON;
+            coding.NalHrdConformance = MFX_CODINGOPTION_OFF;
+            coding.VuiNalHrdParameters = MFX_CODINGOPTION_OFF;
+            coding.PicTimingSEI = MFX_CODINGOPTION_OFF;
+            coding.MaxDecFrameBuffering = 1;
+            extensions[params.NumExtParam++] = (mfxExtBuffer *)&coding;
+        }
         mfxStatus(MFX_CDECL *query)(mfxSession, mfxVideoParam *, mfxVideoParam *) =
             (void *)GetProcAddress(e->module, "MFXVideoENCODE_Query");
         mfxStatus(MFX_CDECL *query_surfaces)(mfxSession, mfxVideoParam *, mfxFrameAllocRequest *) =
             (void *)GetProcAddress(e->module, "MFXVideoENCODE_QueryIOSurf");
         if (!query || !query_surfaces) { snprintf(error, capacity, "legacy Intel runtime missing encode queries"); goto failed; }
         mfxVideoParam requested = params;
+        mfxExtVideoSignalInfo requested_signal = signal;
+        mfxExtBuffer *requested_extensions[5];
+        memcpy(requested_extensions, extensions, params.NumExtParam * sizeof(*extensions));
+        if (o->codec == 0) requested_extensions[0] = (mfxExtBuffer *)&requested_signal;
+        requested.ExtParam = requested_extensions;
         QSV_TRY(query(e->session, &requested, &params));
         mfxFrameAllocRequest allocation = {0};
         QSV_TRY(query_surfaces(e->session, &params, &allocation));
-        if (allocation.NumFrameMin > 1) {
+        if (allocation.NumFrameMin > (e->pipeline ? 2 : 1)) {
             snprintf(error, capacity, "legacy Intel runtime requires buffered GPU input"); goto failed;
         }
     } else if (o->codec == 0) {
@@ -565,26 +655,50 @@ static void *bk_qsv_open_mode(const bk_vendor_options *o, char *error, size_t ca
         coding.MaxDecFrameBuffering = 1;
         coding2.RepeatPPS = MFX_CODINGOPTION_ON;
         coding2.AdaptiveI = coding2.AdaptiveB = MFX_CODINGOPTION_OFF;
-        params.ExtParam = extensions;
-        params.NumExtParam = 3;
+        extensions[params.NumExtParam++] = (mfxExtBuffer *)&coding;
+        extensions[params.NumExtParam++] = (mfxExtBuffer *)&coding2;
+        extensions[params.NumExtParam++] = (mfxExtBuffer *)&coding3;
     } else if (o->codec == 1) {
         coding2.RepeatPPS = MFX_CODINGOPTION_ON;
         coding2.AdaptiveI = coding2.AdaptiveB = MFX_CODINGOPTION_OFF;
-        params.ExtParam = &extensions[1];
-        params.NumExtParam = 2;
+        extensions[params.NumExtParam++] = (mfxExtBuffer *)&coding2;
+        extensions[params.NumExtParam++] = (mfxExtBuffer *)&coding3;
     } else {
-        params.ExtParam = &extensions[2];
-        params.NumExtParam = 2;
+        extensions[params.NumExtParam++] = (mfxExtBuffer *)&coding3;
+        extensions[params.NumExtParam++] = (mfxExtBuffer *)&av1_bitstream;
+    }
+    if (!compatibility) {
+        mfxStatus(MFX_CDECL *query)(mfxSession, mfxVideoParam *, mfxVideoParam *) = (void *)GetProcAddress(e->module, "MFXVideoENCODE_Query");
+        if (!query) { snprintf(error, capacity, "Intel runtime missing encoder query"); goto failed; }
+        mfxVideoParam requested = params;
+        mfxExtVideoSignalInfo requested_signal = signal;
+        mfxExtBuffer *requested_extensions[5];
+        memcpy(requested_extensions, extensions, params.NumExtParam * sizeof(*extensions));
+        if (o->codec == 0) requested_extensions[0] = (mfxExtBuffer *)&requested_signal;
+        requested.ExtParam = requested_extensions;
+        QSV_TRY(query(e->session, &requested, &params));
     }
     QSV_TRY(e->init_encoder(e->session, &params));
     QSV_TRY(e->get_params(e->session, &params));
-    if (params.IOPattern != MFX_IOPATTERN_IN_VIDEO_MEMORY || params.AsyncDepth != 1 || params.mfx.GopRefDist != 1 ||
-        params.mfx.RateControlMethod != MFX_RATECONTROL_CBR || info->Width < o->width || info->Height < o->height ||
+    if (params.IOPattern != MFX_IOPATTERN_IN_VIDEO_MEMORY || params.AsyncDepth != (e->pipeline ? 2 : 1) || params.mfx.GopRefDist != 1 ||
+        params.mfx.RateControlMethod != (o->cqp ? MFX_RATECONTROL_CQP : MFX_RATECONTROL_CBR) || info->Width < o->width || info->Height < o->height ||
         info->Width > 8192 || info->Height > 8192 || info->FourCC != MFX_FOURCC_NV12 || info->CropW != o->width ||
         info->CropH != o->height) {
         snprintf(error, capacity, "Intel runtime changed the low-delay NV12 configuration");
         goto failed;
     }
+    if (o->codec == 0 && (signal.VideoFullRange != o->full_range || signal.ColourDescriptionPresent != 1 ||
+        signal.VideoFormat != 5 || signal.ColourPrimaries != BK_VIDEO_BT709 || signal.TransferCharacteristics != BK_VIDEO_BT709 ||
+        signal.MatrixCoefficients != BK_VIDEO_BT709)) {
+        snprintf(error, capacity, "Intel runtime did not retain required BT.709 range metadata"); goto failed;
+    }
+    if (o->cqp && (params.mfx.QPI != o->qp || params.mfx.QPP != o->qp || params.mfx.QPB != o->qp)) {
+        snprintf(error, capacity, "Intel runtime changed requested CQP values"); goto failed;
+    }
+    fprintf(stderr, "videoenc: QSV initialized compatibility=%d codec=%d rate_control=%u target_usage=%u requested_usage=%d qp=%d full_range=%d bt709=%d worker_priority=%d\n",
+        compatibility, o->codec, params.mfx.RateControlMethod, params.mfx.TargetUsage, o->target_usage, o->cqp ? o->qp : -1,
+        o->codec == 0 ? o->full_range : -1, o->codec == 0, GetThreadPriority(GetCurrentThread()));
+    e->picture_qp = -1;
     e->surface.Info = *info;
     size_t pixels = (size_t)info->Width * info->Height;
     e->pixels = _aligned_malloc(pixels * 3 / 2, 32);
@@ -613,13 +727,21 @@ static void *bk_qsv_open_mode(const bk_vendor_options *o, char *error, size_t ca
         D3D11_QUERY_DESC query = {.Query = D3D11_QUERY_EVENT};
         hr = ID3D11Device_CreateQuery(e->device, &query, &e->completion);
         if (FAILED(hr)) { snprintf(error, capacity, "legacy GPU completion query failed: 0x%08lx", (unsigned long)hr); goto failed; }
-        fprintf(stderr, "videoenc: Intel QSV compatibility API %u.%u, D3D11 feature_level=0x%04x adapter=%u device=%04x, dimensions=%dx%d, RT-only NV12 GPU input; VideoProcessor conversion\n",
-            api.Major, api.Minor, (unsigned)ID3D11Device_GetFeatureLevel(e->device), ordinal, device_id, o->width, o->height);
-        fflush(stderr);
+        // Keep the completion barrier, but avoid coarse Sleep(1) polling while
+        // this compatibility session is active. Release the request on close.
+        e->timer_module = LoadLibraryExW(L"winmm.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (e->timer_module) {
+            UINT (WINAPI *begin_period)(UINT) = (void *)GetProcAddress(e->timer_module, "timeBeginPeriod");
+            e->end_period = (void *)GetProcAddress(e->timer_module, "timeEndPeriod");
+            if (begin_period && e->end_period) e->timer_active = begin_period(1) == 0;
+        }
     }
+    if (compatibility) qsv_priority_end(&e->thread_priority, e->module);
+    ReleaseSRWLockExclusive(&qsv_initialization_lock);
     return e;
 failed:
     bk_qsv_close(e);
+    ReleaseSRWLockExclusive(&qsv_initialization_lock);
     return NULL;
 }
 
@@ -630,8 +752,9 @@ static void *bk_qsv_compat_open(const bk_vendor_options *o, char *error, size_t 
     return bk_qsv_open_mode(o, error, capacity, 1);
 }
 
-static int bk_qsv_complete(bk_qsv *e, char *error, size_t capacity) {
+static int bk_qsv_complete(bk_qsv *e, const bk_vendor_options *o, char *error, size_t capacity) {
     if (!e->completion) return 0;
+    BK_MARK(o, input_wait_start);
     bk_qsv_stage(e, "D3D11 input completion");
     ID3D11DeviceContext_End(e->context, (ID3D11Asynchronous *)e->completion);
     ID3D11DeviceContext_Flush(e->context);
@@ -643,6 +766,7 @@ static int bk_qsv_complete(bk_qsv *e, char *error, size_t capacity) {
         Sleep(1);
     }
     if (FAILED(hr)) { snprintf(error, capacity, "legacy QSV GPU input completion failed: 0x%08lx", (unsigned long)hr); return -1; }
+    BK_MARK(o, input_wait_end);
     bk_qsv_stage(e, "D3D11 input complete");
     return 0;
 }
@@ -655,16 +779,17 @@ static int bk_qsv_submit(bk_qsv *e, int force, uint8_t **output, size_t *size, c
     e->remainder %= e->options.num;
     e->bitstream.DataLength = e->bitstream.DataOffset = 0;
     if (e->compatibility) e->bitstream.TimeStamp = (mfxU64)MFX_TIMESTAMP_UNKNOWN;
-    mfxEncodeCtrl control = {0};
+    memset(&e->control, 0, sizeof(e->control));
+    if (e->options.cqp) e->control.QP = e->picture_qp >= 0 ? e->picture_qp : e->options.qp;
     if (force)
-        control.FrameType = MFX_FRAMETYPE_I | MFX_FRAMETYPE_IDR | MFX_FRAMETYPE_REF;
+        e->control.FrameType = MFX_FRAMETYPE_I | MFX_FRAMETYPE_IDR | MFX_FRAMETYPE_REF;
     mfxSyncPoint point = NULL;
     ULONGLONG deadline = GetTickCount64() + 5000;
     mfxStatus status;
     BK_MARK(&e->options, encode_submit);
     bk_qsv_stage(e, "MFXVideoENCODE_EncodeFrameAsync");
     for (;;) {
-        status = e->encode(e->session, &control, &e->surface, &e->bitstream, &point);
+        status = e->encode(e->session, &e->control, &e->surface, &e->bitstream, &point);
         if (status != MFX_WRN_DEVICE_BUSY)
             break;
         if (GetTickCount64() >= deadline) {
@@ -674,11 +799,13 @@ static int bk_qsv_submit(bk_qsv *e, int force, uint8_t **output, size_t *size, c
         Sleep(1);
     }
     QSV_TRY(status);
+    BK_MARK(&e->options, submit_return);
     bk_qsv_stage(e, "MFXVideoENCODE_EncodeFrameAsync returned");
     if (!point) {
         snprintf(error, capacity, "Intel returned no immediate output; buffered encoding is unsupported");
         goto failed;
     }
+    BK_MARK(&e->options, sync_start);
     bk_qsv_stage(e, "MFXVideoCORE_SyncOperation");
     do {
         status = e->sync(e->session, point, 100);
@@ -696,8 +823,9 @@ static int bk_qsv_submit(bk_qsv *e, int force, uint8_t **output, size_t *size, c
         snprintf(error, capacity, "Intel returned an invalid or reordered bitstream");
         goto failed;
     }
-    return bk_vendor_copy(e->bitstream.Data + e->bitstream.DataOffset, e->bitstream.DataLength, output, size, error,
-                          capacity);
+    int copied = bk_vendor_copy(e->bitstream.Data + e->bitstream.DataOffset, e->bitstream.DataLength, output, size, error, capacity);
+    BK_MARK(&e->options, output_ready);
+    return copied;
 failed:
     return -1;
 }
@@ -706,6 +834,9 @@ static int bk_qsv_encode(void *opaque, const uint8_t *input, int force, uint8_t 
                          size_t capacity) {
     bk_qsv *e = opaque;
     if (e->compatibility) {
+        if (e->options.cqp || e->options.target_usage != 7) {
+            snprintf(error, capacity, "explicit QSV quality controls require GPU texture input on this runtime"); return -1;
+        }
         // Raw CPU input uses the existing system-memory backend. In particular,
         // do not require a legacy video-only NV12 texture to accept CPU uploads.
         bk_qsv_stage(e, "system-memory CPU input fallback");
@@ -729,7 +860,7 @@ static int bk_qsv_encode(void *opaque, const uint8_t *input, int force, uint8_t 
     }
     ID3D11DeviceContext_UpdateSubresource(e->context, (ID3D11Resource *)e->input.texture, 0, NULL, e->pixels, pitch, 0);
     ID3D11DeviceContext_Flush(e->context);
-    if (bk_qsv_complete(e, error, capacity)) return -1;
+    if (bk_qsv_complete(e, &e->options, error, capacity)) return -1;
     return bk_qsv_submit(e, force, output, size, error, capacity);
 }
 static int bk_qsv_encode_texture(void *opaque, uintptr_t handle, int rotation, int force, uint8_t **output,
@@ -744,8 +875,78 @@ static int bk_qsv_encode_texture(void *opaque, uintptr_t handle, int rotation, i
                                 error, capacity);
     if (result)
         return result;
-    if (bk_qsv_complete(e, error, capacity)) return -1;
+    if (bk_qsv_complete(e, &e->options, error, capacity)) return -1;
     return bk_qsv_submit(e, force, output, size, error, capacity);
+}
+
+// Called only by the native vendor worker; the D3D11 context remains serialized.
+int bk_qsv_async_submit(void *opaque, uintptr_t handle, int rotation, int force, int qp, uint64_t id,
+                        char *error, size_t capacity) {
+    bk_qsv *e=opaque;
+    if (!e->pipeline) { snprintf(error,capacity,"QSV pipeline not initialized"); return -1; }
+    if(e->pending==2) return 1;
+    bk_qsv_slot *s=&e->slots[(e->head+e->pending)%2];
+    if(s->surface.Data.Locked) { snprintf(error,capacity,"QSV retained completed surface");return -1; }
+    if(!s->input.texture) {
+        D3D11_TEXTURE2D_DESC desc;
+        ID3D11Texture2D_GetDesc(e->input.texture,&desc);
+        HRESULT hr=ID3D11Device_CreateTexture2D(e->device,&desc,NULL,&s->input.texture);
+        if(FAILED(hr)){snprintf(error,capacity,"QSV pipeline surface allocation failed");return -1;}
+        s->surface.Info=e->surface.Info;
+        s->surface.Data.MemId=&s->input;
+    }
+    if(!s->bitstream.Data) {
+        s->bitstream.Data=_aligned_malloc(BK_VENDOR_LIMIT,32);
+        if(!s->bitstream.Data){snprintf(error,capacity,"QSV pipeline bitstream allocation failed");return -1;}
+        s->bitstream.MaxLength=BK_VENDOR_LIMIT;
+    }
+    memset(&s->timing,0,sizeof(s->timing));
+    bk_vendor_options options=e->options;
+    options.timing=&s->timing;
+    int result=bk_d3d_convert(&e->converter,e->device,e->context,s->input.texture,&options,handle,rotation,error,capacity);
+    if(result){return -1;}
+    if(bk_qsv_complete(e,&options,error,capacity))return -1;
+    s->surface.Data.FrameOrder=(mfxU32)e->frame;
+    s->surface.Data.TimeStamp=e->clock;
+    s->bitstream.DataOffset=s->bitstream.DataLength=0;
+    s->bitstream.TimeStamp=(mfxU64)MFX_TIMESTAMP_UNKNOWN;
+    memset(&s->control,0,sizeof(s->control));
+    if(e->options.cqp)s->control.QP=qp>=0?(qp==0?1:qp):e->options.qp;
+    if(force)s->control.FrameType=MFX_FRAMETYPE_I|MFX_FRAMETYPE_IDR|MFX_FRAMETYPE_REF;
+    bk_vendor_mark(&s->timing.encode_submit);
+    s->point=NULL;
+    mfxStatus status=e->encode(e->session,&s->control,&s->surface,&s->bitstream,&s->point);
+    bk_vendor_mark(&s->timing.submit_return);
+    if(status==MFX_WRN_DEVICE_BUSY && !s->point)return 1;
+    if(status<0 || !s->point){snprintf(error,capacity,"QSV async submission failed: %d (no buffering allowed)",status);return -1;}
+    s->id=id;s->deadline=GetTickCount64()+5000;e->pending++;e->frame++;
+    e->remainder+=(uint64_t)90000*e->options.den;
+    e->clock+=e->remainder/e->options.num;e->remainder%=e->options.num;
+    return 0;
+}
+
+int bk_qsv_async_receive(void *opaque, int wait, uint64_t *id, bk_vendor_timing *timing,
+                         uint8_t **output,size_t *size,char *error,size_t capacity) {
+    bk_qsv *e=opaque;
+    if(!e->pending)return 1;
+    bk_qsv_slot *s=&e->slots[e->head];
+    if(!s->timing.sync_start)bk_vendor_mark(&s->timing.sync_start);
+    mfxStatus status=e->sync(e->session,s->point,wait ? 1 : 0);
+    if(status==MFX_WRN_IN_EXECUTION){
+        if(GetTickCount64()<s->deadline)return 1;
+        snprintf(error,capacity,"QSV async completion timed out");return -1;
+    }
+    if(status!=MFX_ERR_NONE){snprintf(error,capacity,"QSV async completion failed: %d",status);return -1;}
+    bk_vendor_mark(&s->timing.encode_complete);
+    if(s->bitstream.DataOffset>s->bitstream.MaxLength || s->bitstream.DataLength>s->bitstream.MaxLength-s->bitstream.DataOffset ||
+       (s->bitstream.TimeStamp!=(mfxU64)MFX_TIMESTAMP_UNKNOWN && s->bitstream.TimeStamp!=s->surface.Data.TimeStamp)) {
+        snprintf(error,capacity,"invalid QSV asynchronous output");return -1;
+    }
+    if(bk_vendor_copy(s->bitstream.Data+s->bitstream.DataOffset,s->bitstream.DataLength,output,size,error,capacity))return -1;
+    bk_vendor_mark(&s->timing.output_ready);
+    *id=s->id;*timing=s->timing;s->point=NULL;
+    e->head=(e->head+1)%2;e->pending--;
+    return 0;
 }
 
 // Validate GPU input through the same conversion route as real desktop frames.

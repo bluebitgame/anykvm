@@ -3,13 +3,16 @@ package rdp
 import (
 	"bytes"
 	"crypto/tls"
+	"encoding/asn1"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -131,7 +134,7 @@ func TestSourceTLS12CompatibilityRetry(t *testing.T) {
 	}
 }
 
-func TestSourceTLS12RetryRequiresRemoteInternalAlert(t *testing.T) {
+func TestSourceTLS12RetryRequiresCompatibilityFailure(t *testing.T) {
 	conn, _, _ := testNLAConnection(t, protocolHybrid, nil)
 	internal := errors.New("tls: internal error")
 	for _, tc := range []struct {
@@ -143,10 +146,179 @@ func TestSourceTLS12RetryRequiresRemoteInternalAlert(t *testing.T) {
 		{"logon rejected", fmt.Errorf("%w: %w", errSourceNTLMChallenge, errNLAAuth), false},
 		{"alert after authentication", &net.OpError{Op: "remote error", Err: internal}, false},
 		{"unexpected alert", sourceChallengeAlert(errors.New("tls: access denied")), false},
+		{"binding read timeout", fmt.Errorf("%w: %w", errSourcePublicKeyBinding, os.ErrDeadlineExceeded), true},
+		{"binding EOF", fmt.Errorf("%w: %w", errSourcePublicKeyBinding, io.EOF), false},
+		{"unclassified timeout", os.ErrDeadlineExceeded, false},
+		{"binding authentication failure", fmt.Errorf("%w: %w", errSourcePublicKeyBinding, errNLAAuth), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := sourceRetryTLS12(conn, tc.err); got != tc.want {
 				t.Fatalf("retry=%v want=%v", got, tc.want)
+			}
+		})
+	}
+}
+
+// The first TLS 1.3 connection accepts NTLM but withholds the binding response.
+// Subsequent connections are handled by the ordinary RDP server.
+type sourceBindingStallListener struct {
+	net.Listener
+	config *tls.Config
+	count  atomic.Int32
+	result chan error
+}
+
+func (l *sourceBindingStallListener) Accept() (net.Conn, error) {
+	for {
+		conn, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		if l.count.Add(1) != 1 {
+			return conn, nil
+		}
+		go func() { l.result <- l.stall(conn) }()
+	}
+}
+
+func (l *sourceBindingStallListener) stall(raw net.Conn) error {
+	defer raw.Close()
+	_ = raw.SetDeadline(time.Now().Add(8 * time.Second))
+	if _, _, err := readPacket(raw); err != nil {
+		return err
+	}
+	response := []byte{14, 0xd0, 0, 0, 0, 0, 0, 2, 0, 8, 0, 2, 0, 0, 0}
+	if _, err := raw.Write(tpkt(response)); err != nil {
+		return err
+	}
+	conn := tls.Server(raw, l.config)
+	if err := conn.Handshake(); err != nil {
+		return err
+	}
+	if conn.ConnectionState().Version != tls.VersionTLS13 {
+		return errors.New("fixture expected initial TLS 1.3")
+	}
+	req, err := readTSRequest(conn)
+	if err != nil {
+		return err
+	}
+	negotiate, wrapped, err := unwrapNTLM(req.NegoTokens[0].Token)
+	if err != nil {
+		return err
+	}
+	acceptor, err := newNTLMAcceptor(negotiate)
+	if err != nil {
+		return err
+	}
+	challenge := acceptor.challenge
+	if wrapped {
+		challenge = wrapNTLM(challenge, false)
+	}
+	encoded, err := asn1.Marshal(tsRequest{Version: 6, NegoTokens: []negoToken{{Token: challenge}}})
+	if err != nil {
+		return err
+	}
+	if _, err = conn.Write(encoded); err != nil {
+		return err
+	}
+	req, err = readTSRequest(conn)
+	if err != nil {
+		return err
+	}
+	authenticate, _, _, err := unwrapNTLMWithMIC(req.NegoTokens[0].Token)
+	if err != nil {
+		return err
+	}
+	if _, err = acceptor.authenticate(authenticate, "user", "secret"); err != nil {
+		return err
+	}
+	if len(req.PubKeyAuth) == 0 {
+		return errors.New("fixture did not reach public-key binding")
+	}
+	// Wait for the client's bounded compatibility timeout, without sending an
+	// authentication failure or a TLS alert that could trigger the old retry.
+	_, err = io.Copy(io.Discard, conn)
+	return err
+}
+
+func TestSourceTLS13BindingTimeoutRetryAndReconnect(t *testing.T) {
+	defer tlsconfig.SetRequireTLS13(false)
+	for _, force := range []bool{false, true} {
+		t.Run(fmt.Sprintf("requireTLS13=%t", force), func(t *testing.T) {
+			tlsconfig.SetRequireTLS13(force)
+			var mu sync.Mutex
+			var offers []bool
+			config := &tls.Config{Certificates: []tls.Certificate{testNLACertificate(t)}}
+			config.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+				mu.Lock()
+				offers = append(offers, slices.Contains(hello.SupportedVersions, uint16(tls.VersionTLS13)))
+				mu.Unlock()
+				return nil, nil
+			}
+			server, err := NewServer(Config{Addr: "127.0.0.1:0", Username: "user", Password: "secret", TLSConfig: config})
+			if err != nil {
+				t.Fatal(err)
+			}
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			stall := &sourceBindingStallListener{Listener: listener, config: config, result: make(chan error, 1)}
+			server.listener = stall
+			server.wg.Add(1)
+			go server.accept(stall)
+			defer server.Close()
+			timeout := 10 * time.Second
+			if force {
+				timeout = time.Second
+			}
+			device, _ := NewSource("rdp://"+listener.Addr().String(), SourceOptions{Username: "user", Password: "secret", InsecureSkipVerify: true, Timeout: timeout})
+			client := device.(*SourceClient)
+			defer client.Close()
+			options := relayTestOptions(codecAVC420)
+			client.SetRDPGFXPassthrough(&options)
+			started := time.Now()
+			err = client.OpenWithFormat(64, 48, 30)
+			if force {
+				if err == nil || !errors.Is(err, errSourcePublicKeyBinding) || stall.count.Load() != 1 {
+					t.Fatalf("forced TLS 1.3 was bypassed: %v attempts=%d", err, stall.count.Load())
+				}
+			} else {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if time.Since(started) >= 6*time.Second {
+					t.Fatal("binding compatibility probe used the full source timeout")
+				}
+				if !client.compatTLS12 || client.current().conn.(*tls.Conn).ConnectionState().Version != tls.VersionTLS12 {
+					t.Fatal("binding timeout did not select TLS 1.2")
+				}
+				client.Close()
+				if err = client.OpenWithFormat(64, 48, 30); err != nil {
+					t.Fatal(err)
+				}
+				mu.Lock()
+				got := slices.Clone(offers)
+				mu.Unlock()
+				if !slices.Equal(got, []bool{true, false, false}) {
+					t.Fatalf("reconnect repeated failed TLS 1.3: %v", got)
+				}
+				client.Close()
+				tlsconfig.SetRequireTLS13(true)
+				if err = client.OpenWithFormat(64, 48, 30); err != nil {
+					t.Fatal(err)
+				}
+				if client.current().conn.(*tls.Conn).ConnectionState().Version != tls.VersionTLS13 {
+					t.Fatal("cached compatibility overrode TLS 1.3 policy")
+				}
+			}
+			select {
+			case err := <-stall.result:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("stalled fixture did not close")
 			}
 		})
 	}

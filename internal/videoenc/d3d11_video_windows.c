@@ -17,6 +17,7 @@
     } while (0)
 
 void bk_d3d_converter_close(bk_d3d_converter *e) {
+    bk_d3d_full_close(e);
     GPU_DROP(ID3D11VideoProcessorInputView, input_view);
     GPU_DROP(ID3D11VideoProcessorOutputView, output_view);
     GPU_DROP(ID3D11VideoProcessor, processor);
@@ -37,6 +38,7 @@ int bk_d3d_convert(bk_d3d_converter *converter, ID3D11Device *device, ID3D11Devi
     HRESULT hr = S_OK;
     bk_d3d_converter *e = converter;
     if (e->shared_handle != (HANDLE)handle || !e->shared_texture) {
+        GPU_DROP(ID3D11ShaderResourceView, full_source);
         GPU_DROP(ID3D11VideoProcessorInputView, input_view);
         GPU_DROP(IDXGIKeyedMutex, shared_mutex);
         GPU_DROP(ID3D11Texture2D, shared_texture);
@@ -54,6 +56,13 @@ int bk_d3d_convert(bk_d3d_converter *converter, ID3D11Device *device, ID3D11Devi
         target.ArraySize != 1) {
         hr = E_INVALIDARG;
         goto fallback;
+    }
+    if (o->full_range) {
+        bk_vendor_phase(o, "D3D11 full-range BT.709 raster conversion");
+        GPU_TRY(bk_d3d_full_range(e, device, context, destination, o, rotation));
+        ID3D11DeviceContext_Flush(context);
+        BK_MARK(o, conversion_end);
+        return 0;
     }
     if (e->destination != destination) {
         GPU_DROP(ID3D11VideoProcessorOutputView, output_view);
@@ -116,7 +125,7 @@ int bk_d3d_convert(bk_d3d_converter *converter, ID3D11Device *device, ID3D11Devi
     D3D11_VIDEO_PROCESSOR_COLOR_SPACE rgb = {0}, yuv = {0};
     rgb.RGB_Range = 0;
     yuv.YCbCr_Matrix = 1;
-    yuv.Nominal_Range = 1;
+    yuv.Nominal_Range = o->full_range ? 2 : 1;
     ID3D11VideoContext_VideoProcessorSetStreamColorSpace(e->video_context, e->processor, 0, &rgb);
     ID3D11VideoContext_VideoProcessorSetOutputColorSpace(e->video_context, e->processor, &yuv);
     RECT source = {0, 0, (LONG)desc.Width, (LONG)desc.Height}, dest = {0, 0, o->width, o->height};

@@ -14,7 +14,7 @@ import (
 )
 
 type gatedPreparedCodec struct {
-	*goProgressiveTileCodec
+	*cProgressive
 	gate, entered chan struct{}
 	calls         int
 	failure       error
@@ -29,7 +29,7 @@ func (c *gatedPreparedCodec) encodeTiles(p []byte, w, h int, rects []bitmapRect,
 			return nil, c.failure
 		}
 	}
-	return c.goProgressiveTileCodec.encodeTiles(p, w, h, rects, format, bits, upgrade, cache)
+	return c.cProgressive.encodeTiles(p, w, h, rects, format, bits, upgrade, cache)
 }
 
 func TestCPUPlannedStreamsBeforeRemainingTilesAndStopsOnFailure(t *testing.T) {
@@ -39,7 +39,7 @@ func TestCPUPlannedStreamsBeforeRemainingTilesAndStopsOnFailure(t *testing.T) {
 	for _, fail := range []bool{false, true} {
 		t.Run(fmt.Sprintf("failure%t", fail), func(t *testing.T) {
 			const w, h = 65 * 64, 64
-			codec := &gatedPreparedCodec{goProgressiveTileCodec: &goProgressiveTileCodec{quantization: 6}, gate: make(chan struct{}), entered: make(chan struct{})}
+			codec := &gatedPreparedCodec{cProgressive: newScalarProgressiveCodec(6).(*cProgressive), gate: make(chan struct{}), entered: make(chan struct{})}
 			if fail {
 				codec.failure = errors.New("injected late tile failure")
 			}
@@ -76,7 +76,7 @@ func TestCPUPlannedStreamsBeforeRemainingTilesAndStopsOnFailure(t *testing.T) {
 			release := sync.OnceFunc(func() { close(codec.gate) })
 			defer release()
 			pixels := progressivePixels(w, h, "noise")
-			writer, err := c.submitPlannedInput(&progressiveEncoder{planner: g}, &flights, nil, pixels, nil, progressiveBGRA, w, h, false, nil, time.Now(), nil)
+			writer, err := c.submitPlannedInput(referenceProgressiveEncoder(progressiveEncoder{planner: g}), &flights, nil, pixels, nil, progressiveBGRA, w, h, false, nil, time.Now(), nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -168,7 +168,7 @@ func TestCPUPlannedQueuedInputOwnership(t *testing.T) {
 	for _, format := range []progressivePixelFormat{progressiveBGRA, progressiveNV12} {
 		for _, owned := range []bool{false, true} {
 			t.Run(fmt.Sprintf("format%d/owned%t", format, owned), func(t *testing.T) {
-				native, err := newCPUPreparedProgressive(&goProgressiveTileCodec{quantization: 6}, 6)
+				native, err := newCPUPreparedProgressive(newScalarProgressiveCodec(6).(*cProgressive), 6)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -234,7 +234,7 @@ func TestCPUPlannedCompleteTilesDoNotRetainCoefficients(t *testing.T) {
 	t.Cleanup(func() { gpuconv.SetCPUPreprocessingEnabled(old) })
 	for _, format := range []progressivePixelFormat{progressiveBGRA, progressiveNV12} {
 		t.Run(fmt.Sprintf("format%d", format), func(t *testing.T) {
-			native, err := newCPUPreparedProgressive(&goProgressiveTileCodec{quantization: 6}, 6)
+			native, err := newCPUPreparedProgressive(newScalarProgressiveCodec(6).(*cProgressive), 6)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -272,11 +272,11 @@ func TestCPUPlannedProgressiveStreams(t *testing.T) {
 	old := gpuconv.CPUPreprocessingEnabled()
 	gpuconv.SetCPUPreprocessingEnabled(false)
 	t.Cleanup(func() { gpuconv.SetCPUPreprocessingEnabled(old) })
-	for _, mode := range []string{"go", "native-scalar", "native-avx2"} {
+	for _, mode := range []string{"native-scalar", "native-avx2"} {
 		for _, format := range []progressivePixelFormat{progressiveBGRA, progressiveNV12} {
 			t.Run(fmt.Sprintf("%s/format%d", mode, format), func(t *testing.T) {
 				const w, h = 130, 70
-				var codec nativeProgressiveCodec = &goProgressiveTileCodec{quantization: 6}
+				var codec nativeProgressiveCodec = newScalarProgressiveCodec(6).(*cProgressive)
 				if mode != "go" {
 					var err error
 					codec, err = newNativeProgressive(mode, 6)
@@ -377,5 +377,18 @@ func TestNativePreprocessingSourceTransitionForce(t *testing.T) {
 	}
 	if !gpu.force[2] {
 		t.Fatal("reused a stale GPU baseline after CPU input")
+	}
+}
+
+func TestNativePreprocessingBGRAInputAndIdle(t *testing.T) {
+	gpu := &transitionGPUStream{}
+	c := &cpuPreparedCompute{nativePreprocessor: gpu}
+	for _, pixels := range [][]byte{make([]byte, 64*64*4), make([]byte, 64*64*4), nil} {
+		if _, err := c.submitNativeInput(nil, pixels, nil, progressiveBGRA, 64, 64, 50, 8, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !reflect.DeepEqual(gpu.force, []bool{true, false, false}) || gpu.synced != 0 || c.streamMode != 1 || !c.nativeGPUInput || c.surface {
+		t.Fatalf("BGRA preprocessing lost continuity: force=%v sync=%d mode=%d", gpu.force, gpu.synced, c.streamMode)
 	}
 }

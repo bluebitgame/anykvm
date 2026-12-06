@@ -1,6 +1,7 @@
 [Version]
 Signature="$WINDOWS NT$"
 Class=Display
+ClassVer=2.0
 ClassGuid={4D36E968-E325-11CE-BFC1-08002BE10318}
 Provider=%ManufacturerName%
 DriverVer=10/30/2026,1.0.0.0
@@ -23,13 +24,9 @@ AnyKVMDisplay.dll=1
 1=%DiskName%
 
 [Device_Install.NT]
-Include=WUDFRD.inf
-Needs=WUDFRD.NT
 CopyFiles=DriverCopy
 
 [Device_Install.NT.HW]
-Include=WUDFRD.inf
-Needs=WUDFRD.NT.HW
 AddReg=DeviceSettings
 
 [DeviceSettings]
@@ -38,8 +35,14 @@ HKR,"WUDF","DeviceGroupId",0x00000000,"AnyKVMDisplayGroup"
 HKR,,Security,0x00000000,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)"
 
 [Device_Install.NT.Services]
-Include=WUDFRD.inf
-Needs=WUDFRD.NT.Services
+AddService=WUDFRd,0x000001fa,WUDFRD_ServiceInstall
+
+[WUDFRD_ServiceInstall]
+DisplayName="Windows Driver Foundation - User-mode Driver Framework Reflector"
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%12%\WUDFRd.sys
 
 [Device_Install.NT.Wdf]
 UmdfService=AnyKVMDisplay,Driver_Install

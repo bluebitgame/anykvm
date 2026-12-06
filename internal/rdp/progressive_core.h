@@ -16,6 +16,7 @@
 #define RFX_CORE_NAME(name) RFX_JOIN(name,ANYKVM_RFX_CORE_SUFFIX)
 #define ANYKVM_RFX_CORE_VARIANT 1
 #define dwt_reduce RFX_CORE_NAME(bk_rfx_dwt_reduce_core)
+#define dwt_reduce_vertical RFX_JOIN(RFX_CORE_NAME(bk_rfx_dwt_reduce_core),_vertical)
 #if defined(ANYKVM_RFX_AVX2)
 #define bk_rfx_ict_ssse3 RFX_CORE_NAME(bk_rfx_ict_core)
 #if ANYKVM_RFX_CORE_SIMD == 7

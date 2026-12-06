@@ -1,16 +1,16 @@
 package gamestream
 
 import (
-	"bytes"
 	"crypto/aes"
 	"errors"
-	"io"
+	"fmt"
 	"time"
 
-	"anykvm/internal/avmedia"
 	"anykvm/internal/bridge"
 	"anykvm/internal/capture"
+	"anykvm/internal/framebuf"
 	"anykvm/internal/framerate"
+	"anykvm/internal/gamestream/native"
 	"anykvm/internal/jpegcodec"
 	"anykvm/internal/logging"
 	"anykvm/internal/netstats"
@@ -119,6 +119,16 @@ func (x *streamSession) encodeVideoUsing(first bridge.Frame, v *videoPacketizer,
 		// Unknown variable cadence keeps the negotiated rate-control hint;
 		// delivery still follows input frames rather than duplicating them.
 	}
+	if first.Format == capture.FormatSurface {
+		if first.Buffer == nil {
+			return first, fmt.Errorf("GPU frame has no lease")
+		}
+		if err := first.Surface.Validate(); err != nil {
+			return first, err
+		}
+		o.WindowsAdapter = videoenc.SurfaceAdapter(first.Surface)
+		o.Width, o.Height = (o.Width+1)&^1, (o.Height+1)&^1
+	}
 	o.Rate = o.Rate.Or(o.FPS)
 	encoder, err := newEncoder(o)
 	if err != nil {
@@ -150,7 +160,6 @@ func (x *streamSession) encodeVideoUsing(first bridge.Frame, v *videoPacketizer,
 	var maxEncode, maxPacing, maxSend, maxGap time.Duration
 	var lastSent time.Time
 	var sending videopipe.Flight[time.Time]
-	var pendingTimestamp uint32
 	var pendingIDR bool
 	var pendingStart time.Time
 	reap := func() error {
@@ -160,9 +169,6 @@ func (x *streamSession) encodeVideoUsing(first bridge.Frame, v *videoPacketizer,
 		now, err := sending.Wait()
 		if err != nil {
 			return err
-		}
-		if lastSent.IsZero() {
-			logging.Infof("gamestream: first encoded picture frame=%d output=%dx%d rtp_timestamp=%d", v.frame, o.Width, o.Height, pendingTimestamp)
 		}
 		frames++
 		if pendingIDR {
@@ -204,7 +210,7 @@ func (x *streamSession) encodeVideoUsing(first bridge.Frame, v *videoPacketizer,
 				// A passive source may be quiet. Its last decoded picture is
 				// sufficient to produce a fresh local IDR without a new input.
 			case f := <-x.frames:
-				if f.Width != first.Width || f.Height != first.Height || f.Format != first.Format || f.PreserveSource != first.PreserveSource || (first.PreserveSource && (f.CaptureRate != first.CaptureRate || f.CaptureFPS != first.CaptureFPS)) {
+				if f.Width != first.Width || f.Height != first.Height || f.Format != first.Format || f.PreserveSource != first.PreserveSource || videoenc.SurfaceAdapter(f.Surface) != o.WindowsAdapter || (first.PreserveSource && (f.CaptureRate != first.CaptureRate || f.CaptureFPS != first.CaptureFPS)) {
 					current.Release()
 					return f, nil
 				}
@@ -230,7 +236,13 @@ func (x *streamSession) encodeVideoUsing(first bridge.Frame, v *videoPacketizer,
 			pixels, pixelFormat, pixelW, pixelH = decoded.Data, decoded.Format, decoded.Width, decoded.Height
 		}
 		encodeStart := time.Now()
-		encoded, err := videoenc.EncodePixelsOwned(encoder, o, pixels, pixelW, pixelH, pixelFormat, force)
+		var encoded *framebuf.Buffer
+		var err error
+		if current.Format == capture.FormatSurface {
+			encoded, err = videoenc.EncodeSurfaceOwned(encoder, current.Surface, force)
+		} else {
+			encoded, err = videoenc.EncodePixelsOwned(encoder, o, pixels, pixelW, pixelH, pixelFormat, force)
+		}
 		maxEncode = max(maxEncode, time.Since(encodeStart))
 		if err != nil {
 			return current, err
@@ -288,7 +300,7 @@ func (x *streamSession) encodeVideoUsing(first bridge.Frame, v *videoPacketizer,
 			encoded.Release()
 			return current, err
 		}
-		pendingStart, pendingTimestamp, pendingIDR = sendStart, timestamp, idr
+		pendingStart, pendingIDR = sendStart, idr
 		sending.Start(func() (time.Time, error) {
 			defer encoded.Release()
 			err := v.sendBlocks(x.ctx, x.server.videoSocket, peer, au, idr, timestamp, x.options.PacketSize, x.options.MinFEC)
@@ -303,48 +315,6 @@ func (x *streamSession) encodeVideoUsing(first bridge.Frame, v *videoPacketizer,
 	}
 }
 
-func readAccessUnits(r io.Reader, emit func([]byte) error) error {
-	buf := make([]byte, 32*1024)
-	pending := make([]byte, 0, 128*1024)
-	start, scan := -1, 0
-	for {
-		n, err := r.Read(buf)
-		pending = append(pending, buf[:n]...)
-		for scan+4 < len(pending) {
-			prefix := 0
-			if pending[scan] == 0 && pending[scan+1] == 0 {
-				if pending[scan+2] == 1 {
-					prefix = 3
-				} else if pending[scan+2] == 0 && pending[scan+3] == 1 {
-					prefix = 4
-				}
-			}
-			if prefix > 0 && scan+prefix < len(pending) && pending[scan+prefix]&31 == 9 {
-				if start >= 0 {
-					au := append([]byte(nil), pending[start:scan]...)
-					if e := emit(au); e != nil {
-						return e
-					}
-					pending = append([]byte(nil), pending[scan:]...)
-					scan = 0
-				}
-				start = scan
-				scan += prefix
-			} else {
-				scan++
-			}
-		}
-		if len(pending) > 8*1024*1024 {
-			return errors.New("H.264 access unit exceeds buffer limit")
-		}
-		if err != nil {
-			if err == io.EOF && start >= 0 && (hasNAL(pending[start:], 1) || hasNAL(pending[start:], 5)) {
-				return emit(pending[start:])
-			}
-			return err
-		}
-	}
-}
 func hasNAL(data []byte, kind byte) bool {
 	for i := 0; i+3 < len(data); i++ {
 		if data[i] == 0 && data[i+1] == 0 && data[i+2] == 1 && data[i+3]&31 == kind {
@@ -357,138 +327,312 @@ func hasNAL(data []byte, kind byte) bool {
 const opusBitrateKbps = 128
 
 func (x *streamSession) audioEnabled() bool {
-	return x.machine >= 0 && x.machine < len(x.server.cfg.MachineAudio) && x.server.cfg.MachineAudio[x.machine]
+	if x.machineAudio != nil {
+		return *x.machineAudio
+	}
+	_, _, audio := x.server.targetSnapshot()
+	return x.machine >= 0 && x.machine < len(audio) && audio[x.machine]
 }
 
 func (x *streamSession) audioLoop() {
+	endActivity := threadqos.RealtimeAudio()
+	defer endActivity()
 	restoreQoS := threadqos.UserInteractive()
 	defer restoreQoS()
 
 	if err := x.nativeAudioLoop(func() (nativeOpusEncoder, error) {
-		encoder, err := newNativeOpusEncoder(x.options.AudioDuration)
-		if err == nil {
-			return encoder, nil
-		}
-		if !avmedia.Enabled {
-			return nil, err
-		}
-		logging.Infof("gamestream: system Opus unavailable: %v; using in-process libopus", err)
-		session, err := avmedia.NewAudioEncoder(x.options.AudioDuration, opusBitrateKbps)
-		if err != nil {
-			return nil, err
-		}
-		return &libraryOpusEncoder{session: session}, nil
+		return newNativeOpusEncoder(x.options.AudioDuration)
 	}); err != nil && x.ctx.Err() == nil {
 		// Audio is optional: capture or codec failures must not stop video/input.
 		logging.Infof("gamestream: audio disabled: %v", err)
 	}
 }
 
-type libraryOpusEncoder struct{ session *avmedia.Session }
-
-func (e *libraryOpusEncoder) Close() { e.session.Close() }
-func (e *libraryOpusEncoder) Encode(data []byte) ([]byte, error) {
-	return e.session.Encode(data, 0, 0, "s16", false)
+func (x *streamSession) nativeAudioLoop(newEncoder func() (nativeOpusEncoder, error)) error {
+	return x.nativeAudioLoopWithClock(newEncoder, wallAudioClock{})
 }
 
-func (x *streamSession) nativeAudioLoop(newEncoder func() (nativeOpusEncoder, error)) error {
+func (x *streamSession) nativeAudioLoopWithClock(newEncoder func() (nativeOpusEncoder, error), clock audioScheduleClock) error {
 	if !x.audioEnabled() {
 		return nil
 	}
-	encoder, err := newEncoder()
-	if err != nil {
-		return err
-	}
+	var encoder nativeOpusEncoder
+	var err error
 	defer func() {
 		if encoder != nil {
 			encoder.Close()
 		}
 	}()
+	var pacer audioPacer
+	if x.server.audioSocket != nil {
+		pacer, err = newAudioPacer(x.server.audioSocket, x.options.AudioDuration)
+		if err != nil {
+			return err
+		}
+		if pacer != nil {
+			defer func() { pacer.Close() }()
+			logging.Debugf("gamestream: native UDP audio pacing active lead_ms=350")
+		}
+	}
 	packetizer := audioPacketizer{keyID: x.keyID, duration: x.options.AudioDuration}
 	if x.options.Encryption&4 != 0 {
 		packetizer.block, _ = aes.NewCipher(x.key)
 	}
-	tick := time.NewTicker(time.Duration(x.options.AudioDuration) * time.Millisecond)
+	duration := time.Duration(x.options.AudioDuration) * time.Millisecond
+	tick := clock.NewTimer(duration)
+	nextSend := clock.Now().Add(duration)
+	probeDeadline := clock.Now().Add(5 * time.Second)
+	probeChecked := false
+	var timerDue time.Time
+	var lastAttempt, retryAt time.Time
+	resetTimer := true
 	defer tick.Stop()
 	packetBytes := 48 * x.options.AudioDuration * 4
 	var buffered []byte
+	var encoded [][]byte
+	var direct bool
+	var converter stereo44100Converter
+	var previousRate int
+	var previousEpoch uint64
+	var previousBursty bool
+	var playoutStart time.Time
+	var sentAudio bool
+	statsTick := time.NewTicker(time.Second)
+	defer statsTick.Stop()
+	var opusSent, fecSent, discardedBytes, emptyTicks int
+	var udpDrops int
+	var lastSend time.Time
+	var maxGap, maxLate, maxEncode, maxPack, maxWrite time.Duration
+	var maxReport, maxInput, maxPeerLock time.Duration
+	var wireQueuedMS, wireLateMS float64
 	for {
+		// Retain the media deadline across scheduler delays. Recover missed time
+		// with paced packets rather than permanently adding it to PCM latency.
+		if resetTimer {
+			delay := nextSend.Sub(clock.Now())
+			if retryAt.After(nextSend) {
+				delay = retryAt.Sub(clock.Now())
+			}
+			if !lastAttempt.IsZero() {
+				delay = max(delay, lastAttempt.Add(time.Millisecond).Sub(clock.Now()))
+			}
+			delay = max(delay, time.Duration(0))
+			timerDue = clock.Now().Add(delay)
+			tick.Reset(delay)
+			resetTimer = false
+		}
+		// An expired send deadline takes priority over a burst of queued PCM.
+		input, reports := x.audio, statsTick.C
+		if (len(buffered) >= packetBytes || len(encoded) > 0) && !clock.Now().Before(nextSend) {
+			input, reports = nil, nil
+		}
 		select {
 		case <-x.ctx.Done():
 			return nil
-		case f := <-x.audio:
-			buffered = append(buffered, f.PCM...)
-			if len(buffered) > 48000*4/5 {
-				buffered = append([]byte(nil), buffered[len(buffered)-48000*4/5:]...)
+		case <-reports:
+			reportAt := time.Now()
+			if pacer != nil {
+				stats, err := pacer.Stats()
+				if err != nil {
+					return err
+				}
+				opusSent, fecSent = stats.opus, stats.fec
+				udpDrops += stats.dropped
+				maxGap = time.Duration(stats.maxGap * 1e6)
+				wireQueuedMS = float64(stats.queued * x.options.AudioDuration)
+				wireLateMS = stats.maxLate
+				netstats.Add(stats.bytes)
 			}
-		case <-tick.C:
+			if udpDrops != 0 {
+				logging.Infof("gamestream: temporary audio UDP send failures dropped_datagrams=%d; audio worker remains active", udpDrops)
+				udpDrops = 0
+			}
+			logging.Debugf("gamestream: audio interval opus_packets=%d fec_packets=%d max_opus_gap_ms=%.1f packet_ms=%d empty_ticks=%d input_queue_drop_ms=%.1f buffer_drop_ms=%.1f buffered_ms=%.1f max_schedule_late_ms=%.1f max_encode_ms=%.1f max_packetize_ms=%.1f max_udp_write_ms=%.1f max_report_ms=%.1f max_pcm_input_ms=%.1f max_peer_lock_ms=%.1f wire_buffered_ms=%.1f max_wire_late_ms=%.1f playout_buffered_ms=%.1f", opusSent, fecSent, float64(maxGap)/1e6, x.options.AudioDuration, emptyTicks, float64(x.audioInputDropNS.Swap(0))/1e6, float64(discardedBytes)/192, float64(len(buffered))/192, float64(maxLate)/1e6, float64(maxEncode)/1e6, float64(maxPack)/1e6, float64(maxWrite)/1e6, float64(maxReport)/1e6, float64(maxInput)/1e6, float64(maxPeerLock)/1e6, wireQueuedMS, wireLateMS, float64(len(buffered))/192+wireQueuedMS)
+			opusSent, fecSent, discardedBytes, emptyTicks, maxGap = 0, 0, 0, 0, 0
+			maxLate, maxEncode, maxPack, maxWrite = 0, 0, 0, 0
+			maxReport, maxInput, maxPeerLock = time.Since(reportAt), 0, 0
+		case f := <-input:
+			inputAt := time.Now()
+			if f.Discontinuity && previousRate == f.SampleRate && previousEpoch == f.Epoch {
+				nextSend = clock.Now()
+				resetTimer = true
+				if pacer != nil {
+					pacer.Rebase()
+				}
+				logging.Debugf("gamestream: source audio clock rebased with queued PCM preserved")
+			}
+			if !retryAt.IsZero() {
+				retryAt = time.Time{}
+				resetTimer = true
+			}
+			isDirect := len(f.Encoded) != 0
+			if isDirect && !x.supportsOpus(f) {
+				continue
+			}
+			if f.Epoch != previousEpoch || f.SampleRate != previousRate || f.Bursty != previousBursty || direct != isDirect {
+				if encoder != nil {
+					encoder.Close()
+					encoder = nil
+				}
+				encoded = nil
+				if previousRate != 0 {
+					packetizer.pending = nil
+					skipped := (-packetizer.sequence) & 3
+					packetizer.sequence += skipped
+					packetizer.timestamp += uint32(skipped) * uint32(x.options.AudioDuration)
+				}
+				direct = isDirect
+				discardedBytes += len(buffered)
+				if previousRate != 0 && pacer != nil {
+					discardedBytes += pacer.Reset() * packetBytes
+				}
+				buffered = buffered[:0]
+				converter = stereo44100Converter{}
+				previousRate, previousEpoch, previousBursty = f.SampleRate, f.Epoch, f.Bursty
+				playoutStart = time.Time{}
+				if !direct && pacer == nil && (f.Bursty || f.SampleRate == 44100) {
+					// Prime playout before draining a network audio burst.
+					playoutStart = clock.Now().Add(350 * time.Millisecond)
+				}
+				nextSend = clock.Now()
+				if playoutStart.After(nextSend) {
+					nextSend = playoutStart
+				}
+				resetTimer = true
+			}
+			if direct {
+				encoded = append(encoded, f.Encoded)
+				limit := 100 / x.options.AudioDuration
+				if len(encoded) > limit {
+					encoded = encoded[len(encoded)-limit:]
+				}
+				maxInput = max(maxInput, time.Since(inputAt))
+				continue
+			}
+			if f.SampleRate == 44100 {
+				buffered = converter.appendPCM(buffered, f.PCM)
+			} else {
+				buffered = append(buffered, f.PCM...)
+			}
+			// Bound stalled playout while allowing several complete RDP wave bursts.
+			limit := 48000 * 4 / 5
+			if f.Bursty {
+				limit = 4 * 48000 * 4
+			} else if f.SampleRate == 44100 {
+				limit = 2 * 48000 * 4
+			}
+			if len(buffered) > limit {
+				discardedBytes += len(buffered) - limit
+				buffered = append([]byte(nil), buffered[len(buffered)-limit:]...)
+			}
+			maxInput = max(maxInput, time.Since(inputAt))
+		case <-tick.Chan():
+			resetTimer = true
+			now := clock.Now()
+			lastAttempt = now
+			if !probeChecked && !now.Before(probeDeadline) {
+				probeChecked = true
+				x.mu.Lock()
+				missing := x.audioPeer == nil
+				x.mu.Unlock()
+				if missing && x.server.audioSocket != nil {
+					logging.Infof("gamestream: audio UDP endpoint not ready after 5s (singleport=%t local=%s); no valid audio probe received; check client probe support and UDP forwarding", x.server.cfg.SinglePort, x.server.audioSocket.LocalAddr())
+				}
+			}
+			maxLate = max(maxLate, now.Sub(timerDue))
+			nextSend = nextSend.Add(duration)
 			// Keep the configured encoder alive during gaps in capture.
 			// Preserve partial PCM rather than generating synthetic silence.
-			if len(buffered) < packetBytes {
+			if len(buffered) < packetBytes && len(encoded) == 0 {
+				emptyTicks++
+				// Preserve the missing media deadline until its PCM arrives.
+				if previousBursty {
+					nextSend = nextSend.Add(-duration)
+					retryAt = now.Add(duration)
+				} else {
+					nextSend = now.Add(duration)
+					if pacer != nil {
+						pacer.Rebase()
+					}
+				}
 				continue
 			}
-			pcm := buffered[:packetBytes]
-			buffered = buffered[packetBytes:]
-			packet, err := encoder.Encode(pcm)
-			if err != nil {
-				return err
-			}
-			if len(packet) == 0 {
-				continue
-			}
-			packets, err := packetizer.pack(packet)
-			if err != nil {
-				return err
-			}
-			x.mu.Lock()
-			peer := x.audioPeer
-			x.mu.Unlock()
-			if peer == nil {
-				continue
-			}
-			for _, p := range packets {
-				n, err := x.server.audioSocket.WriteToUDP(p, peer)
-				netstats.Add(n)
+			var packet []byte
+			if direct {
+				packet = encoded[0]
+				encoded[0] = nil
+				encoded = encoded[1:]
+			} else {
+				if encoder == nil {
+					encoder, err = newEncoder()
+					if err != nil {
+						return err
+					}
+				}
+				pcm := buffered[:packetBytes]
+				buffered = buffered[packetBytes:]
+				encodeAt := time.Now()
+				packet, err = encoder.Encode(pcm)
+				maxEncode = max(maxEncode, time.Since(encodeAt))
 				if err != nil {
 					return err
 				}
 			}
-		}
-	}
-}
-
-// Parse the Ogg lacing table, preserving packets spanning multiple pages.
-// Ogg headers and granule timestamps are container metadata, not RTP payload.
-func readOpusPackets(r io.Reader, emit func([]byte) error) error {
-	var packet []byte
-	for {
-		header := make([]byte, 27)
-		if _, err := io.ReadFull(r, header); err != nil {
-			return err
-		}
-		if string(header[:4]) != "OggS" || header[4] != 0 {
-			return errors.New("invalid Ogg page")
-		}
-		lacing := make([]byte, int(header[26]))
-		if _, err := io.ReadFull(r, lacing); err != nil {
-			return err
-		}
-		for _, n := range lacing {
-			data := make([]byte, int(n))
-			if _, err := io.ReadFull(r, data); err != nil {
+			if len(packet) == 0 {
+				continue
+			}
+			packAt := time.Now()
+			packets, err := packetizer.pack(packet)
+			maxPack = max(maxPack, time.Since(packAt))
+			if err != nil {
 				return err
 			}
-			packet = append(packet, data...)
-			if len(packet) > 65536 {
-				return errors.New("Opus packet too large")
+			peerAt := time.Now()
+			x.mu.Lock()
+			peer := x.audioPeer
+			x.mu.Unlock()
+			maxPeerLock = max(maxPeerLock, time.Since(peerAt))
+			if peer == nil {
+				continue
 			}
-			if n < 255 {
-				if len(packet) > 0 && !bytes.HasPrefix(packet, []byte("OpusHead")) && !bytes.HasPrefix(packet, []byte("OpusTags")) {
-					if err := emit(packet); err != nil {
+			mediaSubmitted := false
+			for i, p := range packets {
+				if pacer != nil {
+					if err := pacer.Send(p, peer); err != nil {
 						return err
 					}
+					mediaSubmitted = mediaSubmitted || i == 0
+					continue
 				}
-				packet = nil
+				writeAt := time.Now()
+				n, err := x.server.audioSocket.WriteToUDP(p, peer)
+				maxWrite = max(maxWrite, time.Since(writeAt))
+				netstats.Add(n)
+				if err != nil {
+					if errors.Is(err, native.ErrTemporarySend) {
+						// Preserve sequence/FEC progress, but never spin or queue stale
+						// media behind a congested shared socket. Try the next frame
+						// at its normal deadline; a dropped parity packet is not fatal.
+						udpDrops += len(packets) - i
+						break
+					}
+					return err
+				}
+				if i == 0 {
+					mediaSubmitted = true
+					now := time.Now()
+					if !lastSend.IsZero() {
+						maxGap = max(maxGap, now.Sub(lastSend))
+					}
+					lastSend = now
+					opusSent++
+				} else {
+					fecSent++
+				}
+			}
+			if mediaSubmitted && !sentAudio {
+				sentAudio = true
+				logging.Debugf("gamestream: first Opus packet submitted input_rate=%d encoder_rate=48000 payload_bytes=%d native_pacing=%t passthrough=%t", previousRate, len(packet), pacer != nil, direct)
 			}
 		}
 	}

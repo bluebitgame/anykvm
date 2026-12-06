@@ -184,6 +184,11 @@ def main():
     args = parser.parse_args()
     try:
         prepare(args.platforms, args.ffmpeg, not args.offline, args.dry_run)
+        if not args.dry_run:
+            import build_remotefx_wasm
+            build_remotefx_wasm.verify()
+            import build_progressive_wasm
+            build_progressive_wasm.verify()
         if args.stage_notices and not args.dry_run:
             stage_notices(args.stage_notices, args.platforms, args.ffmpeg)
     except (OSError, ValueError, tarfile.TarError) as exc:

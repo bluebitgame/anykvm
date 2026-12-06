@@ -43,14 +43,16 @@ func TestVNCClientRoundTrip(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer srv.Close()
-			client, err := NewVNCClient("vnc://test@" + srv.ln.Addr().String())
+			client, err := NewVNCClient("vnc://"+srv.ln.Addr().String(), SourceOptions{Password: "obsolete"})
 			if err != nil {
 				t.Fatal(err)
 			}
+			client.UpdateSourceCredentials(capture.SourceCredentials{Password: "test"})
 			if err := client.Open(); err != nil {
 				t.Fatal(err)
 			}
 			defer client.Close()
+			client.UpdateSourceCredentials(capture.SourceCredentials{Password: "future-connection"})
 			select {
 			case f := <-client.frameCh:
 				if f.Width != 2 || f.Height != 2 || !bytes.Equal(f.Data, pixels) {

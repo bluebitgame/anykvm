@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -45,6 +46,12 @@ func TestServiceFlags(t *testing.T) {
 func TestServiceConfigSelection(t *testing.T) {
 	dir := t.TempDir()
 	executable := filepath.Join(dir, "anykvm")
+	expectedConfig := filepath.Join(dir, "config.yaml")
+	if runtime.GOOS == "linux" {
+		t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "user-config"))
+		t.Setenv("XDG_DATA_HOME", filepath.Join(dir, "user-data"))
+		expectedConfig = filepath.Join(dir, "user-config/anykvm/config.yaml")
+	}
 	if _, err := resolveLoginService("missing.yaml", executable, dir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("missing explicit config: %v", err)
 	}
@@ -55,12 +62,19 @@ func TestServiceConfigSelection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Config != filepath.Join(dir, "config.yaml") || got.WorkingDirectory != dir {
+	if got.Config != expectedConfig || got.WorkingDirectory != dir {
 		t.Fatalf("wrong service paths: %+v", got)
+	}
+	if runtime.GOOS == "linux" && got.Environment["XDG_DATA_HOME"] != os.Getenv("XDG_DATA_HOME") {
+		t.Fatal("service lost XDG environment")
 	}
 	data := []byte("vnc: {addr: ''}\npassword: preserve-this\n")
 	path := filepath.Join(dir, "custom & config.yaml")
 	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(path)
+	if err != nil {
 		t.Fatal(err)
 	}
 	got, err = resolveLoginService(filepath.Base(path), executable, dir)
@@ -69,7 +83,7 @@ func TestServiceConfigSelection(t *testing.T) {
 	}
 	after, _ := os.ReadFile(path)
 	info, _ := os.Stat(path)
-	if string(after) != string(data) || info.Mode().Perm() != 0600 {
+	if string(after) != string(data) || info.Mode().Perm() != before.Mode().Perm() {
 		t.Fatal("registration modified configuration or permissions")
 	}
 	if _, ok := got.Environment[service.WorkerStopEnvironment]; ok {

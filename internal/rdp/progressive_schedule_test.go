@@ -25,7 +25,7 @@ func (c progressiveFrameConn) Write(p []byte) (int, error) {
 }
 
 func TestProgressiveRefinementWakesOnACK(t *testing.T) {
-	t.Setenv("ANYKVM_RDP_PROGRESSIVE_BACKEND", "go")
+	t.Setenv("ANYKVM_RDP_PROGRESSIVE_BACKEND", "native-scalar")
 	frames := make(chan uint32, 4)
 	c := channelTestClient()
 	c.conn, c.codec, c.sent = progressiveFrameConn{finished: frames}, codecProgressive, 0
@@ -66,7 +66,7 @@ func TestProgressiveRefinementWakesOnACK(t *testing.T) {
 }
 
 func TestProgressiveRefinementWakesAfterIdleRecovery(t *testing.T) {
-	t.Setenv("ANYKVM_RDP_PROGRESSIVE_BACKEND", "go")
+	t.Setenv("ANYKVM_RDP_PROGRESSIVE_BACKEND", "native-scalar")
 	frames := make(chan uint32, 4)
 	c := channelTestClient()
 	c.conn, c.codec, c.sent = progressiveFrameConn{finished: frames}, codecProgressive, 0

@@ -5,7 +5,6 @@ package threadqos
 /*
 #include <pthread.h>
 #include <pthread/qos.h>
-
 static unsigned int bk_thread_qos(int *relative) {
  qos_class_t qos = QOS_CLASS_UNSPECIFIED;
  if (pthread_get_qos_class_np(pthread_self(), &qos, relative)) return QOS_CLASS_UNSPECIFIED;

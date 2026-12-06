@@ -48,7 +48,7 @@ func (e *interleavedProgressiveCodec) encodePass(pixels []byte, w, h int, rects 
 // Discarded 75% and 100% packets must leave identical sign/precision history,
 // including the unchanged neighbor after a new FIRST replaces only one tile.
 func TestProgressiveRefinementPreemptionAndReplacement(t *testing.T) {
-	for _, backend := range []string{"go", "native-scalar", "gpu", "gpu-surface"} {
+	for _, backend := range []string{"native-scalar", "gpu", "gpu-surface"} {
 		t.Run(backend, func(t *testing.T) {
 			executable := ""
 			if backend == "gpu" || backend == "gpu-surface" {
@@ -57,7 +57,7 @@ func TestProgressiveRefinementPreemptionAndReplacement(t *testing.T) {
 			for _, stage := range []int{75, 100} {
 				for _, reason := range []string{"capture", "refresh", "window"} {
 					t.Run(fmt.Sprintf("%d/%s", stage, reason), func(t *testing.T) {
-						e := &progressiveEncoder{first: true, quantization: 6, refineBits: 2, required: true}
+						e := referenceProgressiveEncoder(progressiveEncoder{first: true, quantization: 6, refineBits: 2, required: true})
 						defer e.close()
 						const w, h = 128, 64
 						pixels := progressivePixels(w, h, "noise")
@@ -96,7 +96,7 @@ func TestProgressiveRefinementPreemptionAndReplacement(t *testing.T) {
 							}
 							return encoder.encode(pixels, w, h, rects, frame)
 						}
-						oracle := &progressiveEncoder{first: true, quantization: 6, refineBits: 2}
+						oracle := referenceProgressiveEncoder(progressiveEncoder{first: true, quantization: 6, refineBits: 2})
 						if executable != "" {
 							oracle.native = &gpuProgressiveCodec{compute: &floatEntropyReference{startShader(t, executable).(*shaderCompute)}, quantization: 6}
 							oracle.required = true
@@ -229,7 +229,7 @@ func (rejectedRefinementConn) Write([]byte) (int, error) {
 func TestProgressiveRefinementWriteFailureKeepsStage(t *testing.T) {
 	for _, stage := range []int{75, 100} {
 		t.Run(fmt.Sprint(stage), func(t *testing.T) {
-			e := &progressiveEncoder{first: true, quantization: 6, refineBits: 2}
+			e := referenceProgressiveEncoder(progressiveEncoder{first: true, quantization: 6, refineBits: 2})
 			defer e.close()
 			rects := []bitmapRect{{0, 0, 64, 64}}
 			if _, err := e.encode(progressivePixels(64, 64, "noise"), 64, 64, rects, 1); err != nil {

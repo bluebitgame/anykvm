@@ -58,12 +58,18 @@ func TestWindowsVendorNative(t *testing.T) {
 				for i := o.Width * o.Height; i < len(pixels); i++ {
 					pixels[i] = 128
 				}
+				frames, recovery := 12, 6
+				if vendor == "nvenc" {
+					// Cross two former GOP boundaries and require an IDR only at
+					// startup and the explicit client recovery request.
+					frames, recovery = 135, 75
+				}
 				var stream []byte
-				for frame := 0; frame < 12; frame++ {
+				for frame := 0; frame < frames; frame++ {
 					for i := 0; i < o.Width*o.Height; i++ {
 						pixels[i] = byte(16 + (i/o.Width+i%o.Width+frame*10)%200)
 					}
-					data, err := e.Encode(pixels, frame == 6)
+					data, err := e.Encode(pixels, frame == recovery)
 					if err != nil {
 						t.Fatalf("frame %d: %v", frame, err)
 					}
@@ -77,8 +83,11 @@ func TestWindowsVendorNative(t *testing.T) {
 					} else if _, err := mediaFoundationUnits(data, 4); err != nil {
 						t.Fatalf("frame %d has invalid Annex-B output: %v", frame, err)
 					}
-					if (frame == 0 || frame == 6) && !mediaFoundationRecovery(data, codec) {
+					if (frame == 0 || frame == recovery) && !mediaFoundationRecovery(data, codec) {
 						t.Fatalf("frame %d has no native recovery picture", frame)
+					}
+					if vendor == "nvenc" && frame != 0 && frame != recovery && mediaFoundationRecovery(data, codec) {
+						t.Fatalf("unexpected periodic NVENC recovery picture at frame %d", frame)
 					}
 					stream = append(stream, data...)
 				}
@@ -90,7 +99,7 @@ func TestWindowsVendorNative(t *testing.T) {
 					cmd := exec.Command(ffmpeg, "-v", "error", "-f", format, "-i", "pipe:0", "-pix_fmt", "yuv420p", "-f", "rawvideo", "pipe:1")
 					cmd.Stdin = bytes.NewReader(stream)
 					decoded, err := cmd.Output()
-					if err != nil || len(decoded) != 12*len(pixels) {
+					if err != nil || len(decoded) != frames*len(pixels) {
 						t.Fatalf("round-trip decoded %d bytes: %v", len(decoded), err)
 					}
 				}

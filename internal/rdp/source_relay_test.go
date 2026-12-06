@@ -286,7 +286,7 @@ func TestSourceConnectionFailureIdentifiesTLSAndNLAStages(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer server.Close()
-			device, _ := NewSource("rdp://user:wrong@"+server.listener.Addr().String(), SourceOptions{InsecureSkipVerify: true, Timeout: 3 * time.Second})
+			device, _ := NewSource("rdp://"+server.listener.Addr().String(), SourceOptions{Username: "user", Password: "wrong", InsecureSkipVerify: true, Timeout: 3 * time.Second})
 			client := device.(*SourceClient)
 			options := relayTestOptions(codecAVC420)
 			client.SetRDPGFXPassthrough(&options)
@@ -321,7 +321,7 @@ func TestSourceRelayLoopbackDesktopWithoutDecoder(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer server.Close()
-	dev, _ := NewSource("rdp://user:secret@"+server.listener.Addr().String(), SourceOptions{Timeout: 3 * time.Second, InsecureSkipVerify: true})
+	dev, _ := NewSource("rdp://"+server.listener.Addr().String(), SourceOptions{Username: "user", Password: "secret", Timeout: 3 * time.Second, InsecureSkipVerify: true})
 	c := dev.(*SourceClient)
 	options := relayTestOptions(codecAVC420)
 	core := make([]byte, 18)
@@ -387,9 +387,9 @@ func TestSourceRelayThroughBridgeWithoutDecoder(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer upstream.Close()
-	device, _ := NewSource("rdp://user:secret@"+upstream.listener.Addr().String(), SourceOptions{Security: "tls", Timeout: 3 * time.Second, InsecureSkipVerify: true})
+	device, _ := NewSource("rdp://"+upstream.listener.Addr().String(), SourceOptions{Username: "user", Password: "secret", Security: "tls", Timeout: 3 * time.Second, InsecureSkipVerify: true})
 	b := bridge.NewBridge([]*bridge.MachineSession{{Capture: device, CapW: 1920, CapH: 1080}}, "alt", 30, 0, 0)
-	allowed := CodecOptions{AVC: true}
+	allowed := CodecOptions{Planar: true} // Local encoder policy cannot constrain relay.
 	downstream, err := NewServer(Config{Addr: "127.0.0.1:0", Username: "user", Password: "secret", AllowedCodecs: &allowed, DisableClipboard: true,
 		TLSConfig: &tls.Config{Certificates: []tls.Certificate{certificate}}, OnSessionStartResult: b.TryStartRDPWithDesktop,
 		GraphicsPassthrough: b.RDPGraphicsPassthrough,
@@ -406,9 +406,12 @@ func TestSourceRelayThroughBridgeWithoutDecoder(t *testing.T) {
 	}
 	defer b.Stop()
 	defer downstream.Close()
-	viewerDevice, _ := NewSource("rdp://user:secret@"+downstream.listener.Addr().String(), SourceOptions{Security: "tls", Timeout: 3 * time.Second, InsecureSkipVerify: true})
+	viewerDevice, _ := NewSource("rdp://"+downstream.listener.Addr().String(), SourceOptions{Username: "user", Password: "secret", Security: "tls", Timeout: 3 * time.Second, InsecureSkipVerify: true})
 	viewer := viewerDevice.(*SourceClient)
 	options := relayTestOptions(codecAVC420)
+	options.Capabilities = join(u16(3), u32(0x80105), u32(4), u32(0x12),
+		u32(0xa0100), u32(16), make([]byte, 16),
+		u32(0xbcdef), u32(5), []byte{1, 2, 3, 4, 5})
 	options.Desktop.Size = capture.DesktopSize{Width: 640, Height: 480, ScalePercent: 150}
 	viewer.SetRDPGFXPassthrough(&options)
 	if err := viewer.Open(); err != nil {
@@ -432,8 +435,12 @@ func TestSourceRelayThroughBridgeWithoutDecoder(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if output != nil {
+		if output != nil && bytes.Contains(output.Data, au) {
 			break
+		}
+		if output != nil {
+			output.Release()
+			output = nil
 		}
 	}
 	if output == nil {
@@ -445,6 +452,10 @@ func TestSourceRelayThroughBridgeWithoutDecoder(t *testing.T) {
 	}
 	if session := device.(*SourceClient).current(); session == nil || session.decoder != nil || session.graphicsOptions == nil {
 		t.Fatal("bridge started the source without passthrough capabilities")
+	} else {
+		if !bytes.Equal(session.graphicsOptions.Capabilities, options.Capabilities) {
+			t.Fatal("bridge rewrote the viewer capability advertisement")
+		}
 	}
 }
 
@@ -463,7 +474,7 @@ func TestSourceRelayNegotiatesEachEnabledCodec(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer server.Close()
-			device, _ := NewSource("rdp://user:secret@"+server.listener.Addr().String(), SourceOptions{Security: "tls", InsecureSkipVerify: true, Timeout: 3 * time.Second})
+			device, _ := NewSource("rdp://"+server.listener.Addr().String(), SourceOptions{Username: "user", Password: "secret", Security: "tls", InsecureSkipVerify: true, Timeout: 3 * time.Second})
 			client := device.(*SourceClient)
 			options := relayTestOptions(codec)
 			if codec == codecHEVC420 {

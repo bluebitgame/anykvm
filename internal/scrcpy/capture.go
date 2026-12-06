@@ -274,13 +274,6 @@ func (c *Capture) stopTranscoder() {
 	}
 }
 
-func codecLabel(c string) string {
-	if c == "" {
-		return "mjpeg"
-	}
-	return c
-}
-
 // jpegQualityToQV maps a JPEG quality (1-100, higher=better) to ffmpeg's mjpeg
 // -q:v scale (2-31, LOWER=better). Returns "" when quality <= 0 (use default).
 func jpegQualityToQV(quality int) string {

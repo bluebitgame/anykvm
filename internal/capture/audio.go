@@ -2,6 +2,7 @@ package capture
 
 import (
 	"errors"
+	"time"
 )
 
 var errAudioAllFailed = errors.New("audio: all backends failed")
@@ -16,7 +17,12 @@ const (
 
 // AudioFrame carries either interleaved S16LE PCM or one compressed access unit.
 // Codec uses the WebCodecs codec string; Config is its decoder description.
+// Stereo Opus uses Codec="opus", 48 kHz, Channels=2, no Config and one raw
+// packet per frame. FramesPerPacket is the samples per channel in that packet.
 type AudioFrame struct {
+	CapturedAt      time.Time // Acquisition time of the first sample; independent of presentation time.
+	Discontinuity   bool      // Source audio clock skipped an interval; rebase playback without dropping queued PCM.
+	Bursty          bool      // Source delivers PCM in network bursts rather than at playback cadence.
 	PCM             []byte
 	SampleRate      int
 	Channels        int
@@ -31,6 +37,21 @@ type AudioFrame struct {
 
 // AudioProvider exposes audio from the video device's own session.
 type AudioProvider interface{ AudioDevice() AudioDevice }
+
+// RDPAudioRelay binds a source connection to an RDP viewer's audio channel.
+// Send forwards a complete borrowed RDPSND channel message, including legacy
+// Wave payload messages. It must consume the bytes before returning.
+type RDPAudioRelay interface {
+	Open(send func([]byte) error) RDPAudioSession
+}
+
+type RDPAudioSession interface {
+	Send([]byte) error
+	Close()
+}
+
+// Apply before opening. Nil restores normal audio capture for other protocols.
+type RDPAudioPassthroughConfigurer interface{ SetRDPAudioPassthrough(RDPAudioRelay) }
 
 // AudioDevice is the audio capture device interface.
 type AudioDevice interface {
@@ -68,6 +89,15 @@ func (d *fallbackAudioDevice) Capture() (*AudioFrame, error) {
 func (d *fallbackAudioDevice) Close() error {
 	if d.active != nil {
 		return d.active.Close()
+	}
+	return nil
+}
+
+// AudioReady preserves notifications from the selected backend. A nil channel
+// keeps the existing fallback for backends without readiness support.
+func (d *fallbackAudioDevice) AudioReady() <-chan struct{} {
+	if source, ok := d.active.(interface{ AudioReady() <-chan struct{} }); ok {
+		return source.AudioReady()
 	}
 	return nil
 }

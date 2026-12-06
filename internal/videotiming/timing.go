@@ -20,6 +20,13 @@ var sequence atomic.Uint64
 var traceSequence atomic.Uint64
 var sampleEvery = timingSampleEvery()
 
+// ConfigureFromEnvironment is called during service startup, before workers or
+// protocol goroutines start, after the persisted service environment is loaded.
+func ConfigureFromEnvironment() {
+	Enabled = os.Getenv("ANYKVM_VIDEO_TIMING") == "1"
+	sampleEvery = timingSampleEvery()
+}
+
 func timingSampleEvery() uint64 {
 	n, err := strconv.ParseUint(os.Getenv("ANYKVM_VIDEO_TIMING_EVERY"), 10, 64)
 	if err != nil || n < 1 || n > 10000 {
@@ -35,23 +42,25 @@ func Sample() bool { return Enabled && (sequence.Add(1)-1)%sampleEvery == 0 }
 // Native contains QPC ticks, all on the host CPU clock. ConversionEnd is the
 // return from GPU work submission, not completion of the conversion on the GPU.
 type Native struct {
-	ConversionStart, ConversionEnd int64
-	EncodeSubmit, EncodeComplete   int64
+	ConversionStart, ConversionEnd                                     int64
+	EncodeSubmit, EncodeComplete                                       int64
+	InputWaitStart, InputWaitEnd, SubmitReturn, SyncStart, OutputReady int64
 }
 
 // Trace is populated by capture, then treated as immutable by every consumer.
 type Trace struct {
-	ID                                                  uint64
-	Present, AcquireStart, Acquired, CopySubmitted      time.Time
-	Display                                             time.Time // display scheduling reference, never capture start
-	SourceClock                                         string
-	TextureReadyStart, TextureReadyEnd, TextureImported time.Time
-	ConversionStart, ConversionSubmitted                time.Time
-	EncodeSubmit, EncodeComplete, Ready                 time.Time
-	Anchor                                              time.Time
-	AnchorQPC, Frequency                                int64
-	Path                                                string
-	Repeated                                            bool
+	ID                                                                 uint64
+	Present, AcquireStart, Acquired, CopySubmitted                     time.Time
+	Display                                                            time.Time // display scheduling reference, never capture start
+	SourceClock                                                        string
+	TextureReadyStart, TextureReadyEnd, TextureImported                time.Time
+	ConversionStart, ConversionSubmitted                               time.Time
+	EncodeSubmit, EncodeComplete, Ready                                time.Time
+	InputWaitStart, InputWaitEnd, SubmitReturn, SyncStart, OutputReady time.Time
+	Anchor                                                             time.Time
+	AnchorQPC, Frequency                                               int64
+	Path                                                               string
+	Repeated                                                           bool
 }
 
 // QPCTime preserves the Go monotonic anchor and avoids multiplying an absolute
@@ -112,6 +121,8 @@ func (t *Trace) Native(n Native) {
 	mapTime := func(q int64) time.Time { return QPCTime(q, t.Frequency, t.AnchorQPC, t.Anchor) }
 	t.ConversionStart, t.ConversionSubmitted = mapTime(n.ConversionStart), mapTime(n.ConversionEnd)
 	t.EncodeSubmit, t.EncodeComplete = mapTime(n.EncodeSubmit), mapTime(n.EncodeComplete)
+	t.InputWaitStart, t.InputWaitEnd = mapTime(n.InputWaitStart), mapTime(n.InputWaitEnd)
+	t.SubmitReturn, t.SyncStart, t.OutputReady = mapTime(n.SubmitReturn), mapTime(n.SyncStart), mapTime(n.OutputReady)
 }
 
 type Delivery struct {
@@ -194,6 +205,11 @@ func (t *Trace) Capture() {
 	add(v, "convert_submit_cpu", t.ConversionStart, t.ConversionSubmitted)
 	add(v, "copy_to_convert", t.CopySubmitted, t.ConversionStart)
 	add(v, "encode_and_wait", t.EncodeSubmit, t.EncodeComplete)
+	add(v, "gpu_input_wait", t.InputWaitStart, t.InputWaitEnd)
+	add(v, "encode_submit_cpu", t.EncodeSubmit, t.SubmitReturn)
+	add(v, "submit_to_sync", t.SubmitReturn, t.SyncStart)
+	add(v, "sync_span", t.SyncStart, t.EncodeComplete)
+	add(v, "compressed_output_copy", t.EncodeComplete, t.OutputReady)
 	add(v, "output_to_ready", t.EncodeComplete, t.Ready)
 	add(v, "acquire_to_ready", t.Acquired, t.Ready)
 	add(v, "capture_to_encode_submit", t.Acquired, t.EncodeSubmit)
@@ -259,9 +275,9 @@ func observe(label string, values map[string]time.Duration, trace *Trace) {
 	for _, name := range names {
 		v := w.values[name]
 		sort.Slice(v, func(i, j int) bool { return v[i] < v[j] })
-		fields = append(fields, fmt.Sprintf("%s_ms=%.3f/%.3f/%.3f(n=%d)", name, ms(quantile(v, 50)), ms(quantile(v, 95)), ms(quantile(v, 99)), len(v)))
+		fields = append(fields, fmt.Sprintf("%s_ms=%.3f/%.3f/%.3f/%.3f(n=%d)", name, ms(quantile(v, 50)), ms(quantile(v, 95)), ms(quantile(v, 99)), ms(v[len(v)-1]), len(v)))
 	}
-	logging.Debugf("video-timing: %s p50/p95/p99 %s (sample=1/%d; host CPU clock)", label, strings.Join(fields, " "), sampleEvery)
+	logging.Debugf("video-timing: %s p50/p95/p99/max %s (sample=1/%d; host CPU clock)", label, strings.Join(fields, " "), sampleEvery)
 }
 
 func quantile(sorted []time.Duration, percent int) time.Duration {

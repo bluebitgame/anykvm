@@ -92,7 +92,7 @@ func TestProgressiveFlightsReclaimsOnlyOldest(t *testing.T) {
 	}
 }
 func TestProgressiveAsyncRefinementBudget(t *testing.T) {
-	e := &progressiveEncoder{upgradeTileCost: 700 * time.Microsecond, upgradeCostAt: time.Now()}
+	e := referenceProgressiveEncoder(progressiveEncoder{upgradeTileCost: 700 * time.Microsecond, upgradeCostAt: time.Now()})
 	if got := e.asyncRefinementLimit(2 * time.Millisecond); got != 2 {
 		t.Fatalf("budget permits %d tiles, want 2", got)
 	}
@@ -144,7 +144,7 @@ func TestProgressiveFrameWriterCopyBoundary(t *testing.T) {
 
 func TestProgressiveDynamicRefinementAdmission(t *testing.T) {
 	g := &gpuProgressiveCodec{}
-	e := &progressiveEncoder{planner: g, upgradeTileCost: 100 * time.Microsecond, upgradeCostAt: time.Now()}
+	e := referenceProgressiveEncoder(progressiveEncoder{planner: g, upgradeTileCost: 100 * time.Microsecond, upgradeCostAt: time.Now()})
 	c := channelTestClient()
 	c.graphicsFlow.interval = 20 * time.Millisecond
 	if got := e.asyncRefinementLimit(10 * time.Millisecond); got != 100 {
@@ -168,7 +168,7 @@ func TestProgressiveDynamicRefinementAdmission(t *testing.T) {
 }
 
 func TestProgressiveDynamicRefinementAcrossPacketBatches(t *testing.T) {
-	e := &progressiveEncoder{quantization: 6, refineBits: 2, w: 768, h: 64}
+	e := referenceProgressiveEncoder(progressiveEncoder{quantization: 6, refineBits: 2, w: 768, h: 64})
 	e.initRefinement(e.w, e.h)
 	for i := range e.pending {
 		e.pending[i] = true

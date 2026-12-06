@@ -15,6 +15,10 @@ func newFramePreprocessorCompute() (*ProgressiveCompute, error) {
 		return nil, fmt.Errorf("%w: GPU preprocessing: %s", ErrUnavailable, C.GoString(&message[0]))
 	}
 	p := &ProgressiveCompute{ptr: native, preprocessing: true}
+	if C.bk_d3d_progressive_dx10(native) != 0 {
+		p.Close()
+		return nil, fmt.Errorf("%w: DX10 preprocessing requires the native RemoteFX stream; generic Planar/NV12 preprocessing requires FL11_0", ErrUnavailable)
+	}
 	if err := p.ConfigureSurface(WithTileCompare(FrameSurfaceSource, "main"), nil); err != nil {
 		p.Close()
 		return nil, err

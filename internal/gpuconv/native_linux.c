@@ -373,7 +373,7 @@ bk_vk *bk_vk_open(uint32_t major, uint32_t minor, const void *spirv, size_t size
                                      properties.properties.limits.maxDescriptorSetStorageBuffers < 6))
                 continue;
             if (properties.properties.apiVersion < VK_API_VERSION_1_3 ||
-                (decode && properties.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) ||
+                ((decode || video) && properties.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) ||
                 (decode ? rank != 1 : bk_drm_match(major, minor, &drm, &properties.properties, !video) != rank))
                 continue;
             uint32_t families = 0;
@@ -415,6 +415,9 @@ bk_vk *bk_vk_open(uint32_t major, uint32_t minor, const void *spirv, size_t size
         if (decode)
             snprintf(error, capacity, "no hardware Vulkan 1.3 GPU supports %s",
                      mode == BK_VK_PROGRESSIVE ? "Progressive compute encoding" : "JPEG compute decoding");
+        else if (video)
+            snprintf(error, capacity, "no hardware Vulkan 1.3 GPU associated with DRM %u:%u supports %s video encoding and DMA-BUF interop",
+                     major, minor, codec == 1 ? "H.265" : codec == 2 ? "AV1" : "H.264");
         else
             snprintf(error, capacity,
                      "no Vulkan 1.3 GPU associated with DRM %u:%u supports DMA-BUF/modifier/foreign-queue/sync-file interop",

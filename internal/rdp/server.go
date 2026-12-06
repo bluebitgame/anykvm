@@ -19,11 +19,14 @@ import (
 	"anykvm/internal/capture"
 	"anykvm/internal/clipboard"
 	"anykvm/internal/logging"
+	"anykvm/internal/netaccess"
 	"anykvm/internal/netstats"
 	"anykvm/internal/videoclock"
 )
 
 type Config struct {
+	Name                       string // Server source descriptor; empty uses AnyKVM.
+	AllowedSubnets             []string
 	DriveRedirection           DriveRedirectionOptions
 	Addr, Username, Password   string
 	TLSConfig                  *tls.Config
@@ -31,7 +34,10 @@ type Config struct {
 	Codec                      string
 	AllowedCodecs              *CodecOptions
 	DisableClipboard           bool               // default false; disables sharing even with a supplied backend.
+	DisableUDP                 bool               // default false; reliable UDP graphics with TCP fallback.
+	DisableRelativeMouse       bool               // Go API capability override for compatibility and diagnostics.
 	ClipboardOptions           *clipboard.Options // nil defaults to bidirectional sharing for every supported type.
+	ForceUnicodeScancodes      bool               // Convert received Unicode before dispatch to the Target.
 	DisableAutoShortcutMapping bool               // default false; disables conversion for all client platforms.
 	ProgressiveQuantization    int                // 6..15, 0 defaults to 6; larger values are coarser.
 	ProgressiveRefinement      int                // Internal codec policy: 0=complete tiles, nonzero=FIRST50/UPGRADE75/100.
@@ -46,10 +52,13 @@ type Config struct {
 	// capture consumer even on failure; retries must retain that same consumer.
 	// gpuSurface carries the initialized encoder's capture preference; an
 	// explicit false must override any environment-based GPU request.
-	OnSessionStartResult       func(codec string, desktop capture.DesktopSize, gpuSurface ...bool) error
-	GraphicsPassthrough        func() bool // capture forwards graphics; no local encoder is required
-	OnCodecFallback            func(codec string, gpuSurface ...bool) error
-	OnDesktopResize            func(desktop capture.DesktopSize) error
+	OnSessionStartResult func(codec string, desktop capture.DesktopSize, gpuSurface ...bool) error
+	AudioPassthrough     func() bool // defer the local PCM offer for an RDP audio source
+	GraphicsPassthrough  func() bool // capture forwards graphics; no local encoder is required
+	OnCodecFallback      func(codec string, gpuSurface ...bool) error
+	OnDesktopResize      func(desktop capture.DesktopSize) error
+	// Called on a session worker. A zero policy releases the session override.
+	OnVideoEncoding            func(capture.VideoEncodingPolicy) (capture.VideoEncodingPolicy, error)
 	OnDisconnected, OnKeyframe func()
 }
 
@@ -57,6 +66,7 @@ type Config struct {
 // authenticated clients without rebinding the listener.
 type RuntimeConfig struct {
 	Username, Password      string
+	ForceUnicodeScancodes   bool
 	Bitrate                 int
 	Codec                   string
 	AllowedCodecs           *CodecOptions
@@ -65,19 +75,21 @@ type RuntimeConfig struct {
 }
 
 type Server struct {
-	cfg           Config
-	runtimeMu     sync.RWMutex
-	runtime       RuntimeConfig
-	mu            sync.Mutex
-	activation    sync.Mutex
-	listener      net.Listener
-	clients       map[*client]bool
-	active        *client
-	closed        bool
-	wg            sync.WaitGroup
-	cursorMu      sync.Mutex
-	cursorOpen    bool
-	nextSessionID atomic.Uint32
+	allowedSubnets netaccess.Policy // guarded by mu; also gates UDP admission
+	cfg            Config
+	runtimeMu      sync.RWMutex
+	runtime        RuntimeConfig
+	mu             sync.Mutex
+	activation     sync.Mutex
+	listener       net.Listener
+	udp            *udpListener
+	clients        map[*client]bool
+	active         *client
+	closed         bool
+	wg             sync.WaitGroup
+	cursorMu       sync.Mutex
+	cursorOpen     bool
+	nextSessionID  atomic.Uint32
 }
 
 type client struct {
@@ -91,6 +103,15 @@ type client struct {
 	sessionStarted                        bool // protected by lifeMu
 	data                                  clientData
 	writeMu                               sync.Mutex
+	graphicsSendMu                        sync.Mutex // serializes complete graphics DVC messages and Soft-Sync.
+	dvcReadMu                             sync.Mutex // TCP reader and the authenticated UDP reader.
+	gamepad                               *serverExtension
+	cursorExtension                       *serverExtension
+	videoExtension                        *serverExtension
+	inputExtension                        *serverExtension
+	videoEncoding                         atomic.Pointer[capture.VideoEncodingPolicy]
+	udpMu                                 sync.Mutex
+	udp                                   *udpOffer
 	graphicsTransportMu                   sync.Mutex
 	graphicsTransport                     graphicsTransportStats
 	stalls                                rdpStallTrace
@@ -104,11 +125,15 @@ type client struct {
 	framePushMu                           sync.Mutex
 	lastSource                            *bridge.Frame // guarded by framePushMu; independent frames only
 	outputSize                            atomic.Uint64 // client's requested width/height
-	compressedSource                      bool          // guarded by framePushMu; prediction references must be retained
+	coreSize                              atomic.Uint64 // desktop advertised by Demand Active
+	reactivationMu                        sync.Mutex
+	reactivation                          *desktopReactivation
+	compressedSource                      bool // guarded by framePushMu; prediction references must be retained
 	reset                                 atomic.Bool
 	ack                                   chan struct{}
 	ackMu                                 sync.Mutex
-	sent, acknowledged                    uint32 // acknowledged is a diagnostic high-water mark, not the window size
+	ackChanged                            chan struct{} // broadcast window changes, protected by ackMu
+	sent, acknowledged                    uint32        // acknowledged is a diagnostic high-water mark, not the window size
 	suspendAck                            bool
 	ackSeen                               bool
 	ackSuspendBarrier                     uint32                          // only ACKs for subsequent sends may resume a suspended epoch
@@ -144,18 +169,30 @@ type client struct {
 	codecMu                               sync.RWMutex   // startup/fallback writes versus capture frame admission
 	codecFallbacks                        []displayCodec // allowed by the confirmed capability set, in priority order
 	cursorAlpha                           bool
-	cursorLimit                           int    // immutable after Confirm Active
-	logonUser, logonDomain                string // set only after credentials are validated
+	pointerCapabilities                   []byte // immutable after Confirm Active
+	pointerFastPath                       bool
+	pointerInitializing                   atomic.Bool // suppress host polling during target claim/open
+	cursorLimit                           int         // immutable after Confirm Active
+	logonUser, logonDomain                string      // set only after credentials are validated
 	logonSessionID                        uint32
 	longCredentials, logonNotified        bool
 	// Initialized before videoLoop starts, then owned by that goroutine.
 	graphics        graphicsLayout
+	legacyQSV       atomic.Bool         // actual Windows legacy QSV AVC output
+	avcRender       bool                // separate macroblock-aligned decode surface
 	presentation    videoclock.UTCClock // video worker owns the source playback timeline
 	refinementClock graphicsRefinementClock
 	scaledMapping   bool // negotiated before the frame loop starts
 }
 
 func NewServer(cfg Config) (*Server, error) {
+	if cfg.Name == "" {
+		cfg.Name = "AnyKVM"
+	}
+	policy, policyErr := netaccess.Parse(cfg.AllowedSubnets)
+	if policyErr != nil {
+		return nil, fmt.Errorf("rdp.%w", policyErr)
+	}
 	if err := cfg.DriveRedirection.Validate(); err != nil {
 		return nil, err
 	}
@@ -221,19 +258,20 @@ func NewServer(cfg Config) (*Server, error) {
 			cfg.Clipboard = nil
 		}
 	}
-	return &Server{cfg: cfg, runtime: runtimeConfigFromConfig(cfg), clients: make(map[*client]bool)}, nil
+	return &Server{cfg: cfg, runtime: runtimeConfigFromConfig(cfg), clients: make(map[*client]bool), allowedSubnets: policy}, nil
 }
 
 func runtimeConfigFromConfig(cfg Config) RuntimeConfig {
 	return RuntimeConfig{
 		Username: cfg.Username, Password: cfg.Password, Bitrate: cfg.Bitrate, Codec: cfg.Codec, AllowedCodecs: cfg.AllowedCodecs,
 		ProgressiveQuantization: cfg.ProgressiveQuantization, ProgressiveRefinement: cfg.ProgressiveRefinement,
+		ForceUnicodeScancodes: cfg.ForceUnicodeScancodes,
 	}
 }
 
 // UpdateRuntime changes settings used as each new RDP client authenticates and
 // negotiates graphics. Existing sessions retain their established codec and
-// encoders until reconnect.
+// encoders and input policy until reconnect.
 func (s *Server) UpdateRuntime(runtime RuntimeConfig) {
 	if runtime.AllowedCodecs != nil {
 		options := *runtime.AllowedCodecs
@@ -270,6 +308,14 @@ func (s *Server) Start() error {
 		return err
 	}
 	s.listener = l
+	if !s.cfg.DisableUDP {
+		s.udp, err = s.startUDP(l.Addr())
+		if err != nil {
+			logging.Infof("rdp: UDP listener unavailable; using TCP: %v", err)
+		} else {
+			logging.Infof("rdp: reliable UDP transport listening on %s", s.udp.conn.LocalAddr())
+		}
+	}
 	if s.cfg.CursorCapture != nil {
 		if err := s.cfg.CursorCapture.Open(); err != nil {
 			logging.Infof("rdp: cursor capture unavailable: %v", err)
@@ -299,13 +345,13 @@ func (s *Server) accept(l net.Listener) {
 		if err != nil {
 			return
 		}
-		c := &client{s: s, raw: conn, done: make(chan struct{}), frames: make(chan bridge.Frame, 1), ack: make(chan struct{}, 1)}
+		c := &client{s: s, raw: conn, done: make(chan struct{}), frames: make(chan bridge.Frame, 1), ack: make(chan struct{}, 1), gamepad: newServerExtension(), cursorExtension: newServerExtension(), videoExtension: newServerExtension(), inputExtension: newServerExtension()}
 		c.socket = conn
 		c.raw = &rdpTraceConn{Conn: netstats.WrapConn(conn), trace: &c.stalls}
 		c.tlsWire = &tlsRecordBatch{Conn: c.raw}
 		c.conn = tls.Server(c.tlsWire, nlaTLSConfig(s.cfg.TLSConfig, &c.tlsCertificate))
 		s.mu.Lock()
-		if s.closed || len(s.clients) >= 8 {
+		if s.closed || len(s.clients) >= 8 || !s.allowedSubnets.Allows(conn.RemoteAddr().String()) {
 			s.mu.Unlock()
 			conn.Close()
 			continue
@@ -315,14 +361,14 @@ func (s *Server) accept(l net.Listener) {
 		s.mu.Unlock()
 		go func() {
 			defer s.wg.Done()
-			defer c.close()
+			defer c.closeWithReason("protocol reader ended")
 			c.startInputWorker()
 			c.startStallTrace()
-			if err := c.run(); err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
+			if err := c.run(); err != nil {
 				select {
 				case <-c.done:
 				default:
-					logging.Infof("rdp: %s: %v", conn.RemoteAddr(), err)
+					logging.Infof("rdp: %s: protocol reader ended: %v", conn.RemoteAddr(), err)
 				}
 			}
 		}()
@@ -334,7 +380,7 @@ func (s *Server) CloseClients() {
 	active := s.active
 	s.mu.Unlock()
 	if active != nil {
-		active.close()
+		active.closeWithReason("bridge requested protocol disconnect")
 	}
 }
 
@@ -344,13 +390,16 @@ func (s *Server) Close() {
 	if s.listener != nil {
 		s.listener.Close()
 	}
+	if s.udp != nil {
+		s.udp.close()
+	}
 	clients := make([]*client, 0, len(s.clients))
 	for c := range s.clients {
 		clients = append(clients, c)
 	}
 	s.mu.Unlock()
 	for _, c := range clients {
-		c.close()
+		c.closeWithReason("server shutdown")
 	}
 	s.wg.Wait()
 	s.cursorMu.Lock()
@@ -376,12 +425,12 @@ func (s *Server) PushFrameWithStop(f bridge.Frame, stop <-chan struct{}) {
 	s.mu.Lock()
 	c := s.active
 	s.mu.Unlock()
-	if c == nil || len(f.Data) > 64<<20 {
+	if c == nil || len(f.Data) > 64<<20 || f.Format == capture.FormatRDPGFX && !validGraphicsFrameSize(f, 64<<20) {
 		return
 	}
 	if f.Surface != nil {
 		c.codecMu.RLock()
-		accept := f.Buffer != nil && (c.codec == codecProgressive ||
+		accept := f.Buffer != nil && f.Format == capture.FormatSurface && f.Surface.Validate() == nil && (c.codec == codecProgressive || (c.codec.video() && gpuconv.CPUPreprocessingEnabled()) ||
 			((c.codec == codecPlanar || c.codec == codecClear) && c.cpuPreprocessor != nil))
 		c.codecMu.RUnlock()
 		if !accept {
@@ -449,11 +498,19 @@ drained:
 }
 
 func (c *client) close() {
+	c.closeWithReason("session cleanup")
+}
+
+func (c *client) closeWithReason(reason string) {
 	c.closeOnce.Do(func() {
+		if c.raw != nil {
+			logging.Infof("rdp: %s: closing connection: %s", c.raw.RemoteAddr(), reason)
+		}
 		// Cancel transport and frame waits immediately, even if a native display
 		// switch still holds lifeMu. Cleanup remains ordered after that switch.
 		close(c.done)
 		c.conn.Close()
+		c.closeUDP()
 		c.closeDrives()
 		c.frameSendMu.Lock()
 		c.framePushMu.Lock()
@@ -477,6 +534,19 @@ func (c *client) close() {
 		c.lifeMu.Lock()
 		defer c.lifeMu.Unlock()
 		c.stopInputWorker()
+		if c.gamepad != nil {
+			c.gamepad.close()
+		}
+		if c.cursorExtension != nil {
+			c.cursorExtension.close()
+		}
+		if c.videoExtension != nil {
+			c.videoExtension.close()
+		}
+		if c.inputExtension != nil {
+			c.inputExtension.close()
+		}
+		c.releaseExtensionCursor()
 		c.input.release()
 		c.s.mu.Lock()
 		wasActive := c.s.active == c
@@ -646,6 +716,9 @@ func (c *client) run() (err error) {
 	if err != nil {
 		return err
 	}
+	if c.s.udp == nil {
+		c.data.multitransport = 0
+	}
 	stage = "MCS connect-response"
 	if err := c.write(tpkt(join([]byte{2, 0xf0, 0x80}, connectResponse(c.data, requested)))); err != nil {
 		return err
@@ -741,6 +814,9 @@ func (c *client) run() (err error) {
 				if !nlaAuthenticated {
 					c.logonUser, c.logonDomain = info.username, info.domain
 				}
+				c.input.mu.Lock()
+				c.input.forceUnicodeScancodes = runtime.ForceUnicodeScancodes
+				c.input.mu.Unlock()
 				c.logonSessionID = c.s.nextSessionID.Add(1)
 				authenticated = true
 				logging.Infof("rdp: %s: Client Info accepted (NLA=%t)", c.conn.RemoteAddr(), nlaAuthenticated)
@@ -750,7 +826,13 @@ func (c *client) run() (err error) {
 				}
 			} else if c.data.message != 0 && ch == c.data.message {
 				stage = "network detection"
-				if err := c.handleNetworkResponse(payload); err != nil {
+				var err error
+				if len(payload) >= 2 && le.Uint16(payload) == 4 {
+					err = c.handleTransportResponse(payload)
+				} else {
+					err = c.handleNetworkResponse(payload)
+				}
+				if err != nil {
 					return err
 				}
 			} else if ch == ioChannel {
@@ -768,7 +850,7 @@ func (c *client) run() (err error) {
 			} else if ch == c.data.drives && c.s.cfg.DriveRedirection.Permissions != 0 {
 				stage = "RDPDR"
 				c.stalls.handling(stage)
-				if err := c.handleDriveVC(payload); err != nil {
+				if err := c.handleDriveChannel(payload); err != nil {
 					return err
 				}
 			} else if ch == c.data.audio {
@@ -817,18 +899,33 @@ func (c *client) handleShare(p []byte) error {
 		switch le.Uint16(message[2:]) & 15 {
 		case 3:
 			if c.activated {
-				return fmt.Errorf("%w: repeated Confirm Active", errProtocol)
+				if err := c.confirmDesktopReactivation(message); err != nil {
+					return err
+				}
+				continue
 			}
 			caps, err := confirmActiveCapabilities(message)
 			if err != nil {
 				return fmt.Errorf("Confirm Active: %w", err)
 			}
 			c.cursorAlpha, c.longCredentials = caps.alphaPointer, caps.longCredentials
+			c.input.relativeMouse.Store(!c.s.cfg.DisableRelativeMouse && c.data.protocolVersion >= relativeMouseVersion && caps.relativeMouse)
+			logging.Infof("rdp: relative mouse negotiated=%t client_version=%#x", c.input.relativeMouse.Load(), c.data.protocolVersion)
+			c.pointerCapabilities, c.pointerFastPath = caps.pointerCapabilities, caps.fastPathOutput
+			c.logClientBitmapCapabilities(caps)
 			macShortcuts, swapLeftModifiers := c.input.configureShortcuts(caps.osMajor, !c.s.cfg.DisableAutoShortcutMapping)
+			peer := "unknown"
+			if c.raw != nil {
+				peer = c.raw.RemoteAddr().String()
+			}
+			c.input.startInputDiagnostics(peer)
 			logging.Infof("rdp: client OS=%s build=%d mac_shortcuts=%t swap_left_win_alt=%t", clientOSName(caps.osMajor, caps.osMinor), c.data.clientBuild, macShortcuts, swapLeftModifiers)
 			c.cursorLimit = maxPointerSize
 			if caps.largePointer {
 				c.cursorLimit = maxLargePointerSize
+			}
+			if caps.extraLargePointer {
+				c.cursorLimit = maxExtraLargePointerSize
 			}
 			c.activated = true
 			if err := c.sendMCS(ioChannel, shareData(31, join(u16(1), u16(userChannel)))); err != nil {
@@ -853,6 +950,12 @@ func (c *client) handleShare(p []byte) error {
 					}
 				}
 			case 39:
+				if c.dvcCaps {
+					if err := c.finishDesktopReactivation(body); err != nil {
+						return err
+					}
+					continue
+				}
 				if len(body) != 8 || c.dvcCaps {
 					return fmt.Errorf("%w: font-list length %d, repeated=%t", errProtocol, len(body), c.dvcCaps)
 				}
@@ -862,7 +965,11 @@ func (c *client) handleShare(p []byte) error {
 				if err := c.sendLogonInfo(); err != nil {
 					return err
 				}
-				if err := c.sendMCS(ioChannel, arrowPointer()); err != nil {
+				pointer := arrowPointer()
+				if c.s.cfg.OnSessionStartResult != nil && c.s.cfg.GraphicsPassthrough != nil && c.s.cfg.GraphicsPassthrough() {
+					pointer = shareData(27, join(u16(1), u16(0), u32(0)))
+				}
+				if err := c.sendMCS(ioChannel, pointer); err != nil {
 					return err
 				}
 				c.dvcCaps = true
@@ -884,7 +991,7 @@ func (c *client) handleShare(p []byte) error {
 			case 35:
 				c.reset.Store(true)
 			case 36:
-				return io.EOF
+				return fmt.Errorf("client sent Shutdown Request: %w", io.EOF)
 			}
 		default:
 			return fmt.Errorf("%w: unsupported share-control PDU %#x", errProtocol, le.Uint16(message[2:])&15)
@@ -900,13 +1007,13 @@ func (c *client) activate() error {
 	defer c.lifeMu.Unlock()
 	c.s.mu.Lock()
 	old := c.s.active
-	closed := c.s.closed
+	closed := c.s.closed || (len(c.s.allowedSubnets) > 0 && (c.raw == nil || !c.s.allowedSubnets.Allows(c.raw.RemoteAddr().String())))
 	c.s.mu.Unlock()
 	if closed {
 		return net.ErrClosed
 	}
 	if old != nil {
-		old.close()
+		old.closeWithReason("replaced by authenticated RDP connection")
 	}
 	select {
 	case <-c.done:
@@ -937,8 +1044,10 @@ func (c *client) activate() error {
 	// Complete graphics initialization before a potentially slow native mode
 	// switch. The first captured frame replaces this surface only if its actual
 	// output geometry differs (for example, a fixed video.size).
-	if err := c.ensureGraphicsSize(size.Width, size.Height); err != nil {
-		return err
+	if len(c.relayOptions.Capabilities) == 0 {
+		if err := c.ensureGraphicsSize(size.Width, size.Height); err != nil {
+			return err
+		}
 	}
 	c.desktopWake = make(chan struct{}, 1)
 	c.ready = true

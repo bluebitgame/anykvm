@@ -5,25 +5,49 @@ import (
 	"image"
 	"math"
 	"sync"
+	"sync/atomic"
+	"time"
 	"unicode/utf16"
 
 	"anykvm/internal/bridge"
+	"anykvm/internal/capture"
 	"anykvm/internal/hid"
 	"anykvm/internal/logging"
 )
 
+// Indexed by HID button number: left, right, middle.
+var pointerButtonFlags = [...]uint16{0, 0x1000, 0x2000, 0x4000}
+
 type inputState struct {
-	mu                     sync.Mutex
-	geometryMu             sync.RWMutex // geometry updates must not wait for OS input injection
-	hid                    bridge.HIDSender
-	keys                   [256]bool
-	buttons                [4]bool
-	w, h, sourceW, sourceH int
-	contentRect            image.Rectangle
-	wheel                  int
-	highSurrogate          uint16
-	macShortcuts           bool // per-session policy, guarded by mu
-	swapLeftModifiers      bool // non-Mac clients on a macOS server, guarded by mu
+	relativeMouse                            atomic.Bool
+	mouseTarget                              any
+	mouseMode                                string
+	mouseGeometry                            pointerInputGeometry
+	mouseX, mouseY                           int
+	mouseAnchor                              bool
+	mouseAnchorX, mouseAnchorY               int
+	mu                                       sync.Mutex
+	geometryMu                               sync.RWMutex // geometry updates must not wait for OS input injection
+	hid                                      bridge.HIDSender
+	keys                                     [256]bool
+	buttons                                  [6]bool
+	gamepads                                 [hid.MaxGamepads]bool
+	gamepadFeedback                          bool
+	w, h, sourceW, sourceH                   int
+	contentRect                              image.Rectangle
+	wheel                                    int
+	hwheel                                   int
+	digitizerMouseActive                     bool
+	digitizerMouseID                         uint64
+	digitizerFallbackLog, digitizerNativeLog uint32
+	highSurrogate                            uint16
+	macShortcuts                             bool // per-session policy, guarded by mu
+	swapLeftModifiers                        bool // non-Mac clients on a macOS server, guarded by mu
+	forceUnicodeScancodes                    bool // service policy captured at authentication, guarded by mu
+	iosClient                                bool // explicit General Capability OS major 5, including iPadOS
+	diagnosticPeer                           string
+	diagnosticUntil                          time.Time
+	inputTrace                               atomic.Pointer[capture.RDPInputTrace]
 }
 
 func (i *inputState) configureShortcuts(osMajor uint16, enabled bool) (mac, swap bool) {
@@ -31,6 +55,7 @@ func (i *inputState) configureShortcuts(osMajor uint16, enabled bool) (mac, swap
 	defer i.mu.Unlock()
 	i.macShortcuts = enabled && macShortcutClient(osMajor)
 	i.swapLeftModifiers = enabled && swapLeftModifiersClient(osMajor)
+	i.iosClient = osMajor == 5
 	return i.macShortcuts, i.swapLeftModifiers
 }
 
@@ -75,6 +100,13 @@ func (i *inputState) release() {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	if i.hid != nil {
+		if sender, ok := i.hid.(hid.ExtendedInputSender); ok {
+			_ = sender.ResetExtendedInput(hid.CapExtended)
+		}
+		if source, ok := i.hid.(hid.ExtendedFeedbackSource); ok {
+			source.SetExtendedFeedbackHandler(nil)
+		}
+		i.releaseGamepads()
 		for code, held := range i.keys {
 			if held {
 				_ = i.hid.KeyRelease(uint8(code))
@@ -88,8 +120,11 @@ func (i *inputState) release() {
 	}
 	i.hid = nil
 	i.keys = [256]bool{}
-	i.buttons = [4]bool{}
+	i.buttons = [6]bool{}
 	i.highSurrogate = 0
+	i.mouseTarget = nil
+	i.mouseAnchor = false
+	i.mouseGeometry = pointerInputGeometry{}
 }
 
 // Map set-1 RDP scancodes to USB HID usages used by every AnyKVM backend.
@@ -112,8 +147,15 @@ func hidKey(scan uint16, extended bool) uint8 {
 }
 
 func (i *inputState) key(scan, flags uint16) error {
+	return i.keyPath(scan, flags, "direct")
+}
+
+func (i *inputState) keyPath(scan, flags uint16, path string) (err error) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
+	if trace := i.beginInputTrace(4, scan, flags, path); trace != nil {
+		defer i.finishInputTrace(trace, &err)
+	}
 	code := i.shortcutKey(hidKey(scan, flags&0x100 != 0))
 	down := flags&0x8000 == 0
 	if i.hid == nil || code == 0 {
@@ -144,12 +186,44 @@ func (i *inputState) key(scan, flags uint16) error {
 	})
 }
 
-// Unicode events carry committed text, so emit a complete key stroke on down
-// and ignore its matching release. Surrogate pairs can span input packets.
+// Preserve raw Unicode when supported. Conversion and generic HID fallback
+// emit a complete stroke on down and ignore release; surrogate pairs may span packets.
 func (i *inputState) unicodeKey(unit uint16, release bool) error {
+	return i.unicodeKeyPath(unit, release, "direct")
+}
+
+func (i *inputState) unicodeKeyPath(unit uint16, release bool, path string) (err error) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	if i.hid == nil || release {
+	flags := uint16(0)
+	if release {
+		flags = 0x8000
+	}
+	if trace := i.beginInputTrace(5, unit, flags, path); trace != nil {
+		defer i.finishInputTrace(trace, &err)
+	}
+	if i.hid == nil {
+		return nil
+	}
+	if i.forceUnicodeScancodes && i.iosClient {
+		if code := iosOptionFunctionKey(unit); code != 0 {
+			if release {
+				return nil
+			}
+			i.highSurrogate = 0
+			i.traceConversion(code, false, "ios_option_function")
+			return i.optionFunctionStroke(code)
+		}
+	}
+	_, _, mapped := unicodeScancode(rune(unit))
+	// Preserve unmapped UTF-16 units and direction before surrogate assembly.
+	// Forced mode changes only input that actually has a scancode mapping.
+	if sender, ok := i.hid.(hid.UnicodeKeySender); ok && (!i.forceUnicodeScancodes || !mapped) {
+		if err := sender.SendUnicodeKey(unit, release); !errors.Is(err, hid.ErrTextUnsupported) {
+			return err
+		}
+	}
+	if release {
 		return nil
 	}
 	r := rune(unit)
@@ -166,6 +240,13 @@ func (i *inputState) unicodeKey(unit uint16, release bool) error {
 		r = utf16.DecodeRune(rune(high), r)
 	}
 	r = i.shortcutRune(r)
+	if i.forceUnicodeScancodes {
+		if code, shift, ok := unicodeScancode(r); ok {
+			i.traceConversion(code, shift, "unicode_scancode")
+			return i.withMacShortcut(code, func() error { return i.unicodeStroke(code, shift) })
+		}
+		// Backends without raw Unicode events use their committed-text sender.
+	}
 	// These control characters must act as keys rather than inserted text.
 	var code uint8
 	switch r {
@@ -248,18 +329,62 @@ func (i *inputState) tapHIDKey(code uint8, shift bool) error {
 func (i *inputState) mouse(flags, x, y uint16, extended bool) error {
 	i.mu.Lock()
 	defer i.mu.Unlock()
+	return i.mouseLocked(flags, x, y, extended)
+}
+func (i *inputState) mouseLocked(flags, x, y uint16, extended bool) error {
 	i.geometryMu.RLock()
 	w, h, sw, sh, rect := i.w, i.h, i.sourceW, i.sourceH, i.contentRect
 	i.geometryMu.RUnlock()
-	if i.hid == nil || w < 2 || h < 2 {
+	if i.hid == nil {
 		return nil
 	}
 	if extended {
+		for button := 4; button <= 5; button++ {
+			if flags&(1<<(button-4)) != 0 {
+				down := flags&0x8000 != 0
+				if i.buttons[button] != down {
+					i.buttons[button] = down
+					if err := i.hid.MouseButton(button, down); err != nil {
+						return err
+					}
+				}
+			}
+		}
 		return nil
-	} // Additional buttons have no common HID backend mapping.
+	}
+	if flags&0x600 != 0 {
+		delta := int(flags & 0x1ff)
+		if delta&0x100 != 0 {
+			delta -= 0x200
+		}
+		x, y := 0, delta
+		if flags&0x200 == 0 {
+			x, y = delta, 0
+		}
+		if sender, ok := i.hid.(hid.ScrollSender); ok {
+			if err := sender.MouseScroll(x, y); !errors.Is(err, hid.ErrExtendedInputUnsupported) {
+				return err
+			}
+		}
+		if x != 0 {
+			return nil
+		}
+		// Legacy backends accept complete 120-unit detents only.
+		i.wheel += delta
+		steps := i.wheel / 120
+		i.wheel %= 120
+		if steps != 0 {
+			return i.hid.MouseWheel(steps)
+		}
+	}
+	if w < 2 || h < 2 {
+		return nil
+	}
+	mode := i.mousePolicyLocked(pointerInputGeometry{w, h, sw, sh, rect})
 	// Button events carry a position even without PTRFLAGS_MOVE. Wheel
 	// events have no usable coordinates (MS-RDPBCGR 2.2.8.1.1.3.1.1.3).
 	if flags&0x7800 != 0 && flags&0x600 == 0 {
+		i.mouseX, i.mouseY = max(0, min(w-1, int(x))), max(0, min(h-1, int(y)))
 		px, py := float64(x)/float64(w-1), float64(y)/float64(h-1)
 		if !rect.Empty() {
 			px = float64(int(x)-rect.Min.X) / float64(rect.Dx()-1)
@@ -274,24 +399,24 @@ func (i *inputState) mouse(flags, x, y uint16, extended bool) error {
 				px = (px - (1-ratio)/2) / ratio
 			}
 		}
-		if err := i.hid.MouseMove(int(math.Round(max(0, min(1, px))*32767)), int(math.Round(max(0, min(1, py))*32767))); err != nil {
+		if mode == "relative" {
+			x, y := int(math.Round(max(0, min(1, px))*float64(max(1, sw-1)))), int(math.Round(max(0, min(1, py))*float64(max(1, sh-1))))
+			dx, dy := 0, 0
+			if i.mouseAnchor {
+				dx, dy = x-i.mouseAnchorX, y-i.mouseAnchorY
+			}
+			i.mouseAnchorX, i.mouseAnchorY, i.mouseAnchor = x, y, true
+			if err := i.hid.MouseMoveRel(dx, dy); err != nil {
+				return err
+			}
+		} else if err := i.hid.MouseMove(int(math.Round(max(0, min(1, px))*32767)), int(math.Round(max(0, min(1, py))*32767))); err != nil {
 			return err
 		}
 	}
-	if flags&0x200 != 0 {
-		delta := int(flags & 0x1ff)
-		if delta&0x100 != 0 {
-			delta -= 0x200
-		}
-		// RDP wheel rotation is in 120-unit detents.
-		i.wheel += delta
-		steps := i.wheel / 120
-		i.wheel %= 120
-		if steps != 0 {
-			return i.hid.MouseWheel(steps)
-		}
-	}
-	for b, flag := range []uint16{0, 0x1000, 0x2000, 0x4000} {
+	return i.mouseButtonsLocked(flags)
+}
+func (i *inputState) mouseButtonsLocked(flags uint16) error {
+	for b, flag := range pointerButtonFlags {
 		if b == 0 || flags&flag == 0 {
 			continue
 		}
@@ -307,6 +432,9 @@ func (i *inputState) mouse(flags, x, y uint16, extended bool) error {
 }
 
 func (i *inputState) slow(p []byte) error {
+	return i.slowWithRelative(p, i.relativeMouse.Load())
+}
+func (i *inputState) slowWithRelative(p []byte, relative bool) error {
 	if len(p) < 4 {
 		return errProtocol
 	}
@@ -321,15 +449,19 @@ func (i *inputState) slow(p []byte) error {
 		flags := le.Uint16(e[6:])
 		switch kind {
 		case 4:
-			if err := i.key(le.Uint16(e[8:]), flags); err != nil {
+			if err := i.keyPath(le.Uint16(e[8:]), flags, "slow"); err != nil {
 				return err
 			}
 		case 0x8001, 0x8002:
 			if err := i.mouse(flags, le.Uint16(e[8:]), le.Uint16(e[10:]), kind == 0x8002); err != nil {
 				return err
 			}
+		case 0x8004:
+			if err := i.relativePointer(flags, int16(le.Uint16(e[8:])), int16(le.Uint16(e[10:])), relative); err != nil {
+				return err
+			}
 		case 5:
-			if err := i.unicodeKey(le.Uint16(e[8:]), flags&0x8000 != 0); err != nil {
+			if err := i.unicodeKeyPath(le.Uint16(e[8:]), flags&0x8000 != 0, "slow"); err != nil {
 				return err
 			}
 		case 0, 2: // Synchronize and unused events.
@@ -341,6 +473,9 @@ func (i *inputState) slow(p []byte) error {
 }
 
 func (i *inputState) fast(p []byte) error {
+	return i.fastWithRelative(p, i.relativeMouse.Load())
+}
+func (i *inputState) fastWithRelative(p []byte, relative bool) error {
 	if len(p) < 1 || p[0]&0xc3 != 0 {
 		return errProtocol
 	}
@@ -371,7 +506,7 @@ func (i *inputState) fast(p []byte) error {
 			if header&2 != 0 {
 				flags |= 0x100
 			}
-			if err := i.key(uint16(p[0]), flags); err != nil {
+			if err := i.keyPath(uint16(p[0]), flags, "fast"); err != nil {
 				return err
 			}
 			p = p[1:]
@@ -383,12 +518,20 @@ func (i *inputState) fast(p []byte) error {
 				return err
 			}
 			p = p[6:]
+		case 5:
+			if header&31 != 0 || len(p) < 6 {
+				return errProtocol
+			}
+			if err := i.relativePointer(le.Uint16(p), int16(le.Uint16(p[2:])), int16(le.Uint16(p[4:])), relative); err != nil {
+				return err
+			}
+			p = p[6:]
 		case 3:
 		case 4:
 			if len(p) < 2 {
 				return errProtocol
 			}
-			if err := i.unicodeKey(le.Uint16(p), header&1 != 0); err != nil {
+			if err := i.unicodeKeyPath(le.Uint16(p), header&1 != 0, "fast"); err != nil {
 				return err
 			}
 			p = p[2:]

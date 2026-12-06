@@ -64,6 +64,15 @@ func H264SPSSize(nal []byte) (int, int, bool) {
 }
 
 func parseH264SPS(nal []byte, maxDimension uint64) (H264Info, error) {
+	return readH264SPS(nal, maxDimension, nil)
+}
+
+type h264CropLayout struct {
+	start, end, width, height, unitX, unitY int
+	left, top                               int
+}
+
+func readH264SPS(nal []byte, maxDimension uint64, layout *h264CropLayout) (H264Info, error) {
 	info := H264Info{Chroma: 1, DepthLuma: 8, DepthChroma: 8}
 	if len(nal) < 4 || nal[0]&128 != 0 || nal[0]&31 != 7 {
 		return info, fmt.Errorf("video: missing H.264 SPS")
@@ -156,6 +165,7 @@ func parseH264SPS(nal []byte, maxDimension uint64) (H264Info, error) {
 	}
 	r.read(1)
 	var l, rr, t, b uint64
+	cropStart := r.bit
 	if r.read(1) != 0 {
 		l = r.ue()
 		rr = r.ue()
@@ -180,6 +190,9 @@ func parseH264SPS(nal []byte, maxDimension uint64) (H264Info, error) {
 		return info, fmt.Errorf("video: invalid H.264 crop/dimensions")
 	}
 	info.Width, info.Height = int(width-cropW), int(height-cropH)
+	if layout != nil {
+		*layout = h264CropLayout{cropStart, r.bit, int(width), int(height), int(x), int(y * (2 - frameOnly)), int(l * x), int(t * y * (2 - frameOnly))}
+	}
 	return info, nil
 }
 

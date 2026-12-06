@@ -12,12 +12,14 @@ import (
 )
 
 const (
-	ioChannel     = 1003
-	userChannel   = 1002
-	serverChannel = 1001
-	shareID       = 0x10000
-	maxMessage    = 16 << 20
-	vcChunk       = 1600
+	ioChannel                     = 1003
+	userChannel                   = 1002
+	serverChannel                 = 1001
+	shareID                       = 0x10000
+	maxMessage                    = 16 << 20
+	vcChunk                       = 1600
+	relativeMouseVersion   uint32 = 0x00080011
+	inputFlagMouseRelative uint16 = 0x0080
 )
 
 var le = binary.LittleEndian
@@ -153,6 +155,7 @@ func parseMCS(p []byte) (uint16, []byte, error) {
 }
 
 type clientData struct {
+	protocolVersion                uint32
 	width, height                  int
 	scalePercent                   int
 	coreDisplay, monitorAttributes []byte
@@ -164,6 +167,7 @@ type clientData struct {
 	audio                          uint16
 	netAutoDetect                  bool
 	message                        uint16
+	multitransport                 uint32
 }
 
 func parseConnect(p []byte) (clientData, error) {
@@ -195,6 +199,7 @@ func parseConnect(p []byte) (clientData, error) {
 	}
 	gfx := false
 	messageChannel := false
+	multitransportBlock := false
 	extendedScale := 0
 	for len(blocks) > 0 {
 		if len(blocks) < 4 {
@@ -211,6 +216,7 @@ func parseConnect(p []byte) (clientData, error) {
 				return c, errors.New("RDP 8 graphics capabilities required")
 			}
 			c.width, c.height = int(le.Uint16(b[4:])), int(le.Uint16(b[6:]))
+			c.protocolVersion = le.Uint32(b)
 			c.clientBuild = le.Uint32(b[16:])
 			gfx = le.Uint16(b[140:])&0x100 != 0
 			c.netAutoDetect = le.Uint16(b[140:])&0x80 != 0
@@ -259,6 +265,14 @@ func parseConnect(p []byte) (clientData, error) {
 				return c, errProtocol
 			}
 			messageChannel = true // flags are reserved and ignored on receipt.
+		case 0xc00a:
+			if len(b) != 4 || multitransportBlock {
+				return c, errProtocol
+			}
+			multitransportBlock = true
+			if le.Uint32(b)&reliableUDPFlags == reliableUDPFlags {
+				c.multitransport = reliableUDPFlags
+			}
 		case 0xc008:
 			// Single-monitor attributes can provide DPI even when CS_CORE
 			// omits it. Data blocks may arrive in either order.
@@ -272,8 +286,11 @@ func parseConnect(p []byte) (clientData, error) {
 	if extendedScale > 0 {
 		c.scalePercent = extendedScale
 	}
-	if messageChannel && c.netAutoDetect {
+	if messageChannel && (c.netAutoDetect || c.multitransport != 0) {
 		c.message = uint16(1004 + len(c.channels))
+	}
+	if c.message == 0 {
+		c.multitransport = 0
 	}
 	if !gfx || c.dvc == 0 {
 		return c, errors.New("RDPGFX client required")
@@ -285,7 +302,11 @@ func parseConnect(p []byte) (clientData, error) {
 }
 
 func connectResponse(c clientData, requested uint32) []byte {
-	core := join(u32(0x80004), u32(requested), u32(0))
+	version := uint32(0x80004)
+	if c.protocolVersion >= relativeMouseVersion {
+		version = relativeMouseVersion
+	}
+	core := join(u32(version), u32(requested), u32(0))
 	netdata := join(u16(ioChannel), u16(len(c.channels)))
 	for i := range c.channels {
 		netdata = append(netdata, u16(1004+i)...)
@@ -296,6 +317,9 @@ func connectResponse(c clientData, requested uint32) []byte {
 	blocks := join(capability(0xc01, core), capability(0xc02, make([]byte, 8)), capability(0xc03, netdata))
 	if c.message != 0 {
 		blocks = append(blocks, capability(0xc04, u16(int(c.message)))...)
+	}
+	if c.multitransport != 0 {
+		blocks = append(blocks, capability(0xc08, u32(c.multitransport))...)
 	}
 	gcc := join([]byte{0, 5, 0, 0x14, 0x7c, 0, 1, 0x2a, 0x14, 0x76, 0x0a, 1, 1, 0, 1, 0xc0, 0}, []byte("McDn"), perLength(len(blocks)), blocks)
 	domain := []byte{}
@@ -320,7 +344,17 @@ func shareData(kind byte, p []byte) []byte {
 	return shareControl(7, join(h, p))
 }
 
-func demandActive(w, h int) []byte {
+func demandActive(w, h int, pointerRelay ...bool) []byte {
+	return demandActiveInput(w, h, false, pointerRelay...)
+}
+func demandActiveInput(w, h int, relative bool, pointerRelay ...bool) []byte {
+	return demandActiveNamedInput(w, h, relative, "AnyKVM", pointerRelay...)
+}
+
+func demandActiveNamedInput(w, h int, relative bool, name string, pointerRelay ...bool) []byte {
+	if name == "" {
+		name = "AnyKVM"
+	}
 	general := make([]byte, 20)
 	le.PutUint16(general[4:], 0x200)
 	le.PutUint16(general[10:], 0x405) // Include FASTPATH_OUTPUT_SUPPORTED for large cursors.
@@ -333,11 +367,18 @@ func demandActive(w, h int) []byte {
 	bitmap[19] = 0x0e            // Dynamic color fidelity, chroma subsampling, skip alpha.
 	le.PutUint16(bitmap[20:], 1) // Mandatory multipleRectangleSupport.
 	input := make([]byte, 84)
-	le.PutUint16(input, 0x39) // Scancodes, Unicode, and fast-path input.
+	le.PutUint16(input, 0x13d) // Scancodes, Unicode, side buttons, horizontal wheel and fast-path input.
+	if relative {
+		le.PutUint16(input, le.Uint16(input)|inputFlagMouseRelative)
+	}
 	order := make([]byte, 84)
 	le.PutUint16(order[30:], 2) // Negotiate zero drawing orders.
-	caps := join(capability(1, general), capability(2, bitmap), capability(3, order), capability(8, join(u16(1), u16(1), u16(1))), capability(13, input), capability(20, join(u32(0), u32(vcChunk))), capability(9, join(u16(serverChannel), u16(0))), capability(26, u32(pointerReassemblySize)), capability(27, u16(1)))
-	desc := []byte("AnyKVM\x00")
+	fragmentSize, pointerFlags, pointerSlots := uint32(extraLargePointerReassemblySize), 3, 1
+	if len(pointerRelay) != 0 && pointerRelay[0] {
+		pointerSlots = 65535 // The viewer's actual cache capacity goes upstream.
+	}
+	caps := join(capability(1, general), capability(2, bitmap), capability(3, order), capability(8, join(u16(1), u16(pointerSlots), u16(pointerSlots))), capability(13, input), capability(20, join(u32(0), u32(vcChunk))), capability(9, join(u16(serverChannel), u16(0))), capability(26, u32(fragmentSize)), capability(27, u16(pointerFlags)))
+	desc := []byte(name + "\x00")
 	return shareControl(1, join(u32(shareID), u16(len(desc)), u16(4+len(caps)), desc, u16(9), u16(0), caps, u32(0)))
 }
 
@@ -391,9 +432,15 @@ func confirmActivePointers(p []byte) (bool, error) {
 }
 
 type clientCapabilities struct {
+	relativeMouse                 bool
+	pointerCapabilities           []byte
+	fastPathOutput                bool
 	alphaPointer, longCredentials bool
 	largePointer                  bool
+	extraLargePointer             bool
 	osMajor, osMinor              uint16
+	desktopW, desktopH            int
+	desktopResize                 bool
 }
 
 func confirmActiveCapabilities(p []byte) (clientCapabilities, error) {
@@ -429,22 +476,39 @@ func confirmActiveCapabilities(p []byte) (clientCapabilities, error) {
 			caps.osMajor, caps.osMinor = le.Uint16(p[4:]), le.Uint16(p[6:])
 			caps.longCredentials = le.Uint16(p[14:])&0x0004 != 0 // LONG_CREDENTIALS_SUPPORTED
 			fastPath = le.Uint16(p[14:])&0x0001 != 0
+		case 2:
+			if n < 28 {
+				break
+			}
+			caps.desktopW, caps.desktopH = int(le.Uint16(p[12:])), int(le.Uint16(p[14:]))
+			caps.desktopResize = le.Uint16(p[18:]) != 0
+			if caps.desktopW < 2 || caps.desktopH < 2 || caps.desktopW > 8192 || caps.desktopH > 8192 {
+				caps.desktopW, caps.desktopH = 0, 0
+			}
 		case 8:
 			if n < 8 {
 				return caps, errProtocol
 			}
 			// The optional pointerCacheSize enables New Pointer Updates.
 			caps.alphaPointer = n >= 10 && le.Uint16(p[8:]) != 0
+			caps.pointerCapabilities = append(caps.pointerCapabilities, p[:n]...)
+		case 13:
+			if n < 8 {
+				return caps, errProtocol
+			}
+			caps.relativeMouse = le.Uint16(p[4:])&inputFlagMouseRelative != 0
 		case 26:
 			if n < 8 {
 				return caps, errProtocol
 			}
 			reassembly = le.Uint32(p[4:])
+			caps.pointerCapabilities = append(caps.pointerCapabilities, p[:n]...)
 		case 27:
 			if n < 6 {
 				return caps, errProtocol
 			}
 			largeFlags = le.Uint16(p[4:])
+			caps.pointerCapabilities = append(caps.pointerCapabilities, p[:n]...)
 		}
 		p = p[n:]
 	}
@@ -452,5 +516,7 @@ func confirmActiveCapabilities(p []byte) (clientCapabilities, error) {
 		return caps, fmt.Errorf("%w: capability length", errProtocol)
 	}
 	caps.largePointer = fastPath && largeFlags&1 != 0 && reassembly >= pointerReassemblySize
+	caps.extraLargePointer = fastPath && largeFlags&2 != 0 && reassembly >= extraLargePointerReassemblySize
+	caps.fastPathOutput = fastPath
 	return caps, nil
 }

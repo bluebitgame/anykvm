@@ -50,7 +50,7 @@ func TestNativeOutputFlushesBorrowedReadyBatch(t *testing.T) {
 		}
 		return nil
 	}
-	encoder := &progressiveEncoder{planner: &gpuProgressiveCodec{}}
+	encoder := referenceProgressiveEncoder(progressiveEncoder{planner: &gpuProgressiveCodec{}})
 	var flights progressiveFlights
 	defer flights.close()
 	writer, err := c.submitNativeOutput(encoder, &flights, frame, 64, 64, false, false, time.Now(), nil)

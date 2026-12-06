@@ -15,11 +15,13 @@ import "C"
 import (
 	"fmt"
 	"strings"
-	"time"
+	"sync"
 	"unsafe"
 )
 
 type darwinAudioDevice struct {
+	mu      sync.Mutex
+	ready   nativeReady
 	id      string
 	session unsafe.Pointer
 }
@@ -34,6 +36,8 @@ func newPlatformAudioDevice(deviceID string) AudioDevice {
 }
 
 func (d *darwinAudioDevice) Open() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	name := C.CString(d.id)
 	defer C.free(unsafe.Pointer(name))
 	session := C.avfoundation_audio_start(name, C.int(AudioSampleRate), C.int(AudioChannels))
@@ -41,6 +45,7 @@ func (d *darwinAudioDevice) Open() error {
 		return fmt.Errorf("audio: failed to start AVFoundation audio session")
 	}
 	d.session = session
+	d.ready.attachAudio()
 	return nil
 }
 
@@ -50,13 +55,15 @@ func (d *darwinAudioDevice) Capture() (*AudioFrame, error) {
 	buf := make([]byte, chunk)
 	n := int(C.audio_buf_read((*C.uchar)(unsafe.Pointer(&buf[0])), C.int(len(buf))))
 	if n <= 0 {
-		time.Sleep(5 * time.Millisecond)
 		return nil, nil
 	}
 	return &AudioFrame{PCM: buf[:n], SampleRate: AudioSampleRate, Channels: AudioChannels}, nil
 }
 
 func (d *darwinAudioDevice) Close() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.ready.detachAudio()
 	if d.session != nil {
 		C.avfoundation_audio_stop(d.session)
 		d.session = nil
@@ -85,4 +92,10 @@ func ListNativeAudioDevices() []string {
 		}
 	}
 	return devices
+}
+
+func (d *darwinAudioDevice) AudioReady() <-chan struct{} {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.ready.channel
 }

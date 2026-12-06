@@ -1,4 +1,4 @@
-//go:build !ffmpeg || !cgo
+//go:build !ffmpeg
 
 package videoenc
 

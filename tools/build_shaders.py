@@ -65,6 +65,11 @@ def shader_output(source, entry):
 def shader_source(source):
     text = source.read_bytes().decode("utf-8")
     text=text.replace("// ANYKVM_FRAME_SURFACE", PROGRESSIVE_SURFACE_SOURCE.read_text())
+    if "// ANYKVM_ICT8_" in text:
+        module = (ROOT / "internal/gpuconv/ict8_export.h").read_text()
+        for section in module.split("BK_ICT8_SHADER(")[1:]:
+            name, body = section.split(",\n", 1)
+            text = text.replace("// ANYKVM_ICT8_" + name, body.split("\n)", 1)[0])
     if "// ANYKVM_PLANAR_" in text:
         module = (ROOT / "internal/gpuconv/planar_export.h").read_text()
         for section in module.split("BK_PLANAR_SHADER(")[1:]:
@@ -122,7 +127,7 @@ def current(source, entry="main"):
 
 def prepare(compiler=None, dry_run=False, allow_download=True):
     jobs = [(source, entry) for source in SOURCES
-            for entry in (("compareTiles", "prepareWork", "main", "selectEntropy", "prepareEntropy", "encodeMCUs", "indexSegments", "scanSegmentGroups", "addSegmentOffsets", "packJPEG") if source == JPEG_SOURCE else ("main", "inverseDCT", "packNV12") if source == JPEG_DECODE_SOURCE else ("main", "encodeTiles", "indexSegments", "packSegments", "encodeIndependent", "encodeIndependentSparse", "prepareUpgrade", "encodeUpgrade", "encodeUpgradeSparse") if source == PROGRESSIVE_SOURCE else ("main", "framePlan", "idlePlan", "selectTiles", "exportTiles", "exportPlanarTiles") if source == PROGRESSIVE_SURFACE_SOURCE else ("main", "framePlan", "idlePlan", "selectTiles", "exportTiles") if source == PROGRESSIVE_SURFACE_SOURCE.with_name("frame_surface_nv12.hlsl") else ("main",))]
+            for entry in (("compareTiles", "prepareWork", "main", "selectEntropy", "prepareEntropy", "encodeMCUs", "indexSegments", "scanSegmentGroups", "addSegmentOffsets", "packJPEG") if source == JPEG_SOURCE else ("main", "inverseDCT", "packNV12") if source == JPEG_DECODE_SOURCE else ("main", "encodeTiles", "indexSegments", "packSegments", "encodeIndependent", "encodeIndependentSparse", "prepareUpgrade", "encodeUpgrade", "encodeUpgradeSparse") if source == PROGRESSIVE_SOURCE else ("main", "framePlan", "idlePlan", "selectTiles", "exportTiles", "exportPlanarTiles", "exportICT8Tiles") if source == PROGRESSIVE_SURFACE_SOURCE else ("main", "framePlan", "idlePlan", "selectTiles", "exportTiles") if source == PROGRESSIVE_SURFACE_SOURCE.with_name("frame_surface_nv12.hlsl") else ("main",))]
     prepare_progressive_variants(compiler, dry_run, allow_download)
     pending = [(source, entry) for source, entry in jobs if compiler is not None or not current(source, entry)]
     if not pending:
@@ -166,6 +171,11 @@ PROGRESSIVE_NATIVE_ENTRIES = ("main", "encodeTiles", "indexSegments", "packSegme
                               "prepareUpgrade", "encodeUpgrade", "encodeUpgradeSparse")
 
 def progressive_variants():
+    for entry in ("framePlan", "exportTiles", "exportICT8Tiles"):
+        yield (PROGRESSIVE_SURFACE_SOURCE, entry, "retained_"+entry,
+               {"BK_FRAME_RETAINED": 1, "BK_SAMPLE_DIRECT": 1, "BK_FRAME_FULLSCREEN": 0})
+    yield (PROGRESSIVE_SURFACE_SOURCE, "framePlanRectangle", "retained_rect_framePlan",
+           {"BK_FRAME_RETAINED": 1, "BK_SAMPLE_DIRECT": 1, "BK_FRAME_RECTANGLE": 1})
     for reduce in range(2):
         for quality, (pass_, bits) in enumerate(((0, 0), (1, 256), (2, 257), (2, 258))):
             for index, entry in enumerate(PROGRESSIVE_NATIVE_ENTRIES):
@@ -179,6 +189,15 @@ def progressive_variants():
         yield (PROGRESSIVE_SURFACE_SOURCE, entry, "float_" + entry, {"BK_FRAME_FLOAT_PIXELS": 1})
     yield (PROGRESSIVE_SURFACE_SOURCE, "framePlan", "float_direct_framePlan",
            {"BK_FRAME_FLOAT_PIXELS": 1, "BK_SAMPLE_DIRECT": 1})
+
+    for prefix, macros in (("", {}), ("float_", {"BK_FRAME_FLOAT_PIXELS": 1}),
+                           ("float_direct_", {"BK_FRAME_FLOAT_PIXELS": 1, "BK_SAMPLE_DIRECT": 1})):
+        yield (PROGRESSIVE_SURFACE_SOURCE, "framePlanRectangle", prefix + "rect_framePlan",
+               {**macros, "BK_FRAME_RECTANGLE": 1})
+
+    for prefix, macros in (("", {}), ("float_", {"BK_FRAME_FLOAT_PIXELS": 1})):
+        yield (PROGRESSIVE_SURFACE_SOURCE, "mainRectangle", prefix + "rect_main",
+               {**macros, "BK_FRAME_RECTANGLE": 1})
 
 
 def prepare_progressive_variants(compiler=None, dry_run=False, allow_download=True):

@@ -55,10 +55,22 @@ int anykvm_airplay_video_configure(anykvm_airplay_video *decoder, const uint8_t 
     @autoreleasepool {
         NSDictionary *attributes =
             @{(id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA)};
+        NSDictionary *specification =
+            @{(id)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder : @YES};
         status =
-            VTDecompressionSessionCreate(kCFAllocatorDefault, decoder->format, NULL,
+            VTDecompressionSessionCreate(kCFAllocatorDefault, decoder->format, (CFDictionaryRef)specification,
                                          (CFDictionaryRef)attributes, &callback, &decoder->session);
+        if (!status) {
+            CFTypeRef hardware = NULL;
+            status = VTSessionCopyProperty(decoder->session,
+                kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder, kCFAllocatorDefault, &hardware);
+            if (!status && (!hardware || !CFEqual(hardware, kCFBooleanTrue)))
+                status = kVTCouldNotFindVideoDecoderErr;
+            if (hardware) CFRelease(hardware);
+        }
     }
+    if (status)
+        anykvm_airplay_video_reset(decoder);
     return status;
 }
 

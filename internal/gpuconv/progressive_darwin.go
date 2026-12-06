@@ -14,6 +14,7 @@ import (
 	"anykvm/internal/logging"
 	_ "embed"
 	"fmt"
+	"image"
 	"runtime"
 	"sync"
 	"time"
@@ -210,13 +211,20 @@ func (p *ProgressiveCompute) PrepareSurface(s *Surface, w, h int, force bool) ([
 	return p.PrepareSurfaceMoves(s, w, h, force, nil)
 }
 func (p *ProgressiveCompute) PrepareSurfaceMoves(s *Surface, w, h int, force bool, moves []SurfaceMove) ([]uint32, bool, error) {
+	return p.PrepareSurfaceRectangles(s, w, h, force, moves, nil, false)
+}
+func (p *ProgressiveCompute) PrepareSurfaceRectangles(s *Surface, w, h int, force bool, moves []SurfaceMove, rects []image.Rectangle, filtered bool, trusted ...[]SurfaceMove) ([]uint32, bool, error) {
 	if p == nil {
 		return nil, false, fmt.Errorf("Progressive compute closed")
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	parameters, err := SurfaceMoveParameters(s, w, h, force, moves)
+	var trust []SurfaceMove
+	if len(trusted) > 0 {
+		trust = trusted[0]
+	}
+	parameters, err := SurfaceRectangleParameters(s, w, h, force, moves, rects, filtered, trust)
 	if err != nil {
 		return nil, false, err
 	}

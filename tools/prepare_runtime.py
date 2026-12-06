@@ -112,18 +112,30 @@ def cmake_build(source_dir, prefix, target, env, options=(), allow_download=True
         shutil.rmtree(prefix / "work")
     compiler, *flags = compiler_words(env["CC"])
     compiler = toolchain.cmake_path(compiler)
-    flags += compiler_words(env.get("CGO_CFLAGS", ""))
+    # Strip debug flags inherited from CGO_CFLAGS and remap local source/build
+    # directories so bundled runtime libraries do not embed build-host paths.
+    flags += [flag for flag in compiler_words(env.get("CGO_CFLAGS", ""))
+              if flag != "-g" and not flag.startswith(("-g1", "-g2", "-g3", "-ggdb", "-gdwarf"))]
+    flags += [
+        "-ffile-prefix-map=" + toolchain.cmake_path(source_dir) + "=.",
+        "-ffile-prefix-map=" + toolchain.cmake_path(prefix) + "=.",
+    ]
+    linker_flags = env.get("CGO_LDFLAGS", "")
+    if system != "darwin":
+        linker_flags = " ".join(filter(None, (linker_flags, "-Wl,-s")))
     arguments = [cmake, "-S", toolchain.cmake_path(source_dir), "-B", toolchain.cmake_path(prefix / "work"),
                  "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_INSTALL_PREFIX=" + toolchain.cmake_path(prefix),
                  "-DCMAKE_INSTALL_LIBDIR=lib", "-DCMAKE_C_COMPILER=" + compiler,
                  "-DCMAKE_C_FLAGS=" + toolchain.command_string(flags),
-                 "-DCMAKE_SHARED_LINKER_FLAGS=" + env.get("CGO_LDFLAGS", ""),
+                 "-DCMAKE_SHARED_LINKER_FLAGS=" + linker_flags,
+                 "-DCMAKE_SKIP_RPATH=ON",
                  "-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY", *options]
     if system == "darwin":
         arguments += ["-DCMAKE_SYSTEM_NAME=Darwin",
                       "-DCMAKE_SYSTEM_PROCESSOR=" + ("x86_64" if arch == "amd64" else "aarch64"),
                       "-DCMAKE_OSX_ARCHITECTURES=" + ("x86_64" if arch == "amd64" else "arm64"),
-                      "-DCMAKE_OSX_DEPLOYMENT_TARGET=" + env.get("MACOSX_DEPLOYMENT_TARGET", "12.3")]
+                      "-DCMAKE_OSX_DEPLOYMENT_TARGET=" + env.get("MACOSX_DEPLOYMENT_TARGET", "12.3"),
+                      "-DCMAKE_INSTALL_NAME_DIR=@rpath"]
         if env.get("SDKROOT"):
             arguments += ["-DCMAKE_OSX_SYSROOT=" + toolchain.cmake_path(env["SDKROOT"])]
     else:
@@ -185,7 +197,7 @@ def turbojpeg(target, host, env, allow_download):
     source_dir = source(TURBOJPEG, allow_download)
     prefix = toolchain.CACHE / ("runtime-turbojpeg-3.1.3-" + target.replace("/", "-"))
     # Include compiler/SDK flags so changing toolchains invalidates the build.
-    recipe = json.dumps({"revision": 1, "cc": env["CC"], "cflags": env.get("CGO_CFLAGS", ""),
+    recipe = json.dumps({"revision": 2, "cc": env["CC"], "cflags": env.get("CGO_CFLAGS", ""),
                          "ldflags": env.get("CGO_LDFLAGS", ""), "sdk": env.get("SDKROOT", "")}, sort_keys=True)
     stamp = prefix / ".recipe"
     if not stamp.is_file() or stamp.read_text() != recipe:
@@ -276,7 +288,7 @@ def windows_opus(target, env, allow_download):
     # additional Visual C++ redistributable required by the optional NuGet DLL.
     source_dir = source(OPUS, allow_download)
     prefix = toolchain.CACHE / ("runtime-opus-1.5.2-" + target.replace("/", "-"))
-    recipe = json.dumps({"revision": 3, "cc": env["CC"], "cflags": env.get("CGO_CFLAGS", "")}, sort_keys=True)
+    recipe = json.dumps({"revision": 4, "cc": env["CC"], "cflags": env.get("CGO_CFLAGS", "")}, sort_keys=True)
     stamp = prefix / ".recipe"
     if not stamp.is_file() or stamp.read_text() != recipe:
         options = ["-DBUILD_SHARED_LIBS=ON", "-DOPUS_BUILD_TESTING=OFF", "-DOPUS_BUILD_PROGRAMS=OFF"]

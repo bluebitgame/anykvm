@@ -92,7 +92,9 @@ func TestRDPNativeBitrateAcrossCaptureRestartsAndProtocols(t *testing.T) {
 		t.Fatal(err)
 	}
 	dev.waitForRead(t)
-	if dev.openedBitrate != 0 || dev.profile == nil || *dev.profile != profile {
+	wantProfile := profile
+	wantProfile.FPS = 30
+	if dev.openedBitrate != 0 || dev.profile == nil || *dev.profile != wantProfile {
 		t.Fatal("RDP bitrate leaked into GameStream or displaced its negotiated profile")
 	}
 }
@@ -210,6 +212,44 @@ func (d *nativeResizeCapture) Capture() (*capture.Frame, error) {
 }
 
 type nativeResizeSink struct{ frames chan Frame }
+
+func TestRDPAdoptingPhysicalFrameSizeKeepsCapture(t *testing.T) {
+	dev := &nativeResizeCapture{}
+	b := NewBridge([]*MachineSession{{Capture: dev, CapW: 1440, CapH: 900}}, "alt", 30, 0, 0)
+	sink := &nativeResizeSink{frames: make(chan Frame, 8)}
+	b.SetRDP(sink)
+	if err := b.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer b.Stop()
+	b.StartRDPWithSize("h264", 1920, 1080)
+	select {
+	case <-sink.frames:
+	case <-time.After(time.Second):
+		t.Fatal("no physical frame")
+	}
+	b.captureMu.Lock()
+	run := b.run
+	b.captureMu.Unlock()
+	if err := b.ResizeRDPDesktop(1440, 900); err != nil {
+		t.Fatal(err)
+	}
+	b.captureMu.Lock()
+	same := b.run == run
+	b.captureMu.Unlock()
+	if !same {
+		t.Fatal("same physical output reopened capture")
+	}
+	if err := b.ResizeRDPDesktop(800, 600); err != nil {
+		t.Fatal(err)
+	}
+	b.captureMu.Lock()
+	same = b.run == run
+	b.captureMu.Unlock()
+	if same {
+		t.Fatal("changed output dimensions did not restart capture")
+	}
+}
 
 func (s *nativeResizeSink) PushFrame(f Frame)            { s.frames <- f }
 func (*nativeResizeSink) UpdateFramebufferSize(int, int) {}
@@ -781,6 +821,9 @@ func TestConfiguredVideoBitratesRemainProtocolSpecific(t *testing.T) {
 	}
 	b.OnClientDisconnected()
 	b.ClaimVNC()
+	// VNC bitmap negotiation can leave this hint set while H.264 wins codec
+	// selection. The selected video output must still get its configured rate.
+	b.SetPixelNeed(true)
 	b.SetVideoWantsH264(true)
 	b.OnClientConnected()
 	dev.waitForRead(t)

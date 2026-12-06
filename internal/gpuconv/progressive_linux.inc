@@ -10,7 +10,8 @@ struct bk_vk_progressive {
     buffer coefficients;
     VkDescriptorSetLayout surface_descriptor_layout;
     VkPipelineLayout surface_layout;
-    VkPipeline surface_pipeline,frame_pipelines[10];
+    VkPipeline surface_pipeline,frame_pipelines[14];
+    bk_vk_image *baseline_image;
     VkSampler mirror_sampler,zero_sampler;
     bk_frame_analyzer analyzer;
     bk_vk_frame_job *frame_spares;
@@ -24,11 +25,12 @@ void bk_vk_progressive_free(bk_vk_progressive *p) {
     bk_vk *v=p->v;
     vk_device_wait(v);
     vk_frame_pool_free(p);
+    bk_vk_image_free(p->baseline_image);
     buffer_free(v,&p->coefficients);
     bk_frame_analyzer_free(v,&p->analyzer);
     buffer_free(v,&p->dirty_readback);buffer_free(v,&p->surface_parameters);
     if(p->mirror_sampler)v->DestroySampler(v->device,p->mirror_sampler,NULL);if(p->zero_sampler)v->DestroySampler(v->device,p->zero_sampler,NULL);
-    for(int i=0;i<10;i++)if(p->frame_pipelines[i])v->DestroyPipeline(v->device,p->frame_pipelines[i],NULL);
+    for(int i=0;i<14;i++)if(p->frame_pipelines[i])v->DestroyPipeline(v->device,p->frame_pipelines[i],NULL);
     if(p->surface_pool)v->DestroyDescriptorPool(v->device,p->surface_pool,NULL);
     if(p->surface_pipeline)v->DestroyPipeline(v->device,p->surface_pipeline,NULL);
     if(p->surface_layout)v->DestroyPipelineLayout(v->device,p->surface_layout,NULL);
@@ -170,9 +172,13 @@ int bk_vk_progressive_surface_prepare(bk_vk_progressive *p,bk_vk_image *image,co
     if(begin(v,error,capacity)<0)return -1;
     VkMemoryBarrier ready={.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_HOST_WRITE_BIT|VK_ACCESS_TRANSFER_WRITE_BIT,.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT};
     v->CmdPipelineBarrier(v->command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_HOST_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&ready,0,NULL,0,NULL);
-    v->CmdBindPipeline(v->command,VK_PIPELINE_BIND_POINT_COMPUTE,p->surface_pipeline);
+    uint32_t *full_values=p->surface_parameters.mapped;
+ int sparse=(values[11]&2)&&!values[10];
+ if(sparse || ((values[11]&32)&&!values[10])){VkBufferCopy history={.size=w*h*4};v->CmdCopyBuffer(v->command,p->analyzer.previous.buffer,p->analyzer.current.buffer,1,&history);v->CmdFillBuffer(v->command,p->analyzer.flags.buffer,0,tiles*4,0);jpeg_compute_barrier(v);}
+ v->CmdBindPipeline(v->command,VK_PIPELINE_BIND_POINT_COMPUTE,p->surface_pipeline);
     v->CmdBindDescriptorSets(v->command,VK_PIPELINE_BIND_POINT_COMPUTE,p->surface_layout,0,1,&p->surface_descriptor,0,NULL);
-    v->CmdDispatch(v->command,(w+63)/64,(h+63)/64,1);
+    uint32_t comparisons=bk_progressive_surface_comparisons(full_values);
+ if(comparisons)v->CmdDispatch(v->command,sparse?comparisons:(w+63)/64,sparse?1:(h+63)/64,1);
     progressive_transfer_barrier(v);
     VkBufferCopy copy={.size=tiles*4};v->CmdCopyBuffer(v->command,p->analyzer.flags.buffer,p->dirty_readback.buffer,1,&copy);
     progressive_host_barrier(v);
@@ -186,8 +192,8 @@ int bk_vk_progressive_surface_commit(bk_vk_progressive *p,char *error,size_t cap
 
 int bk_vk_progressive_frame_init(bk_vk_progressive *p,uint32_t stage,const void *spirv,size_t bytes,char *error,size_t capacity) {
  const char *entries[]={"framePlan","idlePlan","selectTiles","exportTiles"};
- if(!p||stage>=10||p->frame_pipelines[stage]||!p->surface_layout)return -1;
+ if(!p||stage>=14||p->frame_pipelines[stage]||!p->surface_layout)return -1;
  bk_vk view=*p->v;view.layout=p->surface_layout;
- return jpeg_create_pipeline(&view,spirv,bytes,stage==9?"framePlan":stage==8?"exportPlanarTiles":entries[stage%4],&p->frame_pipelines[stage],error,capacity);
+ return jpeg_create_pipeline(&view,spirv,bytes,stage==13||stage==10?"exportICT8Tiles":stage==12?"exportTiles":stage==11||stage==9?"framePlan":stage==8?"exportPlanarTiles":entries[stage%4],&p->frame_pipelines[stage],error,capacity);
 }
 #include "progressive_frame_linux.inc"

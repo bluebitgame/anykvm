@@ -1,4 +1,4 @@
-// go:build linux && cgo && ffmpeg
+//go:build linux && cgo && ffmpeg
 
 #include "third_party/nvenc/nvEncodeAPI.h"
 #include <dlfcn.h>

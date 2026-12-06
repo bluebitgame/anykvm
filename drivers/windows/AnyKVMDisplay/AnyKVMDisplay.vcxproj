@@ -30,6 +30,7 @@
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
   <PropertyGroup>
     <TargetName>AnyKVMDisplay</TargetName>
+    <Inf2CatUseLocalTime>true</Inf2CatUseLocalTime>
     <OutDir>$(MSBuildThisFileDirectory)..\..\..\build\drivers\windows-$(Platform)\$(Configuration)\</OutDir>
     <IntDir>$(OutDir)obj\</IntDir>
   </PropertyGroup>
@@ -47,7 +48,7 @@
     <DriverSign><FileDigestAlgorithm>sha256</FileDigestAlgorithm></DriverSign>
   </ItemDefinitionGroup>
   <ItemGroup><ClCompile Include="Driver.cpp" /></ItemGroup>
-  <ItemGroup><ClInclude Include="Driver.h" /><ClInclude Include="Protocol.h" /></ItemGroup>
+  <ItemGroup><ClInclude Include="Driver.h" /><ClInclude Include="Protocol.h" /><ClInclude Include="ClassQueuePause.h" /></ItemGroup>
   <ItemGroup><Inf Include="AnyKVMDisplay.inf" /></ItemGroup>
   <ItemGroup>
     <FilesToPackage Include="$(TargetPath)" />

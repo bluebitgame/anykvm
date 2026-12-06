@@ -2,7 +2,55 @@
 
 For `video.source: screen:virtual`, build, sign and install the experimental
 [AnyKVM display driver](../drivers/windows/AnyKVMDisplay) separately on Windows.
-The application release does not include a signed driver package.
+The application build does not build or sign the driver package automatically.
+
+## Combined service and driver installer
+
+To distribute a previously built and signed driver with the service installer,
+place these files in the extracted Windows application package:
+
+```text
+anykvm.exe
+install-service.bat
+install-windows-display.ps1
+drivers/
+  AnyKVMDisplay/
+    AnyKVMDisplay.inf
+    AnyKVMDisplay.dll
+    AnyKVMDisplay.cat
+    AnyKVMDisplay.cer       (public certificate for a test-signed package only)
+```
+
+Include the application's runtime folders and the driver's license files too.
+The Windows application build copies the BAT and PowerShell helper, but driver
+building/signing remains separate. Copy the complete signed package from the
+driver build output; never modify its INF or DLL after signing the catalog.
+Do not ship a signing private key.
+
+Double-click `install-service.bat` and approve Windows elevation. A public test
+certificate requires typing `YES` before the installer trusts it. The installer
+creates the root device through SetupAPI and installs the package through the
+in-box PnPUtil, so target machines need neither WDK nor DevCon. Existing AnyKVM
+devices are updated without creating duplicates. A new configuration uses
+`screen:virtual` at `@30` when a driver is bundled; existing/supplied configurations
+are preserved. No monitor is created until a client connects. Restart manually
+if Windows requests it. Driver loading remains subject to Windows signing policy;
+the BAT never changes Secure Boot, test mode or other boot settings.
+
+The PowerShell helper also needs an Authenticode signature. On the build machine,
+after copying the final helper and driver package, run:
+
+```powershell
+.\tools\sign_windows_installer.ps1 -ReleaseDirectory .\build\releases\windows-amd64
+```
+
+This uses the installed private key matching the bundled public test certificate.
+For production, supply `-CertificateThumbprint` for the release code-signing
+certificate instead. Sign again after rebuilding or changing the helper. Never
+copy its private key to the destination machine. The BAT establishes the approved
+certificate trust before loading the signed helper; otherwise AllSigned could
+block the helper before its own certificate-import code runs. The installer does
+not change the destination's execution policy or Group Policy.
 
 ## Connection and restoration
 
@@ -15,6 +63,11 @@ Dimensions are 2..8192 pixels and refresh rates 1..240 Hz, subject to GPU/OS
 support. Use even dimensions for video encoding. Empty `video.mode` follows
 RDP/GameStream client dimensions, otherwise defaults to 1920x1080 at 60 Hz.
 A fixed mode overrides client size. Windows DPI scaling stays unchanged.
+For Moonlight, Target `@FPS` is a ceiling. The virtual refresh rate and screen
+capture cadence follow the negotiated client FPS up to that ceiling: `@60` with
+a 30 FPS client uses 30 Hz, and `@30` with a 60 FPS client uses 30 Hz. Without a
+Target FPS limit, 30/60 FPS clients select 30/60 Hz. Fixed dimensions still use
+the negotiated, bounded refresh rate.
 Forced termination relies on Windows to recover a remaining display; normal
 disconnect is preferred when restoring the exact previous layout.
 
@@ -56,16 +109,16 @@ Secure Boot disabled or Windows test mode. Whether local certificate trust is
 sufficient for this IDD must be verified on the target Windows version and policy.
 
 1. Copy the entire built driver package and its `.cer` test certificate to the
-   test computer. Locate `devcon.exe` of the test computer's architecture in the
-   WDK tools. `pnputil /add-driver /install` alone does not create the root device.
+   test computer. `pnputil /add-driver /install` alone does not create the root
+   device; the helper creates it through SetupAPI. An optional `-DevconPath`
+   can still select DevCon from the WDK instead.
 
 2. Run the installation script in administrator PowerShell, supplying the actual
-   package, DevCon and certificate paths:
+   package and certificate paths:
 
    ```powershell
    .\tools\install_windows_display.ps1 `
      -DriverDirectory .\build\drivers\windows-amd64\Release `
-     -DevconPath 'C:\path\to\x64\devcon.exe' `
      -TestCertificate 'C:\path\to\AnyKVMDisplay.cer'
    ```
 
@@ -112,9 +165,64 @@ through the AnyKVM control interface without reinstalling the package.
 
 ## Check the installation
 
+On Windows 10 the INF explicitly registers the in-box `WUDFRd.sys` reflector
+service. `WUDFRD.inf` Include/Needs directives require newer Windows versions
+and must not be used as the only registration path for Windows 10. WDK INF
+verification can emit warning 2084 for the in-box reflector reference; the
+reflector is supplied by Windows and is not copied in the driver package.
+
+The build helper discovers 64-bit MSBuild to load the matching WDK INF
+verification library.
+
+Keep `ClassVer=2.0` in the INF. On this Windows 10 host, omitting it allowed the
+UMDF DLL to load with PnP Code 0 while leaving `IndirectKmd` out of the actual
+device stack. Adapter initialization then remained incomplete and control
+requests returned Win32 21. Check `DEVPKEY_Device_Stack` for `IndirectKmd` and
+verify real monitor creation and frame processing; Device Manager status alone
+does not establish that the display works.
+
+During monitor removal, stop the swap-chain worker before departing the monitor.
+Custom control requests move to a manual queue and a passive work item; monitor
+changes wait for delivered IddCx queue requests to finish before departure. File
+cleanup uses the same queue barrier. Keep device synchronization set to None:
+WDF class-extension file callbacks do not support inheriting device-level
+synchronization. Callback-local locks alone do not cover class-extension work
+before or after the driver's assign/unassign callbacks.
+
+Virtual activation verifies the current adapter/target, source mode and origin
+against the active display topology on every open. It requires the virtual
+output to remain the only active output at (0,0) for a short settling interval,
+reapplying takeover if asynchronous Windows restoration changes the layout.
+The cached active flag alone does not establish that the virtual output is
+still primary after a reconnect.
+
+Each active mode commit enables the IddCx hardware cursor plane. Otherwise
+Windows defaults to software cursor composition, baking the pointer into the
+desktop texture so the capture hide-cursor option cannot remove it. Cursor
+shapes remain on AnyKVM's separate User32/protocol cursor path. The driver owns
+the cursor notification event for the monitor lifetime and reapplies the setup
+after mode changes.
+
 Connect with RDP or GameStream, then disconnect and confirm that the physical
 displays, primary display and layout return. Check resizing and reconnecting on
 the intended GPU before relying on virtual-display access remotely.
+
+After deploying the intended driver, the opt-in secondary-monitor regression can
+exercise mode changes and both removal paths without taking over physical
+outputs. Run it from an interactive Windows console while no virtual target is
+in use:
+
+```powershell
+$env:ANYKVM_TEST_WINDOWS_IDD_STRESS='1'
+go test ./internal/capture -run '^TestIDDDriverSecondaryMonitorLifecycle$' -count=1 -v
+Remove-Item Env:ANYKVM_TEST_WINDOWS_IDD_STRESS
+```
+
+It creates 48 modes across 24 connect/disconnect cycles, requires new rendered
+frames after each mode change, and verifies the physical layout after removal.
+It paints only a small fixture window on the secondary output and does not read
+desktop pixels back to the CPU. Normal test runs compile this fixture without
+running its display-changing operations.
 
 ## Remove the device
 

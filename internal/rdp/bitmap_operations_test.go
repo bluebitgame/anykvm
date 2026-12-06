@@ -207,9 +207,9 @@ func TestCPUStatelessBitmapTileOperations(t *testing.T) {
 				}
 			}()
 			damage := func(seq uint64, moved bool) *jpegcodec.DesktopDamage {
-				d := &jpegcodec.DesktopDamage{Stream: 17, Previous: seq - 1, Sequence: seq, SourceWidth: w, SourceHeight: h, Valid: true, Rects: []image.Rectangle{image.Rect(0, 0, w, h)}, TileMotion: &jpegcodec.DesktopTileMotion{Previous: seq - 1, Offsets: make([]jpegcodec.DesktopTileOffset, 2)}}
+				d := &jpegcodec.DesktopDamage{Stream: 17, Previous: seq - 1, Sequence: seq, SourceWidth: w, SourceHeight: h, Valid: true, Rects: []image.Rectangle{image.Rect(0, 0, w, h)}, Window: &jpegcodec.DesktopWindow{ID: 1, Bounds: image.Rect(0, 0, 64, 64)}}
 				if moved {
-					d.TileMotion.Offsets[1].DX = 64
+					d.Window.Bounds = image.Rect(64, 0, 128, 64)
 				}
 				return d
 			}
@@ -273,7 +273,7 @@ func TestCPUStatelessBitmapTileOperations(t *testing.T) {
 					bitmap++
 				}
 			}
-			if ends != 1 || copies != 2 || bitmap != 0 {
+			if ends != 1 || copies != 1 || bitmap != 0 {
 				t.Fatalf("copy did not bypass encoding or NONE sent a frame: operations=%v", got)
 			}
 		})

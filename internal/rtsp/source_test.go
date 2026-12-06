@@ -58,7 +58,26 @@ func interleaved(ch byte, p []byte) []byte {
 	return append(h, p...)
 }
 func TestRTSPSourceVideoAudioAndCredentials(t *testing.T) {
+	for _, early := range []bool{false, true} {
+		t.Run(fmt.Sprintf("media-before-PLAY-reply=%t", early), func(t *testing.T) { testRTSPSourceVideoAudio(t, early) })
+	}
+}
+func testRTSPSourceVideoAudio(t *testing.T, early bool) {
 	sps, pps, idr := rtspFixture(t)
+	stream, err := os.ReadFile("../testdata/passthrough.h264")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var prediction []byte
+	for _, nal := range videodec.SplitNALs(stream) {
+		if len(nal) > 0 && nal[0]&31 == 1 {
+			prediction = nal
+			break
+		}
+	}
+	if len(prediction) == 0 {
+		t.Fatal("fixture has no prediction frame")
+	}
 	listener, e := net.Listen("tcp", "127.0.0.1:0")
 	if e != nil {
 		t.Fatal(e)
@@ -132,7 +151,10 @@ func TestRTSPSourceVideoAudioAndCredentials(t *testing.T) {
 					result <- fmt.Errorf("audio track not set up")
 					return
 				}
-				fmt.Fprintf(conn, "RTSP/1.0 200 OK\r\nCSeq: %s\r\nSession: test-session\r\n\r\n", headers["cseq"])
+				reply := fmt.Sprintf("RTSP/1.0 200 OK\r\nCSeq: %s\r\nSession: test-session\r\n\r\n", headers["cseq"])
+				if !early {
+					io.WriteString(conn, reply)
+				}
 				half := len(idr) / 2
 				first := append([]byte{idr[0]&0xe0 | 28, 0x80 | idr[0]&31}, idr[1:half]...)
 				last := append([]byte{idr[0]&0xe0 | 28, 0x40 | idr[0]&31}, idr[half:]...)
@@ -141,6 +163,13 @@ func TestRTSPSourceVideoAudioAndCredentials(t *testing.T) {
 						result <- e
 						return
 					}
+				}
+				if early {
+					io.WriteString(conn, reply)
+				}
+				if _, e = conn.Write(interleaved(0, testRTP(96|128, 3, 18000, prediction))); e != nil {
+					result <- e
+					return
 				}
 				_, _ = io.Copy(io.Discard, conn)
 				result <- nil
@@ -151,11 +180,12 @@ func TestRTSPSourceVideoAudioAndCredentials(t *testing.T) {
 			}
 		}
 	}()
-	dev, ok := NewCapture("rtsp://user:secret@"+listener.Addr().String()+"/live", Options{Timeout: 3 * time.Second})
+	dev, ok := NewCapture("rtsp://"+listener.Addr().String()+"/live", Options{Username: "obsolete", Password: "obsolete", Timeout: 3 * time.Second})
 	if !ok {
 		t.Fatal("source not selected")
 	}
 	d := dev.(*Device)
+	d.UpdateSourceCredentials(capture.SourceCredentials{Username: "user", Password: "secret"})
 	d.SetVideoCodec("h264")
 	if e = d.Open(); e != nil {
 		t.Fatal(e)
@@ -164,6 +194,10 @@ func TestRTSPSourceVideoAudioAndCredentials(t *testing.T) {
 	f, e := d.Capture()
 	if e != nil || f == nil || f.Format != capture.FormatH264 || f.Width != 64 || f.Height != 48 || !bytes.Contains(f.Data, idr) {
 		t.Fatalf("video=%+v error=%v", f, e)
+	}
+	f, e = d.Capture()
+	if e != nil || f == nil || !bytes.Contains(f.Data, prediction) {
+		t.Fatalf("prediction after startup: frame=%+v error=%v", f, e)
 	}
 	audio := d.AudioDevice()
 	if e = audio.Open(); e != nil {

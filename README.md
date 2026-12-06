@@ -11,10 +11,17 @@ and connected hardware.
    Extract the entire archive so the executable can find its runtime libraries.
    To compile it yourself, follow the [build guide](docs/build.md).
 2. For a first run, launch `anykvm` (`anykvm.exe` on Windows). It creates
-   `config.yaml` beside the executable and starts the Web viewer on
+   its default configuration and starts the Web viewer on
    [127.0.0.1:8080](http://127.0.0.1:8080/).
-3. Run `anykvm -list-devices` to find your capture and input devices. Edit
-   `config.yaml` to select a target, then restart AnyKVM. See
+   Linux uses `~/.config/anykvm/config.yaml` (or `XDG_CONFIG_HOME`);
+   Windows and macOS console builds keep `config.yaml` beside the executable.
+   On macOS, you can also launch `AnyKVM.app`; it keeps its configuration in
+   `~/Library/Application Support/AnyKVM/config.yaml` and provides a menu bar icon.
+   Windows direct launches provide a system tray icon. Login startup is optional;
+   see [desktop startup](docs/service.md#direct-desktop-startup).
+3. Run `anykvm -list-devices` to find your capture and input devices. Update
+   Targets in Web Settings and choose **Save & Apply**; Target changes take
+   effect on reconnect. Direct edits to `config.yaml` require a restart. See
    [configuration and authentication](docs/configuration.md) before enabling LAN access.
 
 ## Guides

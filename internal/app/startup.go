@@ -6,6 +6,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+
+	"anykvm/internal/apppaths"
+
+	"anykvm/internal/desktop"
 )
 
 type serverOptions struct {
@@ -21,25 +26,39 @@ type serverOptions struct {
 	serviceAction  string
 	serviceStop    <-chan struct{}
 	serviceDone    func()
+	tray           bool
+	autostart      string
+	desktopStop    <-chan struct{}
 }
 
 // Service and device settings are read exclusively from YAML.
 func registerServerFlags(fs *flag.FlagSet) *serverOptions {
 	opts := &serverOptions{}
+	executable, _ := os.Executable()
+	fs.BoolVar(&opts.tray, "tray", desktop.DefaultTray(executable), "show a system tray/menu bar icon for direct startup (macOS console default: false)")
+	fs.StringVar(&opts.autostart, "autostart", "", "direct startup at login: enable, disable, or status (then exit)")
 	fs.BoolVar(&opts.info, "info", false, "log connections and runtime events")
 	fs.BoolVar(&opts.debug, "debug", false, "log everything, including connections and periodic statistics")
-	fs.StringVar(&opts.configPath, "config", "", "YAML config file (default: config.yaml beside the executable; created if missing)")
+	fs.StringVar(&opts.configPath, "config", "", "YAML config file (default: XDG config directory on Linux, beside the executable or in the app user directory elsewhere; created if missing)")
 	fs.StringVar(&opts.genConfig, "gen-config", "", "write the default configuration (Web on 127.0.0.1:8080, other listeners disabled) to this path and exit")
 	fs.BoolVar(&opts.listDevices, "list-devices", false, "list capture/audio/HID devices and exit")
 	fs.BoolVar(&opts.listIOS, "list-ios", false, "include iPhone/iPad USB mirrors with -list-devices")
 	fs.StringVar(&opts.pairSpec, "pair", "", "pair BLE profile and exit (e.g. ble:cu.usbmodem14101:0)")
 	fs.StringVar(&opts.pairMouseMode, "pair-mouse-mode", "absolute", "mouse mode for -pair only: absolute or relative")
 	fs.BoolVar(&opts.gamestreamPair, "gamestream-pair", false, "allow GameStream pairing by entering its PIN in this terminal")
-	fs.StringVar(&opts.serviceAction, "service", "", "automatic startup: install, uninstall, status, or restart (then exit)")
+	fs.StringVar(&opts.serviceAction, "service", "", "system service startup: install, uninstall, status, or restart (then exit)")
 	return opts
 }
 
 func (opts *serverOptions) validateServiceAction() error {
+	if opts.autostart != "" {
+		if opts.autostart != "enable" && opts.autostart != "disable" && opts.autostart != "status" {
+			return fmt.Errorf("unknown -autostart action %q; use enable, disable, or status", opts.autostart)
+		}
+		if opts.serviceAction != "" || opts.genConfig != "" || opts.listDevices || opts.listIOS || opts.pairSpec != "" || opts.gamestreamPair {
+			return errors.New("-autostart cannot be combined with service, generation, discovery, or pairing actions")
+		}
+	}
 	if opts.serviceAction == "" {
 		return nil
 	}
@@ -59,6 +78,13 @@ func (opts *serverOptions) validateServiceAction() error {
 
 func serverConfigPath(path, executable string) (string, error) {
 	if path == "" {
+		if runtime.GOOS == "linux" {
+			dir, err := apppaths.EnsureDirectory("config")
+			if err != nil {
+				return "", err
+			}
+			return filepath.Join(dir, "config.yaml"), nil
+		}
 		path = filepath.Join(filepath.Dir(executable), "config.yaml")
 	}
 	return filepath.Abs(path)

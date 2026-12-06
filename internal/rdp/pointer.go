@@ -12,9 +12,13 @@ import (
 )
 
 const (
-	maxPointerSize        = 32    // Baseline clients.
-	maxLargePointerSize   = 96    // Negotiated Color/New Pointer Updates.
-	pointerReassemblySize = 38055 // MS-RDPBCGR 2.2.7.2.7 minimum for 96x96.
+	maxPointerSize                  = 32    // Baseline clients.
+	maxLargePointerSize             = 96    // Negotiated Color/New Pointer Updates.
+	pointerReassemblySize           = 38055 // MS-RDPBCGR 2.2.7.2.7 minimum for 96x96.
+	maxExtraLargePointerSize        = 384
+	extraLargePointerReassemblySize = 608299
+	// Local envelope marker only; sendPointer emits Fast-Path Large Pointer.
+	largePointerEnvelope = 0xffff
 )
 
 func cursorPointer(cs *capture.CursorState, alpha bool) ([]byte, error) {
@@ -31,10 +35,10 @@ func scaledCursorPointer(cs *capture.CursorState, alpha bool, limit int, scaleX,
 	if cs.Width == 0 && cs.Height == 0 && len(cs.Image) == 0 {
 		return shareData(27, join(u16(1), u16(0), u32(0))), nil
 	}
-	if cs.Width < 1 || cs.Height < 1 || cs.Width > 256 || cs.Height > 256 || len(cs.Image) != cs.Width*cs.Height*4 {
+	if cs.Width < 1 || cs.Height < 1 || cs.Width > maxExtraLargePointerSize || cs.Height > maxExtraLargePointerSize || len(cs.Image) != cs.Width*cs.Height*4 {
 		return nil, fmt.Errorf("invalid cursor image %dx%d", cs.Width, cs.Height)
 	}
-	if limit != maxLargePointerSize {
+	if limit != maxLargePointerSize && limit != maxExtraLargePointerSize {
 		limit = maxPointerSize
 	}
 	if scaleX <= 0 || scaleY <= 0 || math.IsNaN(scaleX) || math.IsNaN(scaleY) || math.IsInf(scaleX, 0) || math.IsInf(scaleY, 0) {
@@ -69,6 +73,13 @@ func scaledCursorPointer(cs *capture.CursorState, alpha bool, limit int, scaleX,
 				xor[dst+3] = a
 			}
 		}
+	}
+	// A 384-only peer need not advertise the separate 96-pixel update form.
+	if limit == maxExtraLargePointerSize && (w > maxPointerSize || h > maxPointerSize) {
+		attributes := join(u16(bpp*8), u16(0), u16(hotX), u16(hotY), u16(w), u16(h), u32(uint32(len(and))), u32(uint32(len(xor))), xor, and)
+		// This payload exceeds slow-path uint16 lengths. Keep only the local
+		// envelope used by the cursor cache, never a truncated Share Data PDU.
+		return join(make([]byte, 18), u16(largePointerEnvelope), u16(0), attributes), nil
 	}
 	attributes := join(u16(0), u16(hotX), u16(hotY), u16(w), u16(h), u16(len(and)), u16(len(xor)), xor, and)
 	if alpha {
@@ -136,6 +147,16 @@ type pointerCache struct {
 func (c *client) capturePointer() ([]byte, error) { return c.capturePointerCached(nil) }
 
 func (c *client) capturePointerCached(cache *pointerCache) ([]byte, error) {
+	if c.pointerInitializing.Load() {
+		return nil, nil
+	}
+	if source, ok := c.s.cfg.CursorCapture.(interface{ PointerPassthroughActive() bool }); ok {
+		if source.PointerPassthroughActive() {
+			return nil, nil
+		}
+	} else if c.relayOptions.Pointer != nil {
+		return nil, nil
+	}
 	c.s.cursorMu.Lock()
 	defer c.s.cursorMu.Unlock()
 	select {
@@ -182,9 +203,9 @@ func (c *client) cursorScale(cs *capture.CursorState) (float64, float64) {
 	if cs == nil || cs.SourceWidth < 1 || cs.SourceHeight < 1 {
 		return 1, 1
 	}
-	c.input.mu.Lock()
+	c.input.geometryMu.RLock()
 	w, h, rect := c.input.w, c.input.h, c.input.contentRect
-	c.input.mu.Unlock()
+	c.input.geometryMu.RUnlock()
 	// Geometry of the frame actually sent wins over a pending client layout.
 	// The layout can exceed the source or precede capture reconfiguration.
 	ow, oh := w, h
@@ -205,6 +226,9 @@ func (c *client) sendPointer(p []byte) error {
 	// Baseline updates and hidden/fallback cursors retain slow-path transport.
 	off := 22
 	kind := le.Uint16(p[18:])
+	if kind == largePointerEnvelope {
+		return c.write(pointerFastPath(12, p[22:]))
+	}
 	if kind != 6 && kind != 8 {
 		return c.sendMCS(ioChannel, p)
 	}
@@ -265,6 +289,9 @@ func (c *client) cursorLoop() {
 			}
 		} else {
 			loggedError = false
+			if p == nil {
+				last = nil // A later local target must resend its current pointer.
+			}
 			// Compare the actual wire image, independently of the capture's
 			// Changed flag, so reconnects and other consumers cannot miss it.
 			if p != nil && !bytes.Equal(last, p) {
@@ -274,7 +301,8 @@ func (c *client) cursorLoop() {
 				default:
 				}
 				if err := c.sendPointer(p); err != nil {
-					c.close()
+					logging.Infof("rdp: cursor transport: %v", err)
+					c.closeWithReason("cursor transport failed")
 					return
 				}
 				last = p

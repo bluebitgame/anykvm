@@ -18,10 +18,17 @@ import (
 type Config struct {
 	Executable, Config, WorkingDirectory string
 	Environment                          map[string]string
+	// Runtime-only environment for the isolated login-user capture helper.
+	CaptureEnvironment map[string]string                 `json:"-"`
+	CaptureCredentials func() (map[string]string, error) `json:"-"`
+	CaptureRevoke      func() error                      `json:"-"`
+	WorkerStarted      func(pid uint32, loginUser bool)  `json:"-"`
+	Info               bool
 }
 
 // Options carries the requested service action and worker lifecycle hooks.
 type Options struct {
+	Host    func(stop <-chan struct{}, cfg *Config) (<-chan struct{}, error)
 	Action  string
 	Prepare func() (Config, error)
 	Stop    <-chan struct{}

@@ -85,9 +85,11 @@ type client struct {
 
 	preprocessor     gpuconv.FramePreparation // Owned by writeLoop after markReady.
 	gpuPreprocessing atomic.Bool
-	gpuMotion        jpegcodec.TileMotionState
-	cpuMotion        jpegcodec.TileMotionState
+	gpuMotion        jpegcodec.DesktopCopyState
+	cpuMotion        jpegcodec.DesktopCopyState
+	jpegMotion       jpegcodec.DesktopCopyState
 	cpuAnalyzer      gpuconv.CPUFrameAnalyzer
+	lastAnalysisGPU  bool
 	jpegPrevious     *compressedJPEGState // writeLoop-owned, ordered submitted baseline; write failure closes the connection
 	jpegCropLogged   bool
 
@@ -174,10 +176,6 @@ func (c *client) supportsZRLE() bool {
 
 func (c *client) supportsOpenH264() bool {
 	return c.hasEncoding(encH264)
-}
-
-func (c *client) supportsQEMUAudio() bool {
-	return c.hasEncoding(encQEMUAudio)
 }
 
 func (c *client) supportsCursor() bool {
@@ -322,7 +320,9 @@ func (c *client) run() {
 	}
 
 	c.logf("handshake complete, adding client")
-	c.server.addClient(c)
+	if !c.server.addClient(c) {
+		return
+	}
 
 	// Start capture once the client has announced its encodings (see markReady),
 	// so the capture opens directly in the negotiated codec. This fallback
@@ -967,22 +967,25 @@ func (c *client) sendFrame(frame *frameData) {
 	var prepared *gpuconv.PreparedFrame
 	gpuPrepared := false
 	var preparedCopies []copyRectangle
+	firstSurface := frame.surface != nil && !c.lastAnalysisGPU
+	c.lastAnalysisGPU = frame.surface != nil
+	if frame.surface != nil || frame.format != capture.FormatRaw {
+		// A CPU dirty interval is valid only for the analyzer which consumed it.
+		c.cpuAnalyzer.Close()
+		c.cpuMotion.Commit(nil)
+	}
+	if frame.surface == nil {
+		c.gpuMotion.Commit(nil)
+	}
 	if frame.surface != nil {
 		if c.preprocessor == nil {
 			c.close()
 			return
 		}
-		force := full || c.prevW != int(frame.width) || c.prevH != int(frame.height) || len(c.prevFrame) != int(frame.width)*int(frame.height)*4
+		force := full || firstSurface || c.prevW != int(frame.width) || c.prevH != int(frame.height) || len(c.prevFrame) != int(frame.width)*int(frame.height)*4
 		var moves []gpuconv.SurfaceMove
 		if c.hasEncoding(encCopyRect) {
-			hints := c.gpuMotion.Candidates(frame.damage, int(frame.width), int(frame.height), force)
-			candidates := make([]copyRectangle, 0, len(hints))
-			for _, m := range hints {
-				candidates = append(candidates, copyRectangle{image.Rect(m.SourceX, m.SourceY, m.SourceX+64, m.SourceY+64), image.Rect(m.DestinationX, m.DestinationY, m.DestinationX+64, m.DestinationY+64)})
-			}
-			for _, m := range independentCopies(candidates) {
-				moves = append(moves, gpuconv.SurfaceMove{SourceX: m.source.Min.X, SourceY: m.source.Min.Y, DestinationX: m.destination.Min.X, DestinationY: m.destination.Min.Y, Width: 64, Height: 64})
-			}
+			moves = c.copyHints(&c.gpuMotion, frame, force)
 		}
 		task, err := c.preprocessor.Submit(frame.surface, int(frame.width), int(frame.height), force, moves, gpuconv.FramePreparationOptions{})
 		if err != nil {
@@ -1008,11 +1011,9 @@ func (c *client) sendFrame(frame *frameData) {
 			c.close()
 			return
 		}
-		cols := (int(frame.width) + 63) / 64
-		for _, m := range moves {
-			if result.Decisions[m.DestinationY/64*cols+m.DestinationX/64].Action == gpuconv.TileCopy {
-				preparedCopies = append(preparedCopies, copyRectangle{image.Rect(m.SourceX, m.SourceY, m.SourceX+64, m.SourceY+64), image.Rect(m.DestinationX, m.DestinationY, m.DestinationX+64, m.DestinationY+64)})
-			}
+		if len(moves) == 1 {
+			m := moves[0]
+			preparedCopies = []copyRectangle{{image.Rect(m.SourceX, m.SourceY, m.SourceX+m.Width, m.SourceY+m.Height), image.Rect(m.DestinationX, m.DestinationY, m.DestinationX+m.Width, m.DestinationY+m.Height)}}
 		}
 		c.gpuMotion.Commit(frame.damage)
 		local := *frame
@@ -1024,30 +1025,22 @@ func (c *client) sendFrame(frame *frameData) {
 	if prepared == nil && frame.format == capture.FormatRaw && len(frame.data) == int(frame.width)*int(frame.height)*4 {
 		force := full || c.prevW != int(frame.width) || c.prevH != int(frame.height) || len(c.prevFrame) != int(frame.width)*int(frame.height)*4
 		var moves []gpuconv.SurfaceMove
-		if c.hasEncoding(encCopyRect) {
-			hints := c.cpuMotion.Candidates(frame.damage, int(frame.width), int(frame.height), force)
-			candidates := make([]copyRectangle, 0, len(hints))
-			for _, m := range hints {
-				candidates = append(candidates, copyRectangle{image.Rect(m.SourceX, m.SourceY, m.SourceX+64, m.SourceY+64), image.Rect(m.DestinationX, m.DestinationY, m.DestinationX+64, m.DestinationY+64)})
-			}
-			for _, m := range independentCopies(candidates) {
-				moves = append(moves, gpuconv.SurfaceMove{SourceX: m.source.Min.X, SourceY: m.source.Min.Y, DestinationX: m.destination.Min.X, DestinationY: m.destination.Min.Y, Width: 64, Height: 64})
-			}
+		if c.hasEncoding(encCopyRect) && (!losslessPixelEncoding(enc) || c.rawCopySafe) {
+			moves = c.copyHints(&c.cpuMotion, frame, force)
 		}
-		result, err := c.cpuAnalyzer.AnalyzeOwned(frame.data, frame.buffer, int(frame.width), int(frame.height), gpuconv.PixelBGRA, force, moves, gpuconv.FramePreparationOptions{MetadataOnly: true, PixelTolerance: c.pixelTol})
+		candidates, filtered := c.damageState.CandidateRectangles(frame.damage, int(frame.width), int(frame.height), 0)
+		result, err := c.cpuAnalyzer.AnalyzeOwned(frame.data, frame.buffer, int(frame.width), int(frame.height), gpuconv.PixelBGRA, force, moves, gpuconv.FramePreparationOptions{MetadataOnly: true, PixelTolerance: c.pixelTol, DirtyRectangles: candidates, FilterRectangles: filtered})
 		if err != nil {
 			c.logf("CPU tile analysis: %v", err)
 			c.close()
 			return
 		}
-		cols := (int(frame.width) + 63) / 64
-		for _, m := range moves {
-			if result.Decisions[m.DestinationY/64*cols+m.DestinationX/64].Action == gpuconv.TileCopy {
-				preparedCopies = append(preparedCopies, copyRectangle{image.Rect(m.SourceX, m.SourceY, m.SourceX+64, m.SourceY+64), image.Rect(m.DestinationX, m.DestinationY, m.DestinationX+64, m.DestinationY+64)})
-			}
+		if len(moves) == 1 {
+			m := moves[0]
+			preparedCopies = []copyRectangle{{image.Rect(m.SourceX, m.SourceY, m.SourceX+m.Width, m.SourceY+m.Height), image.Rect(m.DestinationX, m.DestinationY, m.DestinationX+m.Width, m.DestinationY+m.Height)}}
 		}
-		if len(preparedCopies) == 0 && frame.damage != nil && frame.damage.TileMotion == nil {
-			// Retain existing arbitrary-rectangle DXGI CopyRect support. A
+		if len(preparedCopies) == 0 && frame.damage != nil && frame.damage.Window == nil {
+			// Retain arbitrary capture-rectangle CopyRect support. A
 			// partial Tile copy is a protocol cut, not a whole-Tile operation.
 			preparedCopies = c.planCopies(frame, force, enc)
 		}
@@ -1098,7 +1091,7 @@ func (c *client) sendFrame(frame *frameData) {
 		rects = computeDirtyRectsCandidates(comparison, frame.data,
 			int(frame.width), int(frame.height), c.pixelTol, candidates, filtered)
 	}
-	if !compressed && len(copies) > 0 && !gpuPrepared {
+	if prepared == nil && !compressed && len(copies) > 0 && !gpuPrepared {
 		rects = omitCopyDestinations(rects, copies)
 	}
 	if len(rects) == 0 && len(copies) == 0 {
@@ -1106,6 +1099,7 @@ func (c *client) sendFrame(frame *frameData) {
 			return
 		}
 		c.damageState.Commit(frame.damage)
+		c.jpegMotion.Commit(frame.damage)
 		// Keep the last transmitted baseline and outstanding request. Cursor
 		// updates remain independent and may satisfy the request in writeLoop.
 		c.stateMu.Lock()
@@ -1153,6 +1147,7 @@ func (c *client) sendFrame(frame *frameData) {
 	}
 	c.jpegPrevious = jpegNext
 	c.damageState.Commit(frame.damage)
+	c.jpegMotion.Commit(frame.damage)
 	if !compressed && len(copies) > 0 {
 		c.prevFrame = comparison
 	}
@@ -1260,6 +1255,7 @@ func (c *client) chooseEncoding(pf pixelFormat, frame *frameData) int32 {
 // JPEG/Tight viewers can accept device MJPEG without raw pixels when quality
 // is unlocked. A server quality lock requests pixels for dirty JPEG encoding;
 // sendFrame also decodes any compressed frames the source still supplies.
+// Open H.264 takes precedence and forwards encoded pictures without pixels.
 func (c *client) refreshPixelNeed() {
 	c.encMu.Lock()
 	pf := c.pixelFmt
@@ -1269,9 +1265,10 @@ func (c *client) refreshPixelNeed() {
 	jpegOnly := ((c.hasEncodingLocked(encTight) && c.jpegQualityLocked()) ||
 		c.hasEncodingLocked(encJPEG)) && pf.bpp >= 2
 	qualityLocked := c.jpegLock > 0
+	h264 := c.hasEncodingLocked(encH264)
 	c.encMu.Unlock()
 
-	need := !jpegOnly || qualityLocked || c.gpuPreprocessing.Load()
+	need := !h264 && (!jpegOnly || qualityLocked || c.gpuPreprocessing.Load())
 
 	c.stateMu.Lock()
 	changed := !c.pixelNeedSet || c.pixelNeed != need

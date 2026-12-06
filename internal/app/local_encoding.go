@@ -7,6 +7,7 @@ import (
 )
 
 func configureLocalEncoding(cfg Config) {
+	videoenc.SetQSVOptions(cfg.QSV)
 	rdp.SetRLEEnabled(cfg.RDP.RLE)
 	gpuconv.SetCPUPreprocessingEnabled(cfg.CPUGPUPreprocessing)
 	gpuconv.SetJPEGEncodingEnabled(cfg.GPUJPEGEncoding)
@@ -18,6 +19,10 @@ func configureLocalEncoding(cfg Config) {
 
 func applyLocalEncoding(previous, next Config) []string {
 	var applied []string
+	if previous.QSV != next.QSV {
+		videoenc.SetQSVOptions(next.QSV)
+		applied = append(applied, "QSV quality (new encoder sessions; reconnect to apply)")
+	}
 	if previous.RDP.RLE != next.RDP.RLE {
 		rdp.SetRLEEnabled(next.RDP.RLE)
 		applied = append(applied, "RDP RLE")

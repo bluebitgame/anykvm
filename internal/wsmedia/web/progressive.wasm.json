@@ -1,0 +1,10 @@
+{
+  "sources": {
+    "internal/rdp/wasm/progressive.c": "b7a6f0950630dabd363251adfe8b274e1aeefab7cfeff8a09762dc658a56634c",
+    "internal/rdp/source_progressive_kernel.h": "48fd4b55af98b2fae219f3a8d461e8e16606ab176c96a6f2c7fb4499d51bf804",
+    "internal/rdp/source_remotefx_entropy.h": "884f7b24061ce0546b2dad0f598635b77835d0eedfb9777d178b7260ec435f48"
+  },
+  "sha256": "7d196e88806834ad9da65c8682de891c2e8311ab6b3bfe0a42f2ee8cb2ee4876",
+  "abi": "progressive-tile-v1",
+  "max_memory_bytes": 134217728
+}

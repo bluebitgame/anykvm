@@ -4,10 +4,15 @@ package rdp
 
 import (
 	"context"
+	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestDriveNativeAutoMount(t *testing.T) {
@@ -31,8 +36,35 @@ func TestDriveNativeAutoMount(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer v.Close()
+			var mounted unix.Statfs_t
+			if err := unix.Statfs(v.Path(), &mounted); err != nil {
+				t.Fatal(err)
+			}
+			source := unix.ByteSliceToString(mounted.Mntfromname[:])
+			if !strings.HasPrefix(source, "http://localhost:") {
+				t.Fatalf("native mount did not retain localhost: %s", source)
+			}
 			if filepath.Base(v.Path()) != "AnyKVM-test-client" {
 				t.Fatal("wrong mount label")
+			}
+			// Check macOS resource metadata, not just our mountpoint basename.
+			// Finder may derive its visible name separately from the local path.
+			const volumeNames = `function run(argv) {
+  ObjC.import('Foundation');
+  var url = $.NSURL.fileURLWithPath(argv[0]);
+  return JSON.stringify(ObjC.deepUnwrap(url.resourceValuesForKeysError(
+    ['NSURLVolumeNameKey', 'NSURLLocalizedNameKey'], null)));
+}`
+			output, err := exec.CommandContext(ctx, "/usr/bin/osascript", "-l", "JavaScript", "-e", volumeNames, v.Path()).CombinedOutput()
+			if err != nil {
+				t.Fatalf("read macOS volume names: %v: %s", err, output)
+			}
+			var names map[string]string
+			if err := json.Unmarshal(output, &names); err != nil {
+				t.Fatalf("decode macOS volume names: %v: %s", err, output)
+			}
+			if names["NSURLVolumeNameKey"] != "AnyKVM-test-client" || names["NSURLLocalizedNameKey"] != "AnyKVM-test-client" {
+				t.Fatalf("wrong macOS volume display name: %v", names)
 			}
 			data, err := os.ReadFile(filepath.Join(v.Path(), "c", "你好.txt"))
 			if err != nil || string(data) != "hello client" {

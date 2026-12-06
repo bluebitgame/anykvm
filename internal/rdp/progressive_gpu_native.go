@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"runtime"
 	"sync"
+	"time"
 	"unsafe"
 )
 
@@ -21,16 +22,22 @@ import (
 // Go carries source handles in and borrowed, completely encoded spans out.
 type nativeGPUStream struct {
 	mu            sync.Mutex
+	admitMu       sync.Mutex
+	copyState     jpegcodec.DesktopCopyState
 	calls         sync.WaitGroup
 	ptr           *C.bk_gpu_stream
 	frames        map[*nativeGPUFrame]bool
 	closed        bool
 	preprocessing bool
+	adapterSet    bool
+	adapter       uint64
+	previousOwner *framebuf.Buffer // Pins the last NT handle against numeric reuse during retained comparison.
 }
 type nativeGPUFrame struct {
-	pool *nativeGPUStream
-	ptr  *C.bk_gpu_stream_frame
-	once sync.Once
+	pool     *nativeGPUStream
+	ptr      *C.bk_gpu_stream_frame
+	once     sync.Once
+	submitNS uint64
 }
 
 func newNativeGPUCodecStream(quant int) (progressiveNativeGPUStream, error) {
@@ -59,15 +66,104 @@ func (p *nativeGPUStream) TileLimit() int {
 	return int(C.bk_gpu_stream_tile_limit(p.ptr))
 }
 func newNativeGPUStream(quant int, preprocessing bool, cpu *nativeCPUStream) (*nativeGPUStream, error) {
+	if preprocessing {
+		return newNativeGPUStreamExport(quant, preprocessing, cpu, 3)
+	}
+	return newNativeGPUStreamExport(quant, preprocessing, cpu, 0)
+}
+
+// exportMode is selected once per stream: 0 exact BGRA, 1/3 transposed ICT8,
+// 4 Windows capability selection. Mode2 is retired.
+func newNativeGPUStreamExport(quant int, preprocessing bool, cpu *nativeCPUStream, exportMode int) (*nativeGPUStream, error) {
+	// Keep the compatibility alias on the shared transposed export.
+	if exportMode == 1 {
+		exportMode = 3
+	}
+	packing := 0
+	if preprocessing && runtime.GOOS == "windows" {
+		packing = 2
+		if exportMode == 0 || exportMode == 4 {
+			packing = 7
+		} else if exportMode == 1 || exportMode == 3 {
+			packing = 5
+		}
+	}
+	return newNativeGPUStreamPacking(quant, preprocessing, cpu, exportMode, packing)
+}
+
+// Packing: 0 default, 1 wide, 2 adaptive, 3 forced narrow; 4/5 two-row wide
+// with dual/single triangles; 6/7 adaptive variants of 4/5 (DX10 compact only).
+// MRT8 always uses fixed two-row wide packing.
+func newNativeGPUStreamPacking(quant int, preprocessing bool, cpu *nativeCPUStream, exportMode, packing int) (*nativeGPUStream, error) {
+	return newNativeGPUStreamPolicy(quant, preprocessing, cpu, exportMode, packing, 0)
+}
+
+// priorPolicy selects identical-scene diagnostic controls once per stream.
+func newNativeGPUStreamPolicy(quant int, preprocessing bool, cpu *nativeCPUStream, exportMode, packing, priorPolicy int) (*nativeGPUStream, error) {
+	if packing < 0 || packing > 7 {
+		return nil, fmt.Errorf("invalid GPU packing policy")
+	}
+	if packing >= 4 && (!preprocessing || runtime.GOOS != "windows") {
+		return nil, fmt.Errorf("two-row packing requires Windows GPU compaction")
+	}
+	if exportMode < 0 || exportMode > 4 || exportMode == 2 {
+		return nil, fmt.Errorf("invalid GPU export mode")
+	}
+	if exportMode == 4 && (!preprocessing || runtime.GOOS != "windows") {
+		return nil, fmt.Errorf("capability-selected MRT8 requires Windows preprocessing")
+	}
+	if (exportMode == 1 || exportMode == 3) && (!preprocessing || (runtime.GOOS == "windows" && packing == 0)) {
+		return nil, fmt.Errorf("ICT8 requires GPU preprocessing")
+	}
+	if (exportMode == 1 || exportMode == 3) && runtime.GOOS == "windows" {
+		packing = 5
+	}
 	source, surface, stages := nativeGPUSources()
 	var config C.bk_gpu_stream_config
+	if priorPolicy < 0 || priorPolicy > 2 {
+		return nil, fmt.Errorf("invalid previous displacement policy")
+	}
 	config.quant = C.int(quant)
 	if preprocessing {
-		config.preprocessing = 1
+		format := exportMode
+		if exportMode == 4 {
+			format = 0
+		}
+		config.preprocessing = C.int(1 + format)
+		if exportMode == 4 {
+			config.preprocessing |= C.BK_GPU_PREPROCESS_DX10_MRT8_DEFAULT
+		}
+		if exportMode == 3 {
+			config.preprocessing = 2 | 32
+		}
+		if packing > 0 {
+			config.preprocessing += 4
+		}
+		if packing == 3 {
+			config.preprocessing += 16
+		}
+		if packing == 2 {
+			config.preprocessing += 8
+		}
+		if packing >= 4 {
+			config.preprocessing |= 256
+			if packing >= 6 {
+				config.preprocessing |= 8
+			}
+			if packing == 5 || packing == 7 {
+				config.preprocessing |= 512
+			}
+		}
 	}
 
 	if gpuconv.ProgressiveReduceExtrapolateEnabled() {
 		config.reduce = 1
+	}
+	if priorPolicy == 1 {
+		config.preprocessing |= C.BK_GPU_PREPROCESS_NO_PREVIOUS
+	}
+	if priorPolicy == 2 {
+		config.preprocessing |= C.BK_GPU_PREPROCESS_PREVIOUS_REFERENCE
 	}
 	var resources []unsafe.Pointer
 	defer func() {
@@ -119,7 +215,28 @@ func (p *nativeGPUStream) submit(s *gpuconv.Surface, pixels []byte, owner *frame
 	if p == nil {
 		return nil, fmt.Errorf("native GPU stream unavailable")
 	}
+	if s != nil && s.SharedNTHandle && owner == nil {
+		return nil, fmt.Errorf("NT GPU snapshot requires a lifetime owner")
+	}
+	if damage != nil && damage.DXGI && s != nil && (s.CaptureStream != damage.Stream || s.CaptureSequence != damage.Sequence || s.CaptureSequence == 0) {
+		return nil, fmt.Errorf("DXGI image/Copy metadata mismatch: image=%d/%d metadata=%d/%d", s.CaptureStream, s.CaptureSequence, damage.Stream, damage.Sequence)
+	}
+	p.admitMu.Lock()
+	defer p.admitMu.Unlock()
+	if runtime.GOOS == "windows" && s != nil && p.adapterSet && p.adapter != s.AdapterLUID {
+		// Device replacement drops GPU history; do not reuse old Copy metadata.
+		force = true
+	}
+	if s != nil || len(pixels) > 0 {
+		damage = p.copyState.Prepare(damage, force)
+	}
 	var in C.bk_gpu_stream_input
+	if (damage != nil && damage.DXGI) || (s != nil && s.CaptureSequence != 0) {
+		in.strict_copy_source = 1
+	}
+	if trustedCopyEnabled() {
+		in.trust_full_tiles = 1
+	}
 	in.width, in.height = C.int(w), C.int(h)
 	if force {
 		in.force = 1
@@ -179,23 +296,12 @@ func (p *nativeGPUStream) submit(s *gpuconv.Surface, pixels []byte, owner *frame
 		if damage.Coalesced {
 			d.coalesced = 1
 		}
-		if motion := damage.TileMotion; motion != nil {
-			d.motion_present = 1
-			d.motion_previous = C.uint64_t(motion.Previous)
-			if len(motion.Offsets) != 0 {
-				pin.Pin(&motion.Offsets[0])
-				d.offsets = (*C.bk_gpu_tile_offset)(unsafe.Pointer(&motion.Offsets[0]))
-				d.offset_count = C.size_t(len(motion.Offsets))
-			}
-		} else if len(damage.Moves) <= 64 {
-			nativeMoves = make([]C.bk_gpu_move, len(damage.Moves))
-			for i, m := range damage.Moves {
-				if m.Source.Size() != m.Destination.Size() {
-					continue
-				}
-				nativeMoves[i] = C.bk_gpu_move{source_x: C.int(m.Source.Min.X), source_y: C.int(m.Source.Min.Y), destination_x: C.int(m.Destination.Min.X), destination_y: C.int(m.Destination.Min.Y), width: C.int(m.Source.Dx()), height: C.int(m.Source.Dy())}
-			}
+		if c := damage.Copy; c != nil {
+			d.copy_present = 1
+			d.copy_previous = C.uint64_t(damage.CopyPrevious)
+			d.copy = C.bk_gpu_move{source_x: C.int(c.Source.Min.X), source_y: C.int(c.Source.Min.Y), destination_x: C.int(c.Destination.Min.X), destination_y: C.int(c.Destination.Min.Y), width: C.int(c.Source.Dx()), height: C.int(c.Source.Dy())}
 		}
+
 	}
 	if len(moves) != 0 && !p.preprocessing {
 		nativeMoves = make([]C.bk_gpu_move, len(moves))
@@ -212,22 +318,51 @@ func (p *nativeGPUStream) submit(s *gpuconv.Surface, pixels []byte, owner *frame
 		pin.Pin(&pixels[0])
 	}
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if p.closed {
+		p.mu.Unlock()
 		return nil, fmt.Errorf("native GPU stream closed")
 	}
+	// Submit may wait for old frames to release during an adapter change.
+	// Keep the native pool alive without blocking Release or Close on mu.
+	p.calls.Add(1)
+	native := p.ptr
+	p.mu.Unlock()
+	defer p.calls.Done()
 	var message [4096]C.char
-	f := C.bk_gpu_stream_submit(p.ptr, &in, C.int(quality), C.int(budget), &message[0], C.size_t(len(message)))
+	submitStarted := time.Now()
+	f := C.bk_gpu_stream_submit(native, &in, C.int(quality), C.int(budget), &message[0], C.size_t(len(message)))
+	submitNS := uint64(time.Since(submitStarted))
 	runtime.KeepAlive(s)
 	runtime.KeepAlive(pixels)
 	runtime.KeepAlive(owner)
 	runtime.KeepAlive(nativeRects)
 	runtime.KeepAlive(nativeMoves)
 	runtime.KeepAlive(damage)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		if f != nil {
+			C.bk_gpu_stream_release(f)
+		}
+		return nil, fmt.Errorf("native GPU stream closed")
+	}
 	if f == nil {
 		return nil, fmt.Errorf("native GPU submit: %s", C.GoString(&message[0]))
 	}
-	frame := &nativeGPUFrame{pool: p, ptr: f}
+	if s != nil || len(pixels) > 0 {
+		if runtime.GOOS == "windows" && s != nil {
+			p.adapter, p.adapterSet = s.AdapterLUID, true
+		}
+		p.copyState.Commit(damage)
+		var next *framebuf.Buffer
+		if s != nil && s.SharedNTHandle {
+			next = owner.Retain()
+		}
+		previous := p.previousOwner
+		p.previousOwner = next
+		previous.Release()
+	}
+	frame := &nativeGPUFrame{pool: p, ptr: f, submitNS: submitNS}
 	p.frames[frame] = true
 	return frame, nil
 }
@@ -241,6 +376,7 @@ func (f *nativeGPUFrame) begin() error {
 	return nil
 }
 func (f *nativeGPUFrame) Plan() (progressivePlannedFrame, error) {
+	started := time.Now()
 	if err := f.begin(); err != nil {
 		return progressivePlannedFrame{}, err
 	}
@@ -250,7 +386,23 @@ func (f *nativeGPUFrame) Plan() (progressivePlannedFrame, error) {
 	if C.bk_gpu_stream_info(f.ptr, &v, &message[0], C.size_t(len(message))) != 0 {
 		return progressivePlannedFrame{}, fmt.Errorf("native GPU plan: %s", C.GoString(&message[0]))
 	}
-	return progressivePlannedFrame{comparisons: int(v.comparisons), first: int(v.first), solid: int(v.solid), copies: int(v.copies), upgrades: int(v.upgrades), pending: uint32(v.pending), copyMismatch: int(v.copy_mismatch), copyIncomplete: int(v.copy_incomplete)}, nil
+
+	return progressivePlannedFrame{copyRectangles: int(v.copy_rectangles), copyReferenceMisses: int(v.copy_reference_misses), trustedCopies: int(v.trusted_copies), comparison: gpuconv.ComparisonStats{Total: uint32(v.comparison_total), Candidates: uint32(v.comparison_candidates), Actual: uint32(v.comparison_actual)}, grayEncoded: uint32(v.gray_encoded), grayFirst: uint32(v.gray_first), gpuNS: [4]uint64{uint64(v.gpu_ns[0]), uint64(v.gpu_ns[1]), uint64(v.gpu_ns[2]), uint64(v.gpu_ns[3])}, gpuSplitNS: [2]uint64{uint64(v.gpu_split_ns[0]), uint64(v.gpu_split_ns[1])}, gpuValid: uint32(v.gpu_valid), gpuSplitValid: v.gpu_split_valid != 0, dualPassNonSolid: [2]uint32{uint32(v.dual_pass_non_solid[0]), uint32(v.dual_pass_non_solid[1])}, dualPassSuccess: [2]uint32{uint32(v.dual_pass_success[0]), uint32(v.dual_pass_success[1])}, passNonSolid: [2]uint32{uint32(v.pass_non_solid[0]), uint32(v.pass_non_solid[1])}, passSuccess: [2]uint32{uint32(v.pass_success[0]), uint32(v.pass_success[1])}, cpuQueueNS: uint64(v.cpu_queue_ns), cpuAnalyzeNS: uint64(v.cpu_analyze_ns), cpuOutputNS: uint64(v.cpu_output_ns), motionNonSolid: int(v.motion_non_solid), motionUnchanged: int(v.motion_unchanged), copyPreviousAttempts: int(v.copy_previous_attempts), copyPreviousHits: int(v.copy_previous_hits), copySourceRefinements: int(v.copy_source_refinements), submitNS: f.submitNS, planWaitNS: uint64(time.Since(started)), comparisons: int(v.comparisons), first: int(v.first), solid: int(v.solid), copies: int(v.copies), upgrades: int(v.upgrades), pending: uint32(v.pending), copyMismatch: int(v.copy_mismatch), copyIncomplete: int(v.copy_incomplete), compareMapNS: uint64(v.compare_map_ns), exportSubmitNS: uint64(v.export_submit_ns), pixelCopyCalls: uint64(v.pixel_copy_calls), readbackBytes: uint64(v.readback_bytes), readbackNS: uint64(v.readback_ns), completionNS: uint64(v.completion_ns), readbackCopies: uint64(v.readback_copies)}, nil
+}
+
+// Reuse the CPU stream's existing timestamps after output is drained. The
+// output interval includes worker encoding and consumer backpressure.
+func (f *nativeGPUFrame) completePlan(p *progressivePlannedFrame) {
+	if err := f.begin(); err != nil {
+		return
+	}
+	defer f.pool.calls.Done()
+	var v C.bk_gpu_stream_plan
+	var message [4096]C.char
+	if C.bk_gpu_stream_info(f.ptr, &v, &message[0], C.size_t(len(message))) == 0 {
+		p.cpuQueueNS, p.cpuAnalyzeNS, p.cpuOutputNS = uint64(v.cpu_queue_ns), uint64(v.cpu_analyze_ns), uint64(v.cpu_output_ns)
+		p.grayEncoded = uint32(v.gray_encoded)
+	}
 }
 func (f *nativeGPUFrame) Stream(id uint32, context bool, emit func([]byte, int, bool) error) (bool, error) {
 	if err := f.begin(); err != nil {
@@ -395,6 +547,9 @@ func (p *nativeGPUStream) Close() {
 	}
 	p.closed = true
 	p.mu.Unlock()
+	// Wake a preprocessing admission waiting on the CPU's two resident slots
+	// before waiting for concurrent Plan calls or releasing frames in map order.
+	C.bk_gpu_stream_cancel(p.ptr)
 	p.calls.Wait()
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -405,4 +560,6 @@ func (p *nativeGPUStream) Close() {
 	}
 	C.bk_gpu_stream_close(p.ptr)
 	p.ptr = nil
+	p.previousOwner.Release()
+	p.previousOwner = nil
 }

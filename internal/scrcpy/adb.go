@@ -1,6 +1,7 @@
 package scrcpy
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -9,6 +10,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // adbBinaryName is the adb executable name for the current platform.
@@ -180,7 +182,11 @@ func versionFromPath(jar string) string {
 
 // versionFromBinary parses "scrcpy X.Y" from `scrcpy --version`.
 func versionFromBinary() string {
-	out, err := exec.Command("scrcpy", "--version").Output()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "scrcpy", "--version")
+	cmd.WaitDelay = 500 * time.Millisecond
+	out, err := cmd.Output()
 	if err != nil {
 		return ""
 	}

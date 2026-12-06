@@ -155,6 +155,9 @@ type graphicsFlowEvent struct {
 }
 
 type graphicsFlowScenario struct {
+	fps                     int
+	orderedACKs             bool
+	networkJitter           time.Duration
 	batch                   time.Duration
 	reverse                 bool
 	pause, resume, duration time.Duration
@@ -162,8 +165,9 @@ type graphicsFlowScenario struct {
 	stats                   *graphicsFlowScenarioStats
 }
 type graphicsFlowScenarioStats struct {
-	windowChanges, drains int
-	lastWindow            int
+	windowChanges, drains   int
+	lastWindow              int
+	period, baseline, batch time.Duration
 }
 
 // A virtual clock exercises source cadence, delayed/batched ACKs and a serial
@@ -179,6 +183,12 @@ func simulateGraphicsFlow(t *testing.T, network, decode time.Duration, jitter []
 	if len(options) > 0 {
 		option = options[0]
 	}
+	fpsTarget := option.fps
+	if fpsTarget == 0 {
+		fpsTarget = 60
+	}
+	c.setGraphicsFPS(fpsTarget)
+	var lastDelivery time.Time
 	duration := option.duration
 	if duration == 0 {
 		duration = 10 * time.Second
@@ -223,10 +233,13 @@ func simulateGraphicsFlow(t *testing.T, network, decode time.Duration, jitter []
 		if !now.Before(nextCapture) {
 			woke = true
 			fresh = true
-			nextCapture = nextCapture.Add(time.Second / 60)
+			nextCapture = nextCapture.Add(time.Second / time.Duration(fpsTarget))
 		}
 		if !woke {
 			continue
+		}
+		if option.networkJitter > 0 {
+			c.graphicsFlow.networkJitter, c.graphicsFlow.networkUpdated = option.networkJitter, now
 		}
 		if option.stats != nil && now.Sub(start) >= warmup {
 			n := c.graphicsFlow.window(now)
@@ -237,6 +250,7 @@ func simulateGraphicsFlow(t *testing.T, network, decode time.Duration, jitter []
 				}
 			}
 			option.stats.lastWindow = n
+			option.stats.period, option.stats.baseline, option.stats.batch = c.graphicsFlow.period(), c.graphicsFlow.baseline, c.graphicsFlow.batchDelay
 		}
 		if !fresh || c.graphicsWindowFull(now, false) {
 			continue
@@ -261,6 +275,10 @@ func simulateGraphicsFlow(t *testing.T, network, decode time.Duration, jitter []
 			delay := at.Sub(start)
 			at = start.Add((delay + option.batch - 1) / option.batch * option.batch)
 		}
+		if option.orderedACKs {
+			at = maxTime(at, lastDelivery)
+			lastDelivery = at
+		}
 		events = append(events, graphicsFlowEvent{id: id, sent: now, arrive: arrive, decoded: decoded, at: at})
 		maxPending = max(maxPending, len(c.pendingFrames))
 		if !now.Before(start.Add(warmup)) {
@@ -270,6 +288,58 @@ func simulateGraphicsFlow(t *testing.T, network, decode time.Duration, jitter []
 		fresh = false
 	}
 	return float64(outputs) / 5, worst, maxPending
+}
+
+func TestGraphicsFlowWANJitter(t *testing.T) {
+	for _, batch := range []time.Duration{0, 100 * time.Millisecond, 250 * time.Millisecond} {
+		stats := &graphicsFlowScenarioStats{}
+		fps, worst, pending := simulateGraphicsFlow(t, 100*time.Millisecond, 0,
+			[]time.Duration{0, 80 * time.Millisecond, 160 * time.Millisecond, 20 * time.Millisecond, 200 * time.Millisecond, 60 * time.Millisecond}, false, 0,
+			graphicsFlowScenario{fps: 30, batch: batch, orderedACKs: true, networkJitter: 200 * time.Millisecond, duration: 30 * time.Second, stats: stats})
+		t.Logf("WAN RTT=100ms jitter<=200ms batch=%s: %.1ffps worst=%s pending=%d drains=%d changes=%d period=%s base=%s batchDelay=%s window=%d", batch, fps, worst, pending, stats.drains, stats.windowChanges, stats.period, stats.baseline, stats.batch, stats.lastWindow)
+		if fps < 24 || pending > graphicsFrameWindowMax || stats.drains > 2 {
+			t.Errorf("fast WAN client remains throttled")
+		}
+	}
+}
+
+func TestGraphicsFlowNetworkJitterClampExpiryAndReset(t *testing.T) {
+	now := time.Unix(100, 0)
+	f := graphicsFlowControl{interval: time.Second / 30}
+	f.observeNetworkRTT(35, 80, 140, 15, now)
+	if f.transportJitter(now) != 135*time.Millisecond {
+		t.Fatal("network delay spread has wrong units")
+	}
+	f.reset()
+	if f.transportJitter(now) != 135*time.Millisecond || f.servicePeriod != 0 {
+		t.Fatal("ACK reset lost independent network data or retained decoder capacity")
+	}
+	if f.transportJitter(now.Add(16*time.Second)) != 0 {
+		t.Fatal("stale network allowance retained")
+	}
+	f.observeNetworkRTT(0, ^uint32(0), ^uint32(0), ^uint32(0), now)
+	if f.transportJitter(now) != 250*time.Millisecond {
+		t.Fatal("network allowance overflowed or exceeded cap")
+	}
+	f.observeNetworkRTT(100, 20, 20, 0, now)
+	if f.transportJitter(now) != 0 {
+		t.Fatal("invalid lower sample underflowed")
+	}
+}
+
+func TestGraphicsFlowWANSlowDecoder(t *testing.T) {
+	for _, decode := range []time.Duration{40 * time.Millisecond, 80 * time.Millisecond} {
+		for _, feedback := range []bool{false, true} {
+			fps, worst, pending := simulateGraphicsFlow(t, 100*time.Millisecond, decode,
+				[]time.Duration{0, 80 * time.Millisecond, 160 * time.Millisecond, 20 * time.Millisecond, 200 * time.Millisecond, 60 * time.Millisecond}, feedback, 0,
+				graphicsFlowScenario{fps: 30, batch: 100 * time.Millisecond, orderedACKs: true, networkJitter: 200 * time.Millisecond, duration: 60 * time.Second})
+			capacity := float64(time.Second) / float64(decode)
+			t.Logf("WAN slow decode=%s feedback=%t fps=%.1f worst=%s pending=%d", decode, feedback, fps, worst, pending)
+			if fps < capacity*.75 || fps > capacity*1.1 || worst > 900*time.Millisecond || pending > graphicsFrameWindowMax {
+				t.Error("WAN allowance bypassed slow-client backpressure or locked capacity low")
+			}
+		}
+	}
 }
 
 func TestGraphicsFlowBatchedAndReorderedACKs(t *testing.T) {

@@ -20,6 +20,34 @@ type response struct {
 	body    []byte
 }
 
+// Bound both bytes and packet objects while PLAY is awaiting its reply.
+const maxStartupMediaBytes = 16 << 20
+const maxStartupMediaPackets = 512
+
+type interleavedPacket struct {
+	data    []byte
+	channel byte
+}
+
+func (s *session) clearStartupMedia() {
+	s.startupMedia = nil
+	s.startupBytes = 0
+}
+
+func (s *session) readMedia() (*response, []byte, byte, error) {
+	if len(s.startupMedia) == 0 {
+		return s.read()
+	}
+	p := s.startupMedia[0]
+	s.startupMedia[0] = interleavedPacket{}
+	s.startupMedia = s.startupMedia[1:]
+	s.startupBytes -= len(p.data)
+	if len(s.startupMedia) == 0 {
+		s.clearStartupMedia()
+	}
+	return nil, p.data, p.channel, nil
+}
+
 func (s *session) line() (string, error) {
 	p, err := s.r.ReadSlice('\n')
 	if err != nil {
@@ -121,28 +149,43 @@ func (s *session) send(method, uri string, headers map[string]string, username s
 	return nil
 }
 func (s *session) request(method, uri string, headers map[string]string, user string) (*response, error) {
+	complete := false
+	defer func() {
+		if !complete {
+			s.clearStartupMedia()
+		}
+	}()
 	for attempt := 0; attempt < 2; attempt++ {
 		if err := s.send(method, uri, headers, user); err != nil {
 			return nil, err
 		}
 		for {
-			r, _, _, err := s.read()
+			r, packet, channel, err := s.read()
 			if err != nil {
 				return nil, err
 			}
 			if r == nil {
+				if method == "PLAY" && (channel <= 1 || (s.audioTrack != nil && channel <= 3)) {
+					if len(s.startupMedia) >= maxStartupMediaPackets || len(packet) > maxStartupMediaBytes-s.startupBytes {
+						return nil, fmt.Errorf("RTSP startup media exceeds queue limit")
+					}
+					s.startupMedia = append(s.startupMedia, interleavedPacket{packet, channel})
+					s.startupBytes += len(packet)
+				}
 				continue
 			}
 			if r.headers["cseq"] != strconv.Itoa(s.seq) {
 				return nil, fmt.Errorf("RTSP response CSeq mismatch")
 			}
 			if r.status == 401 && attempt == 0 {
+				s.clearStartupMedia()
 				s.auth = r.headers["www-authenticate"]
 				break
 			}
 			if r.status/100 != 2 {
 				return nil, fmt.Errorf("RTSP %s failed (status %d)", method, r.status)
 			}
+			complete = true
 			return r, nil
 		}
 	}

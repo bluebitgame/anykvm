@@ -7,7 +7,7 @@ import (
 )
 
 func (m *MachineSession) outputLimit(frame *capture.Frame) (int, int) {
-	if capture.IsVirtualDesktop(m.Capture) || frame.Format == capture.FormatRDPGFX {
+	if capture.IsVirtualDesktop(m.Capture) || frame.Format == capture.FormatRDPGFX || frame.Format == capture.FormatWebRemoteFX {
 		return 0, 0
 	}
 	if m.CapW > 0 && m.CapH > 0 || m.CapScale == 0 || m.CapScale == 1 {
@@ -69,6 +69,15 @@ func (b *Bridge) ResizeRDPDesktopWithOptions(size capture.DesktopSize) error {
 		b.desktopSize = &size
 		return nil
 	}
+	// A physical source can report its actual dimensions before the client's
+	// first Display Control request. Keep its live texture/encoder when that
+	// request merely adopts the already-emitted dimensions. RDP can still reset
+	// its surfaces and request an IDR without tearing down desktop duplication.
+	if scaled && (!m.AutoResolution || !local) && b.run != nil &&
+		b.run.outputSize.Load() == uint64(uint32(size.Width))<<32|uint64(uint32(size.Height)) {
+		b.desktopSize = &size
+		return nil
+	}
 	b.stopCaptureLocked()
 	b.desktopSize = &size
 	b.startCaptureLocked()
@@ -78,7 +87,7 @@ func (b *Bridge) ResizeRDPDesktopWithOptions(size capture.DesktopSize) error {
 func (b *Bridge) restoreDesktopLocked(m *MachineSession) {
 	if desktop, ok := m.Capture.(capture.DesktopConfigurer); ok {
 		if err := desktop.RestoreDesktopSize(); err != nil {
-			logging.Infof("bridge: restore desktop for %q: %v", m.Name, err)
+			logging.Basicf("bridge: restore desktop for %q: %v", m.Name, err)
 		}
 	}
 }

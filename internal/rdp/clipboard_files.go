@@ -207,6 +207,7 @@ func snapshotClipboardFiles(paths []string) (_ *clipboardFiles, err error) {
 			}
 			entry := clipboardFile{name: strings.ReplaceAll(wireName, "/", "\\"), info: info}
 			if !info.IsDir() {
+				// This also rejects Windows junctions represented as ModeIrregular.
 				if !info.Mode().IsRegular() || info.Size() < 0 {
 					return fmt.Errorf("unsupported clipboard file type: %s", wireName)
 				}

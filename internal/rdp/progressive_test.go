@@ -24,7 +24,7 @@ func TestProgressiveQuantizationRounding(t *testing.T) {
 }
 
 func TestProgressiveQuantizationWire(t *testing.T) {
-	for _, backend := range []string{"go", "native-scalar", "native-sse2", "native-ssse3", "native-sse41", "native-sse42", "native-avx2", "native-avx512", "native"} {
+	for _, backend := range []string{"native-scalar", "native-sse2", "native-ssse3", "native-sse41", "native-sse42", "native-avx2", "native-avx512", "native"} {
 		t.Run(backend, func(t *testing.T) {
 			t.Setenv("ANYKVM_RDP_PROGRESSIVE_BACKEND", backend)
 			for factor := 6; factor <= 15; factor++ {
@@ -79,7 +79,7 @@ func TestProgressiveQuantizationWire(t *testing.T) {
 }
 
 func TestProgressiveQuantizationDefaults(t *testing.T) {
-	t.Setenv("ANYKVM_RDP_PROGRESSIVE_BACKEND", "go")
+	t.Setenv("ANYKVM_RDP_PROGRESSIVE_BACKEND", "native-scalar")
 	pixels := progressivePixels(64, 64, "noise")
 	r := bitmapRect{0, 0, 64, 64}
 	defaultWire := encodeProgressive(pixels, 64, 64, r, 1, true, 6)
@@ -212,7 +212,7 @@ func TestProgressiveFrameStructure(t *testing.T) {
 // A WIRETOSURFACE_2 payload is one Progressive frame. Decoders such as
 // FreeRDP reject a second FRAME_BEGIN and clip drawing to the REGION rects.
 func TestProgressiveBatchIsOneFrame(t *testing.T) {
-	for _, backend := range []string{"go", "native-scalar", "native-sse2", "native-ssse3", "native-sse41", "native-sse42", "native-avx2", "native-avx512", "native"} {
+	for _, backend := range []string{"native-scalar", "native-sse2", "native-ssse3", "native-sse41", "native-sse42", "native-avx2", "native-avx512", "native"} {
 		t.Run(backend, func(t *testing.T) {
 			t.Setenv("ANYKVM_RDP_PROGRESSIVE_BACKEND", backend)
 			e, err := newProgressiveEncoder(0)

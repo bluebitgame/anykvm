@@ -12,12 +12,14 @@ import (
 	"anykvm/internal/gpuconv"
 	"anykvm/internal/jpegcodec"
 	"anykvm/internal/logging"
+	"anykvm/internal/netaccess"
 	"anykvm/internal/netstats"
 	"anykvm/internal/videotiming"
 )
 
 // Config configures the VNC server.
 type Config struct {
+	AllowedSubnets       []string
 	Codecs               *CodecOptions // nil enables all optional encodings
 	Addr                 string
 	Width                int
@@ -67,12 +69,15 @@ type Frame struct {
 
 // Server is the VNC server.
 type Server struct {
-	config    Config
-	tlsConfig *tls.Config // when non-nil, VeNCrypt (X.509) is offered to clients
-	initErr   error
-	ln        net.Listener
-	mu        sync.Mutex
-	cur       *client // current single client (global single-client model)
+	networkMu      sync.RWMutex          // Serialize final registration against policy updates.
+	allowedSubnets netaccess.Policy      // guarded by mu
+	peers          map[net.Conn]struct{} // Includes clients that are still handshaking.
+	config         Config
+	tlsConfig      *tls.Config // when non-nil, VeNCrypt (X.509) is offered to clients
+	initErr        error
+	ln             net.Listener
+	mu             sync.Mutex
+	cur            *client // current single client (global single-client model)
 }
 
 // NewServer creates a VNC server instance.
@@ -89,7 +94,14 @@ func NewServer(cfg Config) *Server {
 	}
 	s := &Server{
 		config: cfg,
+		peers:  make(map[net.Conn]struct{}),
 	}
+	policy, err := netaccess.Parse(cfg.AllowedSubnets)
+	if err != nil {
+		s.initErr = fmt.Errorf("vnc.%w", err)
+		return s
+	}
+	s.allowedSubnets = policy
 	if cfg.VNCTLS && (cfg.TLSCertFile == "" || cfg.TLSKeyFile == "") {
 		s.initErr = fmt.Errorf("vnc: TLS certificate and key are required when TLS is enabled")
 	} else if cfg.VNCTLS {
@@ -168,9 +180,16 @@ func (s *Server) PushAudio(a capture.AudioFrame) {
 func (s *Server) Close() error {
 	s.mu.Lock()
 	c := s.cur
+	peers := make([]net.Conn, 0, len(s.peers))
+	for conn := range s.peers {
+		peers = append(peers, conn)
+	}
 	s.mu.Unlock()
 	if c != nil {
 		c.close()
+	}
+	for _, conn := range peers {
+		conn.Close()
 	}
 	if s.ln != nil {
 		return s.ln.Close()
@@ -188,7 +207,15 @@ func (s *Server) CloseClients() {
 	}
 }
 
-func (s *Server) addClient(c *client) {
+func (s *Server) addClient(c *client) bool {
+	s.networkMu.RLock()
+	defer s.networkMu.RUnlock()
+	s.mu.Lock()
+	allowed := s.allowedSubnets.Allows(c.conn.RemoteAddr().String())
+	s.mu.Unlock()
+	if !allowed {
+		return false
+	}
 	// Notify the bridge so it can kick the other protocol's clients.
 	if s.config.OnClientConnecting != nil {
 		s.config.OnClientConnecting()
@@ -210,6 +237,7 @@ func (s *Server) addClient(c *client) {
 	// in the negotiated codec (e.g. H.264) instead of MJPEG first then switching.
 	c.firstConsumer = old == nil
 	logging.Infof("vnc: client added (%s)", c.conn.RemoteAddr())
+	return true
 }
 
 // clientReady fires OnClientConnected (which starts capture) once the given
@@ -320,6 +348,12 @@ func (s *Server) acceptLoop() {
 		}
 		logging.Infof("vnc: client connected from %s", conn.RemoteAddr())
 		s.mu.Lock()
+		if !s.allowedSubnets.Allows(conn.RemoteAddr().String()) {
+			s.mu.Unlock()
+			conn.Close()
+			continue
+		}
+		s.peers[conn] = struct{}{}
 		pixelTol, jpegLock, forceContinuous, cursorCap := s.config.PixelTol, s.config.JPEGQuality, s.config.ForceContinuous, s.config.CursorCapture
 		codecs := s.config.Codecs
 		s.mu.Unlock()
@@ -338,7 +372,10 @@ func (s *Server) acceptLoop() {
 			cursorCap:       cursorCap,
 		}
 		c.h264QCond = sync.NewCond(&c.stateMu)
-		go c.run()
+		go func() {
+			defer func() { s.mu.Lock(); delete(s.peers, conn); s.mu.Unlock() }()
+			c.run()
+		}()
 	}
 }
 

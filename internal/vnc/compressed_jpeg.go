@@ -17,10 +17,6 @@ type compressedJPEGState struct {
 	tiles         []jpegcodec.JPEGTile
 }
 
-func (c *client) prepareCompressedJPEG(frame *frameData, full bool) (*compressedJPEGState, []rectangle, map[rectangle][]byte) {
-	return c.prepareCompressedJPEGWithCopies(frame, full, nil)
-}
-
 func (c *client) prepareCompressedJPEGWithCopies(frame *frameData, full bool, copies []copyRectangle) (*compressedJPEGState, []rectangle, map[rectangle][]byte) {
 	w, h := int(frame.width), int(frame.height)
 	old := c.jpegPrevious
@@ -43,8 +39,19 @@ func (c *client) prepareCompressedJPEGWithCopies(frame *frameData, full bool, co
 		cols, rows := (w+63)/64, (h+63)/64
 		dirty := make([]bool, cols*rows)
 		refresh := full || old == nil || !source.SameParameters(old.restart)
+		ids, filtered := c.damageState.CandidateTiles(frame.damage, w, h, 0)
+		var candidates []bool
+		if filtered && !refresh {
+			candidates = make([]bool, cols*rows)
+			for _, id := range ids {
+				candidates[id] = true
+			}
+		}
 		for y := 0; y < rows; y++ {
 			for x := 0; x < cols; x++ {
+				if candidates != nil && !candidates[y*cols+x] {
+					continue
+				}
 				r := image.Rect(x*64, y*64, min(w, (x+1)*64), min(h, (y+1)*64))
 				dirty[y*cols+x] = refresh || !source.EqualRect(old.restart, r)
 			}

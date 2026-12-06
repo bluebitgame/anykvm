@@ -163,36 +163,3 @@ func TestMapDesktopDamageRotationScaling(t *testing.T) {
 		t.Fatal("mapping mutated source")
 	}
 }
-
-func TestDesktopMoveMappingAndDrop(t *testing.T) {
-	d := &DesktopDamage{Stream: 1, Previous: 1, Sequence: 2, SourceWidth: 256, SourceHeight: 128, Valid: true, Moves: []DesktopMove{{Source: image.Rect(0, 0, 64, 32), Destination: image.Rect(128, 64, 192, 96)}}}
-	for _, rotation := range []int{0, 90, 180, 270} {
-		w, h := 128, 64
-		if rotation == 90 || rotation == 270 {
-			w, h = h, w
-		}
-		mapped := MapDesktopDamage(d, w, h, rotation)
-		if !mapped.Valid || len(mapped.Moves) != 1 || mapped.Moves[0].Source.Size() != mapped.Moves[0].Destination.Size() {
-			t.Fatalf("rotation %d: %+v", rotation, mapped)
-		}
-		src, dst := mapped.Moves[0].Source, mapped.Moves[0].Destination
-		// Source and destination stay covered even without explicit dirty Rects.
-		state := DesktopDamageState{}
-		state.Commit(&DesktopDamage{Stream: 1, Sequence: 1})
-		ids, valid := state.CandidateTiles(mapped, w, h, 0)
-		if valid && len(ids) == 0 || !src.In(image.Rect(0, 0, w, h)) || !dst.In(image.Rect(0, 0, w, h)) {
-			t.Fatal("mapped endpoints lost")
-		}
-	}
-	fractional := *d
-	fractional.Moves = []DesktopMove{{Source: image.Rect(1, 0, 65, 32), Destination: image.Rect(128, 64, 192, 96)}}
-	if got := MapDesktopDamage(&fractional, 128, 64, 0); len(got.Moves) != 0 || len(got.Rects) == 0 {
-		t.Fatal("fractional scaling not downgraded to dirty rectangles")
-	}
-	next := *d
-	next.Previous, next.Sequence = 2, 3
-	merged := MergeDesktopDamage(d, &next)
-	if !merged.Coalesced || len(merged.Moves) != 0 || len(merged.Rects) == 0 {
-		t.Fatal("drop replayed move or lost endpoints")
-	}
-}

@@ -7,11 +7,11 @@ import (
 	"log"
 	"os"
 	"os/signal"
-	"reflect"
+	"path/filepath"
+	"slices"
 	"syscall"
 	"time"
 
-	"anykvm/internal/airplay"
 	"anykvm/internal/avmedia"
 	"anykvm/internal/bridge"
 	"anykvm/internal/capture"
@@ -36,8 +36,11 @@ const (
 func runConfiguredApplication(opts *serverOptions, configPath string, cfg Config) {
 	tlsconfig.SetRequireTLS13(cfg.ForceTLS13)
 	configureLocalEncoding(cfg)
+	rdp.SetDebugTrustCopy(cfg.DebugTrustCopy)
+	log.Printf("AnyKVM: debug_trust_copy=%t reduce_visual_effects=%t trusted_copy=%t", cfg.DebugTrustCopy, cfg.ReduceVisualEffects, cfg.DebugTrustCopy && cfg.ReduceVisualEffects)
 	capture.SetVirtualDisplayReuse(cfg.ReuseVirtualDisplay)
-	capture.SetReduceTransparency(cfg.ReduceTransparency)
+	capture.SetReduceTransparency(cfg.ReduceVisualEffects)
+	capture.SetWindowsDesktopEffects(cfg.DisableClearType, cfg.ReduceVisualEffects)
 	defer capture.SetReduceTransparency(false)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -45,9 +48,17 @@ func runConfiguredApplication(opts *serverOptions, configPath string, cfg Config
 	// Keep the persisted values separate from runtime TLS defaults. A settings
 	// save must not turn an omitted TLS path into a machine-specific path.
 	persistedCfg := cfg
+	executable, _ := os.Executable()
+	dataDirectory, certificateDirectory, err := runtimeStorage(executable, configPath)
+	if err != nil {
+		log.Fatalf("resolve runtime storage: %v", err)
+	}
+	if cfg.GameStream.State == "" {
+		cfg.GameStream.State = filepath.Join(dataDirectory, "state.json")
+	}
 
 	if cfg.TLSCert == "" || cfg.TLSKey == "" {
-		certFile, keyFile, generated, err := tlsconfig.EnsureDefault()
+		certFile, keyFile, generated, err := tlsconfig.EnsureDefaultIn(certificateDirectory)
 		if err != nil {
 			log.Printf("AnyKVM: default TLS certificate error: %v (falling back to in-memory self-signed)", err)
 		} else {
@@ -81,7 +92,9 @@ func runConfiguredApplication(opts *serverOptions, configPath string, cfg Config
 			log.Fatal(err)
 		}
 	}
+	// Build target sessions before connecting protocol callbacks to the bridge.
 	machines := buildMachines(cfg)
+	appliedTargets := append([]TargetConfig(nil), persistedCfg.Targets...)
 	if len(machines) == 0 {
 		log.Fatal("AnyKVM: configure at least one target")
 	}
@@ -94,71 +107,81 @@ func runConfiguredApplication(opts *serverOptions, configPath string, cfg Config
 		}
 		webTargets = append(webTargets, wsmedia.Target{Name: machine.Name, Platform: platform})
 	}
-	// Publish AirPlay discovery before a viewer opens; the phone can mirror
-	// before or after GameStream starts its waiting video.
+	// Passive sources advertise immediately; replacement snapshots activate on claim.
 	for _, machine := range machines {
-		if receiver, ok := machine.Capture.(*airplay.Device); ok {
-			if cfg.Web.HTTP != "" || cfg.Web.HTTPS != "" {
-				receiver.EnableBrowserMedia()
+		if machine.Activate != nil {
+			if err := machine.Activate(); err != nil {
+				log.Fatalf("activate target %q: %v", machine.Name, err)
 			}
-			if err := receiver.StartReceiver(machine.CapW, machine.CapH, machine.FPS); err != nil {
-				log.Fatalf("AirPlay receiver for %q: %v", machine.Name, err)
-			}
-			defer receiver.ShutdownReceiver()
 		}
 	}
-	b := bridge.NewBridge(machines, cfg.HotkeyMod, 0, 0, 0)
-	go netstats.Run(ctx, b.RemoteControlActive)
-	b.SetRDPBitrate(cfg.RDP.Bitrate)
-	b.SetWebBitrate(cfg.Web.Bitrate)
-	b.SetWebJPEGQuality(cfg.Web.JPEGQuality)
-	b.SetVNCBitrate(cfg.VNC.Bitrate)
+	bridgeSession := bridge.NewBridge(machines, cfg.HotkeyMod, 0, 0, 0)
+	bridgeSession.SetDefaultTargets(cfg.VNC.DefaultTarget, cfg.RDP.DefaultTarget)
+	go netstats.Run(ctx, bridgeSession.RemoteControlActive)
+	bridgeSession.SetRDPBitrate(cfg.RDP.Bitrate)
+	bridgeSession.SetWebBitrate(cfg.Web.Bitrate)
+	bridgeSession.SetWebJPEGQuality(cfg.Web.JPEGQuality)
+	bridgeSession.SetVNCBitrate(cfg.VNC.Bitrate)
 
-	var gsSrv *gamestream.Server
+	// Each enabled protocol shares target ownership through the same bridge.
+	var gameStreamServer *gamestream.Server
+	var webPairing *gamestream.WebPairing
 	if cfg.GameStream.Addr != "" {
-		gsCfg, err := gamestreamConfig(cfg, opts.gamestreamPair)
+		gameStreamConfig, err := gamestreamConfig(cfg, opts.gamestreamPair)
 		if err != nil {
 			log.Fatalf("GameStream config: %v", err)
 		}
-		gsCfg.SupportsHEVC = b.SupportsGameStreamHEVC
-		gsCfg.Supports444 = b.SupportsGameStream444
-		gsCfg.SupportsAV1 = b.SupportsGameStreamAV1
-		gsCfg.OnVideoRestart = b.RestartGameStreamVideo
-		gsCfg.OnVideoKeyframe = b.RequestGameStreamKeyframe
-		gsCfg.OnVideoRestartAllowed = b.GameStreamCanRestartForKeyframe
-		gsCfg.OnVideoPlaceholderAllowed = b.GameStreamCanEncodePlaceholder
-		gsCfg.OnStreamStart, gsCfg.OnStreamStop, gsCfg.HID = b.StartGameStream, b.StopGameStream, b
-		gs, err := gamestream.NewServer(gsCfg)
+		gameStreamConfig.SupportsHEVC = bridgeSession.SupportsGameStreamHEVC
+		gameStreamConfig.CurrentTarget = bridgeSession.CurrentTarget
+		if !opts.gamestreamPair && (cfg.Web.HTTP != "" || cfg.Web.HTTPS != "") {
+			webPairing = &gamestream.WebPairing{}
+			gameStreamConfig.RequestPIN = webPairing.RequestPIN
+		}
+		gameStreamConfig.Supports444 = bridgeSession.SupportsGameStream444
+		gameStreamConfig.SupportsAV1 = bridgeSession.SupportsGameStreamAV1
+		gameStreamConfig.OnVideoRestart = bridgeSession.RestartGameStreamVideo
+		gameStreamConfig.OnVideoKeyframe = bridgeSession.RequestGameStreamKeyframe
+		gameStreamConfig.OnVideoRestartAllowed = bridgeSession.GameStreamCanRestartForKeyframe
+		gameStreamConfig.OnVideoPlaceholderAllowed = bridgeSession.GameStreamCanEncodePlaceholder
+		gameStreamConfig.SourceRateUncontrolled = bridgeSession.GameStreamSourceRateUncontrolled
+		gameStreamConfig.InputCapabilities = bridgeSession.GameStreamInputCapabilities
+		gameStreamConfig.OnStreamStart, gameStreamConfig.OnStreamStop, gameStreamConfig.HID = bridgeSession.StartGameStream, bridgeSession.StopGameStream, bridgeSession
+		newGameStreamServer, err := gamestream.NewServer(gameStreamConfig)
 		if err != nil {
 			log.Fatalf("GameStream: %v", err)
 		}
-		defer gs.Close()
-		gsSrv = gs
-		b.SetGameStream(gs, gs)
-		log.Printf("AnyKVM: experimental GameStream H.264/HEVC/AV1/Opus server on %s (HTTPS %s)", gsCfg.HTTPAddr, gsCfg.HTTPSAddr)
-		log.Printf("AnyKVM: GameStream identity: %s; new pairings enabled: %t", gsCfg.StateFile, opts.gamestreamPair)
+		defer newGameStreamServer.Close()
+		gameStreamServer = newGameStreamServer
+		bridgeSession.SetGameStream(newGameStreamServer, newGameStreamServer)
+		log.Printf("AnyKVM: experimental GameStream H.264/HEVC/AV1/Opus server on %s (HTTPS %s)", gameStreamConfig.HTTPAddr, gameStreamConfig.HTTPSAddr)
+		log.Printf("AnyKVM: GameStream identity: %s; new pairings enabled: %t", gameStreamConfig.StateFile, gameStreamConfig.RequestPIN != nil)
 	}
 
-	m := machines[0]
-	srvW, srvH := m.FallbackW, m.FallbackH
-	if srvW <= 0 {
-		srvW = defaultWidth
+	vncTarget := 0
+	if cfg.VNC.DefaultTarget > 0 {
+		vncTarget = cfg.VNC.DefaultTarget - 1
 	}
-	if srvH <= 0 {
-		srvH = defaultHeight
+	m := machines[vncTarget]
+	vncWidth, vncHeight := m.FallbackW, m.FallbackH
+	if vncWidth <= 0 {
+		vncWidth = defaultWidth
+	}
+	if vncHeight <= 0 {
+		vncHeight = defaultHeight
 	}
 
-	var hidDev vnc.HIDSender = b
+	var inputDevice vnc.HIDSender = bridgeSession
 
-	var vncSrv *vnc.Server
+	var vncServer *vnc.Server
 	if cfg.VNC.Addr != "" {
-		vncSrv = vnc.NewServer(vnc.Config{
+		vncServer = vnc.NewServer(vnc.Config{
+			AllowedSubnets:       cfg.VNC.AllowedSubnets,
 			Codecs:               &cfg.VNC.Codecs,
 			Addr:                 cfg.VNC.Addr,
-			Width:                srvW,
-			Height:               srvH,
+			Width:                vncWidth,
+			Height:               vncHeight,
 			FPS:                  m.FPS,
-			Name:                 "AnyKVM",
+			Name:                 cfg.serviceName(),
 			Password:             cfg.VNC.Password,
 			TLSCertFile:          cfg.TLSCert,
 			TLSKeyFile:           cfg.TLSKey,
@@ -166,148 +189,194 @@ func runConfiguredApplication(opts *serverOptions, configPath string, cfg Config
 			PixelTol:             cfg.VNC.PixelTol,
 			JPEGQuality:          cfg.VNC.JPEGQuality,
 			ForceContinuous:      cfg.VNC.ForceCont,
-			CursorCapture:        b.NewCursorCapture(capture.NewCursorCapture()),
-			OnClientConnecting:   b.ClaimVNC,
-			OnClientConnected:    b.OnClientConnected,
-			OnClientDisconnected: b.OnClientDisconnected,
-			OnPixelNeedChanged:   b.SetPixelNeed,
-			OnVideoH264Changed:   b.SetVideoWantsH264,
+			CursorCapture:        bridgeSession.NewCursorCapture(localCursorCapture()),
+			OnClientConnecting:   bridgeSession.ClaimVNC,
+			OnClientConnected:    bridgeSession.OnClientConnected,
+			OnClientDisconnected: bridgeSession.OnClientDisconnected,
+			OnPixelNeedChanged:   bridgeSession.SetPixelNeed,
+			OnVideoH264Changed:   bridgeSession.SetVideoWantsH264,
 			MouseMode:            m.MouseMode,
-			HID:                  hidDev,
+			HID:                  inputDevice,
 		})
-		b.SetVNC(vncSrv)
+		bridgeSession.SetVNC(vncServer)
 	}
 
-	var wsSrv *wsmedia.Server
-	var rdpSrv *rdp.Server
+	var webServer *wsmedia.Server
+	var rdpServer *rdp.Server
 	if cfg.RDP.Addr != "" {
 		cert, err := tls.LoadX509KeyPair(cfg.TLSCert, cfg.TLSKey)
 		if err != nil {
 			log.Fatalf("RDP TLS certificate: %v", err)
 		}
 		allowedCodecs := cfg.RDP.Codecs.options(cfg.YUV444)
-		rdpSrv, err = rdp.NewServer(rdp.Config{
-			DriveRedirection: cfg.RDP.Drive,
-			Addr:             cfg.RDP.Addr, Username: cfg.RDP.Username, Password: cfg.RDP.Password,
-			TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}},
-			Bitrate:   cfg.RDP.Bitrate, AllowedCodecs: &allowedCodecs, HID: b,
+		rdpServer, err = rdp.NewServer(rdp.Config{
+			Name:                       cfg.serviceName(),
+			AllowedSubnets:             cfg.RDP.AllowedSubnets,
+			DriveRedirection:           cfg.RDP.Drive,
+			Addr:                       cfg.RDP.Addr,
+			Username:                   cfg.RDP.Username,
+			Password:                   cfg.RDP.Password,
+			TLSConfig:                  &tls.Config{Certificates: []tls.Certificate{cert}},
+			Bitrate:                    cfg.RDP.Bitrate,
+			AllowedCodecs:              &allowedCodecs,
+			HID:                        bridgeSession,
 			DisableClipboard:           !cfg.RDP.Clipboard,
+			Clipboard:                  localClipboard(),
 			ClipboardOptions:           &cfg.RDP.ClipboardOptions,
-			DisableAutoShortcutMapping: !cfg.RDP.AutoShortcutMapping,
+			DisableAutoShortcutMapping: !cfg.AutoShortcutMapping,
+			ForceUnicodeScancodes:      cfg.RDP.ForceUnicodeScancodes,
+			DisableUDP:                 !cfg.RDP.UDP,
 			ProgressiveQuantization:    cfg.RDP.ProgressiveQuantization,
 			ProgressiveRefinement:      cfg.RDP.progressiveRefinement(),
-			CursorCapture:              b.NewCursorCapture(capture.NewCursorCapture()),
-			OnSessionStartResult:       b.TryStartRDPWithDesktop, OnDisconnected: b.OnClientDisconnected,
-			GraphicsPassthrough: b.RDPGraphicsPassthrough,
-			OnCodecFallback:     b.FallbackRDPCodec,
-			OnDesktopResize:     b.ResizeRDPDesktopWithOptions,
-			OnKeyframe:          b.RequestRDPKeyframe,
+			CursorCapture:              bridgeSession.NewCursorCapture(localCursorCapture()),
+			OnSessionStartResult:       bridgeSession.TryStartRDPWithDesktop,
+			OnDisconnected:             bridgeSession.OnClientDisconnected,
+			GraphicsPassthrough:        bridgeSession.RDPGraphicsPassthrough,
+			AudioPassthrough:           bridgeSession.RDPAudioPassthrough,
+			OnCodecFallback:            bridgeSession.FallbackRDPCodec,
+			OnDesktopResize:            bridgeSession.ResizeRDPDesktopWithOptions,
+			OnVideoEncoding:            bridgeSession.ApplyRDPVideoEncoding,
+			OnKeyframe:                 bridgeSession.RequestRDPKeyframe,
 		})
 		if err != nil {
 			log.Fatalf("RDP config: %v", err)
 		}
-		b.SetRDP(rdpSrv)
+		bridgeSession.SetRDP(rdpServer)
 	}
 	if cfg.Web.HTTP != "" || cfg.Web.HTTPS != "" {
-		wsSrv = wsmedia.NewServer(wsmedia.Config{
-			User:          cfg.Web.Username,
-			Password:      cfg.Web.Password,
-			AdminPassword: cfg.AdminPassword,
+		webServer = wsmedia.NewServer(wsmedia.Config{
+			AllowedSubnets: cfg.Web.AllowedSubnets,
+			User:           cfg.Web.Username,
+			Password:       cfg.Web.Password,
+			AdminPassword:  cfg.AdminPassword,
+			PairingHandler: webPairingHandler(webPairing),
+			// Apply supported live settings and report the remaining restart reasons.
 			AdminHandler: newWebConfigHandler(configPath, persistedCfg, func(previous, next Config) configSaveResult {
 				result := configSaveResult{RestartReasons: restartReasons(previous, next)}
 				result.Applied = append(result.Applied, applyLocalEncoding(previous, next)...)
+				if previous.VNC.DefaultTarget != next.VNC.DefaultTarget || previous.RDP.DefaultTarget != next.RDP.DefaultTarget {
+					bridgeSession.SetDefaultTargets(next.VNC.DefaultTarget, next.RDP.DefaultTarget)
+					result.Applied = append(result.Applied, "Default targets (new connections)")
+				}
 				if previous.ReuseVirtualDisplay != next.ReuseVirtualDisplay {
 					capture.SetVirtualDisplayReuse(next.ReuseVirtualDisplay)
 					result.Applied = append(result.Applied, "Virtual display reuse")
 				}
-				if previous.ReduceTransparency != next.ReduceTransparency {
-					capture.SetReduceTransparency(next.ReduceTransparency)
-					result.Applied = append(result.Applied, "Screen transparency")
+				if previous.DisableClearType != next.DisableClearType || previous.ReduceVisualEffects != next.ReduceVisualEffects {
+					capture.SetWindowsDesktopEffects(next.DisableClearType, next.ReduceVisualEffects)
+					capture.SetReduceTransparency(next.ReduceVisualEffects)
+					result.Applied = append(result.Applied, "Visual effects (Windows: new connections)")
 				}
 				if previous.Web.Username != next.Web.Username || previous.Web.Password != next.Web.Password || previous.AdminPassword != next.AdminPassword {
-					wsSrv.UpdateAccess(next.Web.Username, next.Web.Password, next.AdminPassword)
+					webServer.UpdateAccess(next.Web.Username, next.Web.Password, next.AdminPassword)
 					result.Applied = append(result.Applied, "Web authentication")
 					result.SettingsAuthenticationChanged = previous.AdminPassword != next.AdminPassword
 				}
+				if !slices.Equal(previous.Web.AllowedSubnets, next.Web.AllowedSubnets) {
+					// Configuration validation has already checked every CIDR.
+					if err := webServer.UpdateAllowedSubnets(next.Web.AllowedSubnets); err != nil {
+						log.Printf("Web network policy: %v", err)
+					} else {
+						result.Applied = append(result.Applied, "Web allowed subnets")
+					}
+				}
+				if vncServer != nil && !slices.Equal(previous.VNC.AllowedSubnets, next.VNC.AllowedSubnets) {
+					if err := vncServer.UpdateAllowedSubnets(next.VNC.AllowedSubnets); err != nil {
+						log.Printf("VNC network policy: %v", err)
+					} else {
+						result.Applied = append(result.Applied, "VNC allowed subnets")
+					}
+				}
+				if rdpServer != nil && !slices.Equal(previous.RDP.AllowedSubnets, next.RDP.AllowedSubnets) {
+					if err := rdpServer.UpdateAllowedSubnets(next.RDP.AllowedSubnets); err != nil {
+						log.Printf("RDP network policy: %v", err)
+					} else {
+						result.Applied = append(result.Applied, "RDP allowed subnets")
+					}
+				}
 				if previous.Web.Bitrate != next.Web.Bitrate {
-					b.SetWebBitrate(next.Web.Bitrate)
+					bridgeSession.SetWebBitrate(next.Web.Bitrate)
 					result.Applied = append(result.Applied, "Web video bitrate (new connections)")
 				}
 				if previous.Web.JPEGQuality != next.Web.JPEGQuality {
-					b.SetWebJPEGQuality(next.Web.JPEGQuality)
+					bridgeSession.SetWebJPEGQuality(next.Web.JPEGQuality)
 					result.Applied = append(result.Applied, "Web JPEG quality (new connections)")
 				}
 				if previous.Web.BufferFrames != next.Web.BufferFrames {
-					wsSrv.UpdateVideoBufferFrames(next.Web.BufferFrames)
+					webServer.UpdateVideoBufferFrames(next.Web.BufferFrames)
 					result.Applied = append(result.Applied, "Web video buffer (new connections)")
 				}
 				if previous.Web.Codecs != next.Web.Codecs {
-					wsSrv.UpdateVideoCodecs(next.Web.Codecs.H264, next.Web.Codecs.HEVC, next.Web.Codecs.AV1)
+					webServer.UpdateVideoCodecs(next.Web.Codecs.H264, next.Web.Codecs.HEVC, next.Web.Codecs.AV1)
 					result.Applied = append(result.Applied, "Web codecs (new connections)")
 				}
 				if previous.VNC.Bitrate != next.VNC.Bitrate {
-					b.SetVNCBitrate(next.VNC.Bitrate)
+					bridgeSession.SetVNCBitrate(next.VNC.Bitrate)
 					result.Applied = append(result.Applied, "VNC video bitrate (new connections)")
 				}
-				if vncSrv != nil && (previous.VNC.Codecs != next.VNC.Codecs || previous.VNC.PixelTol != next.VNC.PixelTol || previous.VNC.JPEGQuality != next.VNC.JPEGQuality || previous.VNC.ForceCont != next.VNC.ForceCont) {
-					vncSrv.UpdateEncoding(next.VNC.PixelTol, next.VNC.JPEGQuality, next.VNC.ForceCont)
-					vncSrv.UpdateCodecs(next.VNC.Codecs)
+				if vncServer != nil && (previous.VNC.Codecs != next.VNC.Codecs || previous.VNC.PixelTol != next.VNC.PixelTol || previous.VNC.JPEGQuality != next.VNC.JPEGQuality || previous.VNC.ForceCont != next.VNC.ForceCont) {
+					vncServer.UpdateEncoding(next.VNC.PixelTol, next.VNC.JPEGQuality, next.VNC.ForceCont)
+					vncServer.UpdateCodecs(next.VNC.Codecs)
 					result.Applied = append(result.Applied, "VNC encoding (new connections)")
 				}
-				if rdpSrv != nil && (previous.RDP.Username != next.RDP.Username || previous.RDP.Password != next.RDP.Password || previous.RDP.Codecs != next.RDP.Codecs || previous.YUV444 != next.YUV444 || previous.RDP.Bitrate != next.RDP.Bitrate || previous.RDP.ProgressiveQuantization != next.RDP.ProgressiveQuantization || previous.RDP.RemoteFXProfile != next.RDP.RemoteFXProfile) {
+				if rdpServer != nil && (previous.RDP.ForceUnicodeScancodes != next.RDP.ForceUnicodeScancodes || previous.RDP.Username != next.RDP.Username || previous.RDP.Password != next.RDP.Password || previous.RDP.Codecs != next.RDP.Codecs || previous.YUV444 != next.YUV444 || previous.RDP.Bitrate != next.RDP.Bitrate || previous.RDP.ProgressiveQuantization != next.RDP.ProgressiveQuantization || previous.RDP.RemoteFXProfile != next.RDP.RemoteFXProfile) {
 					allowedCodecs := next.RDP.Codecs.options(next.YUV444)
-					rdpSrv.UpdateRuntime(rdp.RuntimeConfig{Username: next.RDP.Username, Password: next.RDP.Password, AllowedCodecs: &allowedCodecs, Bitrate: next.RDP.Bitrate, ProgressiveQuantization: next.RDP.ProgressiveQuantization, ProgressiveRefinement: next.RDP.progressiveRefinement()})
-					b.SetRDPBitrate(next.RDP.Bitrate)
+					rdpServer.UpdateRuntime(rdp.RuntimeConfig{
+						ForceUnicodeScancodes:   next.RDP.ForceUnicodeScancodes,
+						Username:                next.RDP.Username,
+						Password:                next.RDP.Password,
+						AllowedCodecs:           &allowedCodecs,
+						Bitrate:                 next.RDP.Bitrate,
+						ProgressiveQuantization: next.RDP.ProgressiveQuantization,
+						ProgressiveRefinement:   next.RDP.progressiveRefinement(),
+					})
+					bridgeSession.SetRDPBitrate(next.RDP.Bitrate)
 					result.Applied = append(result.Applied, "RDP settings (new connections)")
 				}
-				if !reflect.DeepEqual(previous.Targets, next.Targets) && gsSrv == nil {
-					replacement := buildMachines(next)
-					if err := b.ReplaceMachines(replacement); err != nil {
-						result.RestartReasons = append(result.RestartReasons, "Target configuration")
-					} else {
-						machines = replacement // shutdown cleanup must close replacement HID devices.
-						coverPlatforms := targetCoverPlatforms(next)
-						targets := make([]wsmedia.Target, 0, len(replacement))
-						for i, machine := range replacement {
-							platform := ""
-							if i < len(coverPlatforms) {
-								platform = coverPlatforms[i]
-							}
-							targets = append(targets, wsmedia.Target{Name: machine.Name, Platform: platform})
-						}
-						wsSrv.UpdateTargets(targets)
-						result.RestartReasons = withoutRestartReason(result.RestartReasons, "Target configuration")
-						result.Applied = append(result.Applied, "Targets (current clients disconnected)")
+				applyTargetSettings(bridgeSession, &appliedTargets, next, &result)
+				platforms := targetCoverPlatforms(next)
+				targets := make([]wsmedia.Target, len(next.Targets))
+				for i, target := range next.Targets {
+					targets[i] = wsmedia.Target{Name: target.Name, Platform: platforms[i]}
+				}
+				webServer.UpdateTargets(targets)
+				if gameStreamServer != nil {
+					names, audio := gameStreamTargets(next)
+					if err := gameStreamServer.UpdateTargets(names, platforms, audio); err != nil {
+						log.Printf("GameStream Target update: %v", err)
 					}
 				}
 				result.RestartRequired = len(result.RestartReasons) != 0
 				return result
 			}),
-			Targets:                  webTargets,
-			TargetCover:              gamestream.WebTargetCoverPNG,
-			SettingsEnabled:          true,
-			OnTargetSelected:         b.StartWeb,
-			HTTPAddr:                 cfg.Web.HTTP,
-			HTTPSAddr:                cfg.Web.HTTPS,
-			HTTPVideoBufferFrames:    cfg.Web.BufferFrames,
-			HTTPSVideoBufferFrames:   cfg.Web.BufferFrames,
-			Name:                     "AnyKVM",
-			TLSCertFile:              cfg.TLSCert,
-			TLSKeyFile:               cfg.TLSKey,
-			OnClientConnected:        b.OnClientConnected,
-			OnClientDisconnected:     b.OnClientDisconnected,
-			HID:                      hidDev,
-			MouseMode:                b.MouseMode,
-			DisableHEVC:              !cfg.Web.Codecs.HEVC,
-			DisableH264:              !cfg.Web.Codecs.H264,
-			EnableAV1:                cfg.Web.Codecs.AV1,
-			OnVideoCodecsChanged:     b.SetVideoCodecs,
-			OnVideoKeyframeRequested: b.RequestVideoKeyframe,
-			BrowserMedia:             b,
+			Targets:                    webTargets,
+			CurrentTarget:              bridgeSession.CurrentTarget,
+			TargetCover:                gamestream.WebTargetCoverPNG,
+			SettingsEnabled:            true,
+			OnTargetSelected:           bridgeSession.StartWeb,
+			HTTPAddr:                   cfg.Web.HTTP,
+			HTTPSAddr:                  cfg.Web.HTTPS,
+			HTTPVideoBufferFrames:      cfg.Web.BufferFrames,
+			HTTPSVideoBufferFrames:     cfg.Web.BufferFrames,
+			Name:                       cfg.serviceName(),
+			TLSCertFile:                cfg.TLSCert,
+			TLSKeyFile:                 cfg.TLSKey,
+			OnClientConnected:          bridgeSession.OnClientConnected,
+			OnClientDisconnected:       bridgeSession.OnClientDisconnected,
+			HID:                        inputDevice,
+			MouseMode:                  bridgeSession.MouseMode,
+			DisableAutoShortcutMapping: !cfg.AutoShortcutMapping,
+			DisableHEVC:                !cfg.Web.Codecs.HEVC,
+			DisableH264:                !cfg.Web.Codecs.H264,
+			EnableAV1:                  cfg.Web.Codecs.AV1,
+			OnVideoCodecsChanged:       bridgeSession.SetVideoCodecs,
+			OnWebVideoCodecsChanged:    bridgeSession.SetWebVideoCodecs,
+			OnVideoKeyframeRequested:   bridgeSession.RequestVideoKeyframe,
+			BrowserMedia:               bridgeSession,
 		})
-		b.SetWS(wsSrv, wsSrv)
+		bridgeSession.SetWS(webServer, webServer)
 
-		if err := wsSrv.Start(); err != nil {
+		if err := webServer.Start(); err != nil {
 			log.Printf("AnyKVM: WebSocket server start error: %v", err)
 		} else {
 			if cfg.Web.HTTP != "" {
@@ -334,48 +403,44 @@ func runConfiguredApplication(opts *serverOptions, configPath string, cfg Config
 		log.Printf("AnyKVM: audio disabled (enable with per-target audio.source)")
 	}
 
-	if err := b.Start(); err != nil {
+	if err := bridgeSession.Start(); err != nil {
 		log.Fatalf("start error: %v", err)
 	}
-	defer b.Stop() // Also restores an owned desktop on an early normal return.
-	if gsSrv != nil {
-		if err := gsSrv.Start(); err != nil {
+	defer bridgeSession.Stop() // Also restores an owned desktop on an early normal return.
+	if gameStreamServer != nil {
+		if err := gameStreamServer.Start(); err != nil {
 			log.Fatalf("GameStream start: %v", err)
 		}
 	}
-	if rdpSrv != nil {
-		if err := rdpSrv.Start(); err != nil {
+	if rdpServer != nil {
+		if err := rdpServer.Start(); err != nil {
 			log.Fatalf("RDP start: %v", err)
 		}
 	}
 
-	defer func() {
-		for _, ms := range machines {
-			if ms.HID != nil {
-				if c, ok := ms.HID.(interface{ Close() error }); ok {
-					c.Close()
-				}
-			}
-		}
-	}()
-
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
-	defer signal.Stop(sigCh)
+	// Service, desktop, signal and viewer exits converge on one shutdown path.
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(signals)
 	stopViewer := make(chan struct{})
 	viewerStopped := make(chan struct{})
 	go func() {
 		select {
-		case <-sigCh:
+		case <-signals:
 		case <-opts.serviceStop:
+		case <-opts.desktopStop:
 		case <-stopViewer:
 		}
 		close(viewerStopped)
 	}()
 	if cfg.Viewer && viewer.Available {
-		if err := viewer.Run(b, machines[0].MouseMode, viewerStopped); errors.Is(err, viewer.ErrTakenOver) {
+		if err := viewer.Run(bridgeSession, machines[0].MouseMode, viewerStopped); errors.Is(err, viewer.ErrTakenOver) {
 			logging.Info("AnyKVM: remote client took over; continuing headless")
-			runApplicationMain(Config{}, func() { <-viewerStopped })
+			if opts.desktopStop != nil {
+				runDesktopApplicationMain(Config{}, func() { <-viewerStopped })
+			} else {
+				runApplicationMain(Config{}, func() { <-viewerStopped })
+			}
 		} else if err != nil {
 			log.Printf("AnyKVM: viewer: %v", err)
 		}
@@ -390,14 +455,14 @@ func runConfiguredApplication(opts *serverOptions, configPath string, cfg Config
 	log.Println("AnyKVM: shutting down...")
 	stopWatch := logging.WatchStall("application shutdown", 5*time.Second)
 	defer stopWatch()
-	if rdpSrv != nil {
-		rdpSrv.Close()
+	if rdpServer != nil {
+		rdpServer.Close()
 	}
-	if gsSrv != nil {
-		gsSrv.Close()
+	if gameStreamServer != nil {
+		gameStreamServer.Close()
 	}
-	if wsSrv != nil {
-		wsSrv.Close()
+	if webServer != nil {
+		webServer.Close()
 	}
-	b.Stop()
+	bridgeSession.Stop()
 }

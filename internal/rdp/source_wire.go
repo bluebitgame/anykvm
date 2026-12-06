@@ -8,9 +8,14 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"anykvm/internal/audiodec"
 	"anykvm/internal/capture"
+	"anykvm/internal/gpuconv"
+	"anykvm/internal/hid"
+	"anykvm/internal/logging"
 	"anykvm/internal/tlsconfig"
 	"anykvm/internal/videodec"
 )
@@ -28,8 +33,14 @@ func (f *sourceFragments) append(total int, first, last bool, p []byte) ([]byte,
 		if f.total != 0 {
 			return nil, errProtocol
 		}
+		if last {
+			if len(p) != total {
+				return nil, errProtocol
+			}
+			return p, nil // Socket packets own their immutable storage.
+		}
 		f.total = total
-		f.data = f.data[:0]
+		f.data = make([]byte, 0, total)
 	}
 	if f.total != total || len(p) > total-len(f.data) {
 		return nil, errProtocol
@@ -41,62 +52,130 @@ func (f *sourceFragments) append(total int, first, last bool, p []byte) ([]byte,
 	if len(f.data) != total {
 		return nil, errProtocol
 	}
-	f.total = 0
-	return f.data, nil
+	data := f.data
+	f.total, f.data = 0, nil // Completed messages can outlive subsequent fragments.
+	return data, nil
 }
 
 type sourceSurface struct {
-	w, h    int
-	pixels  []byte
-	decoder videodec.Decoder
+	progressive     *sourceProgressive
+	hevc            *sourceHEVCStream
+	avcHistory      [][]byte
+	avcHistoryBytes int
+	avcSPS, avcPPS  []byte
+	avcInfo         videodec.H264Info
+	avcDirect       bool
+	w, h            int
+	pixels          []byte
+	decoder         videodec.Decoder
 }
 type sourceSession struct {
-	conn                             net.Conn
-	opts                             SourceOptions
-	timeout                          time.Duration
-	writeMu, mu, inputMu             sync.Mutex
-	done, finished, ready            chan struct{}
-	once, readyOnce                  sync.Once
-	err                              error
-	startupPhase                     string // Written only by the source reader after handshake.
-	frames                           chan *capture.Frame
-	audio                            chan *capture.AudioFrame
-	epoch                            uint64
-	decoder                          videodec.Decoder
-	graphicsOptions                  *capture.RDPGFXOptions
-	graphicsVersion, graphicsFlags   uint32
-	streamID                         uint64
-	graphicsPending                  []byte
-	user, channel, dvc, audioChannel uint16
-	share                            uint32
-	width, height                    int
-	vc                               map[uint16]*sourceFragments
-	dynamic                          sourceFragments
-	displayFragments                 sourceFragments
-	displayMu                        sync.Mutex
-	displayChannelID                 uint32
-	displayOpen, displayReady        bool
-	displayRequest                   capture.RDPDesktopRequest
-	gfxChannelID                     uint32
-	dvcVersion                       uint16
-	lite                             rdp8LiteDecoder
-	zgfx                             zgfxDecoder
-	surfaces                         map[uint16]*sourceSurface
-	mapped                           uint16
-	mappedOK                         bool
-	originX, originY                 int
-	frameID, decodedFrames           uint32
-	dirty                            bool
-	inFrame                          bool
-	keys                             [256]bool
-	buttons                          [4]bool
-	mouseX, mouseY                   int
-	audioFormat                      int
-	audioFormats                     bool
-	wavePending                      []byte
-	waveStamp                        uint16
-	waveBlock                        byte
-	waveSize                         int
+	gpuMu                                       sync.Mutex
+	gpuDesired, gpuTried, gpuPresented          bool
+	gpu                                         gpuconv.RemoteFXComposer
+	gpuDecode                                   sourceFXTileDecoder
+	gpuSequence                                 uint64
+	clear                                       *sourceClearDecoder
+	codecUpdates                                [19]uint64
+	gamepadExtension                            sourceExtension
+	cursorExtension                             sourceExtension
+	usbGamepad                                  sourceUSBGamepad // Source graphics worker only.
+	videoExtension                              sourceExtension
+	inputExtension                              sourceExtension
+	extendedFeedback                            func(hid.ExtendedInput)
+	videoDesired                                *capture.VideoEncodingPolicy
+	cursorDesired                               bool
+	cursor                                      *sourceCursor
+	remoteFXFrame                               bool
+	gamepadFeedback                             func(hid.GamepadVibration) bool
+	gamepadGFXKnown                             bool // DVC reader owns graphics channel registration.
+	gameStreamInput                             bool
+	webRemoteFX                                 bool
+	gameStreamHEVC, gameStream444               bool
+	hevcAwaitConfirm, hevcPublished             bool
+	hevcFrame                                   *capture.Frame
+	avcCodecLocked                              bool
+	avcContinuous, avcAwaitConfirm, avcFallback bool
+	gameStreamAVC                               bool
+	avcFrame                                    []byte
+	avcFrameBlocked, avcWasPublished            bool
+	avcMode                                     string
+	graphicsQueue                               *sourcePacketQueue
+	conn                                        net.Conn
+	opts                                        SourceOptions
+	timeout                                     time.Duration
+	handshakeDeadline                           time.Time
+	writeMu, mu, inputMu                        sync.Mutex
+	done, finished, ready                       chan struct{}
+	once, readyOnce                             sync.Once
+	err                                         error
+	startupPhase                                string // Guarded by mu after handshake.
+	frames                                      chan *capture.Frame
+	audioRelay                                  capture.RDPAudioSession
+	audio                                       chan *sourceAudioBlock
+	epoch                                       uint64
+	decoder                                     videodec.Decoder
+	graphicsOptions                             *capture.RDPGFXOptions
+	pointerRelayStarted                         bool
+	avcUnavailable                              bool
+	graphicsVersion, graphicsFlags              uint32
+	streamID                                    uint64
+	graphicsPending                             []byte
+	graphicsParts                               [][]byte
+	graphicsBytes                               int
+	graphicsStats                               sourceGraphicsStats
+	user, channel, dvc, audioChannel            uint16
+	deviceChannel, deviceMinor                  uint16
+	share                                       uint32
+	width, height                               int
+	audioFragments                              sourceFragments
+	vc                                          map[uint16]*sourceFragments
+	dynamic                                     sourceFragments
+	displayFragments                            sourceFragments
+	displayMu                                   sync.Mutex
+	displayChannelID                            uint32
+	displayOpen, displayReady                   bool
+	displayRequest                              capture.RDPDesktopRequest
+	gfxChannelID                                uint32
+	dvcVersion                                  uint16
+	lite                                        rdp8LiteDecoder
+	zgfx                                        zgfxDecoder
+	surfaces                                    map[uint16]*sourceSurface
+	progressiveBytes                            int
+	progressiveDiff                             bool // Stream parameters survive encoding-context deletion.
+	graphicsCacheBytes                          int
+	graphicsCache                               map[uint16]sourceCacheEntry
+	mapped                                      uint16
+	mappedOK                                    bool
+	originX, originY                            int
+	frameID, decodedFrames                      uint32
+	dirty                                       bool
+	inFrame                                     bool
+	keys                                        [256]bool
+	buttons                                     [6]bool
+	pointerFeatures                             uint16 // protected by inputMu
+	mouseX, mouseY                              int
+	mouseAbsoluteAnchor                         bool // inputMu guards pointer bookkeeping.
+	mouseRelativeWire                           bool
+	relativeMouse                               atomic.Bool
+	audioPacketReceived, lastWaveReceived       time.Time
+	lastWaveStamp                               uint16
+	waveSourceTime, lastWaveSourceTime          uint32
+	waveHasSourceClock, sourceClockSeen         bool
+	waveDiscontinuity                           bool
+	audioDiscontinuities                        uint64
+	pcmQueuedNS                                 atomic.Int64
+	pcmReceivedNS, pcmDroppedNS                 atomic.Int64
+	audioFormat                                 int
+	audioRate                                   int
+	audioOffers                                 []sourceSoundFormat
+	audioDecoder                                audiodec.Decoder
+	waveFormat                                  uint16
+	firstWave, firstWave2, firstPCM             bool
+	wavePending                                 []byte
+	waveStamp                                   uint16
+	waveBlock                                   byte
+	waveSize                                    int
 }
 
 func (s *sourceSession) failure() error {
@@ -108,7 +187,20 @@ func (s *sourceSession) failure() error {
 	return capture.ErrStreamStopped
 }
 func (s *sourceSession) stop(e error) {
-	s.once.Do(func() { s.mu.Lock(); s.err = e; s.mu.Unlock(); close(s.done); s.conn.Close() })
+	s.once.Do(func() {
+		s.mu.Lock()
+		s.err = e
+		s.mu.Unlock()
+		close(s.done)
+		s.conn.Close()
+		s.gamepadExtension.close()
+		s.cursorExtension.close()
+		s.videoExtension.close()
+		s.inputExtension.close()
+		if s.audioRelay != nil {
+			s.audioRelay.Close()
+		}
+	})
 }
 func (s *sourceSession) write(p []byte) error {
 	s.writeMu.Lock()
@@ -149,8 +241,14 @@ func (s *sourceSession) readSlow() ([]byte, error) {
 func sourceRetryTLS12(conn net.Conn, err error) bool {
 	secure, ok := conn.(*tls.Conn)
 	var remote *net.OpError
-	if !ok || secure.ConnectionState().Version != tls.VersionTLS13 ||
-		!errors.Is(err, errSourceNTLMChallenge) || !errors.As(err, &remote) || remote.Op != "remote error" {
+	if !ok || secure.ConnectionState().Version != tls.VersionTLS13 {
+		return false
+	}
+	var timeout net.Error
+	if errors.Is(err, errSourcePublicKeyBinding) && errors.As(err, &timeout) && timeout.Timeout() {
+		return true
+	}
+	if !errors.Is(err, errSourceNTLMChallenge) || !errors.As(err, &remote) || remote.Op != "remote error" {
 		return false
 	}
 	// crypto/tls keeps the record-alert type private. Check its public message
@@ -211,7 +309,7 @@ func (s *sourceSession) handshake(address, password string, w, h int, maxTLS uin
 		return errProtocol
 	}
 	s.user = be.Uint16(p[5:]) + 1001
-	for _, ch := range []uint16{s.user, s.channel, s.dvc, s.audioChannel} {
+	for _, ch := range []uint16{s.user, s.channel, s.dvc, s.audioChannel, s.deviceChannel} {
 		if ch == 0 {
 			continue
 		}
@@ -226,12 +324,13 @@ func (s *sourceSession) handshake(address, password string, w, h int, maxTLS uin
 			return errProtocol
 		}
 	}
-	s.startupPhase = "licensing or Demand Active after Client Info"
+	s.setStartupPhase("licensing or Demand Active after Client Info")
+	logging.Debugf("rdp: source stream=%d rdpsnd joined channel=%d", s.streamID, s.audioChannel)
 	return s.sendMCS(s.channel, sourceInfo(s.opts.Username, s.opts.Domain, password))
 }
 func sourceConnect(w, h int, selected uint32, extendedClientData bool, desktops ...capture.RDPDesktopRequest) []byte {
 	core := make([]byte, 230)
-	le.PutUint32(core, 0x80004)
+	le.PutUint32(core, relativeMouseVersion)
 	le.PutUint16(core[4:], uint16(w))
 	le.PutUint16(core[6:], uint16(h))
 	le.PutUint16(core[8:], 0xca01)
@@ -267,7 +366,7 @@ func sourceConnect(w, h int, selected uint32, extendedClientData bool, desktops 
 			monitor = join(u32(0), u32(20), u32(1), m[20:40])
 		}
 	}
-	channels := join(u32(2), []byte("drdynvc\x00"), u32(0xc0000000), []byte("rdpsnd\x00\x00"), u32(0xc0000000))
+	channels := join(u32(3), []byte("drdynvc\x00"), u32(0xc4000000), []byte("rdpsnd\x00\x00"), u32(0xc8000000), []byte("rdpdr\x00\x00\x00"), u32(0x80800000))
 	blocks := join(capability(0xc001, core), capability(0xc002, make([]byte, 8)), capability(0xc003, channels))
 	if extendedClientData && len(monitor) == 32 {
 		// CS_MONITOR_EX extends CS_MONITOR and must have the same monitorCount.
@@ -335,10 +434,10 @@ func (s *sourceSession) connectResponse(p []byte, requested uint32) error {
 				return fmt.Errorf("RDP legacy encryption unsupported")
 			}
 		case 0xc03:
-			if len(b) < 8 || le.Uint16(b[2:]) != 2 {
+			if len(b) < 10 || le.Uint16(b[2:]) != 3 {
 				return errProtocol
 			}
-			s.channel, s.dvc, s.audioChannel = le.Uint16(b), le.Uint16(b[4:]), le.Uint16(b[6:])
+			s.channel, s.dvc, s.audioChannel, s.deviceChannel = le.Uint16(b), le.Uint16(b[4:]), le.Uint16(b[6:]), le.Uint16(b[8:])
 		}
 		blocks = blocks[size:]
 	}
@@ -377,11 +476,28 @@ func (s *sourceSession) activate(p []byte) error {
 	if capsLen < 4 || off+capsLen > len(p) {
 		return errProtocol
 	}
+	inputFlags, err := sourceInputCapabilities(p[off : off+capsLen])
+	if err != nil {
+		return err
+	}
+	s.inputMu.Lock()
+	relative := inputFlags&inputFlagMouseRelative != 0
+	s.pointerFeatures = inputFlags
+	if s.relativeMouse.Load() != relative {
+		s.mouseAbsoluteAnchor = false
+		s.mouseRelativeWire = false
+	}
+	s.relativeMouse.Store(relative)
+	s.inputMu.Unlock()
+	logging.Infof("rdp: source stream=%d relative mouse negotiated=%t", s.streamID, s.relativeMouse.Load())
 	// Use the same capability layouts as the server, with drawing orders,
 	// bitmap caching and fast-path output disabled. RDPGFX carries all video.
 	general := make([]byte, 20)
 	le.PutUint16(general[4:], 0x200)
 	le.PutUint16(general[10:], 0x404)
+	if s.cursor != nil || s.graphicsOptions != nil && s.graphicsOptions.Pointer != nil && s.graphicsOptions.PointerFastPath {
+		le.PutUint16(general[10:], 0x405)
+	}
 	bitmap := make([]byte, 24)
 	le.PutUint16(bitmap, 32)
 	le.PutUint16(bitmap[2:], 1)
@@ -394,15 +510,19 @@ func (s *sourceSession) activate(p []byte) error {
 	bitmap[19] = 0x0e
 	le.PutUint16(bitmap[20:], 1) // Mandatory multipleRectangleSupport (MS-RDPBCGR 2.2.7.1.2).
 	order := make([]byte, 84)
-	le.PutUint16(order[30:], 2)
+	le.PutUint16(order[30:], 0x0002|0x0008) // Required client order flags (MS-RDPBCGR 2.2.7.1.3).
 	input := make([]byte, 84)
-	le.PutUint16(input, 0x11)
+	le.PutUint16(input, 0x115|inputFlagMouseRelative)
 	le.PutUint32(input[4:], 0x409)
 	le.PutUint32(input[8:], 4)
 	le.PutUint32(input[16:], 12)
-	caps := join(capability(1, general), capability(2, bitmap), capability(3, order), capability(8, join(u16(0), u16(0))), capability(13, input), capability(20, join(u32(0), u32(vcChunk))), capability(9, join(u16(int(s.user)), u16(0))), capability(12, make([]byte, 4)))
+	pointerCaps, pointerCount, err := s.sourcePointerCapabilities()
+	if err != nil {
+		return err
+	}
+	caps := join(capability(1, general), capability(2, bitmap), capability(3, order), pointerCaps, capability(13, input), capability(20, join(u32(0), u32(vcChunk))), capability(9, join(u16(int(s.user)), u16(0))), capability(12, make([]byte, 4)))
 	desc := []byte("AnyKVM\x00")
-	confirm := s.shareControl(3, join(u32(s.share), u16(1002), u16(len(desc)), u16(4+len(caps)), desc, u16(8), u16(0), caps))
+	confirm := s.shareControl(3, join(u32(s.share), u16(1002), u16(len(desc)), u16(4+len(caps)), desc, u16(7+pointerCount), u16(0), caps))
 	if e := s.sendMCS(s.channel, confirm); e != nil {
 		return e
 	}
@@ -411,11 +531,16 @@ func (s *sourceSession) activate(p []byte) error {
 			return e
 		}
 	}
-	s.startupPhase = "RDPGFX channel negotiation after Confirm Active"
+	s.setStartupPhase("RDPGFX channel negotiation after Confirm Active")
 	return nil
 }
 func (s *sourceSession) run() {
 	defer close(s.finished)
+	defer s.closeSourceGPU()
+	defer s.logSourceCodecs()
+	defer func() { s.clear.close() }()
+	defer s.discardSourceHEVCFrame()
+	defer s.closeAudioDecoder()
 	defer func() {
 		for {
 			select {
@@ -433,23 +558,102 @@ func (s *sourceSession) run() {
 	}()
 	defer func() {
 		for _, surface := range s.surfaces {
+			if surface.progressive != nil {
+				surface.progressive.close()
+				surface.progressive = nil
+			}
 			if surface.decoder != nil && surface.decoder != s.decoder {
 				surface.decoder.Close()
 			}
 		}
 	}()
+	graphics, audio := newSourcePacketQueue(), newSourcePacketQueue()
+	s.mu.Lock()
+	s.graphicsQueue = graphics
+	s.mu.Unlock()
+	var workers sync.WaitGroup
+	for _, queue := range []*sourcePacketQueue{graphics, audio} {
+		workers.Add(1)
+		go func(queue *sourcePacketQueue) {
+			defer workers.Done()
+			if queue == graphics {
+				defer s.logSourceGraphicsStats(true)
+				if s.gameStreamInput {
+					defer s.stopXbox360USBFallbackTimer()
+					defer s.resetXbox360USBInput()
+				}
+			}
+			var lastDelayLog time.Time
+			var maxWait, maxHandle time.Duration
+			for {
+				packet, ok := queue.take(s.done)
+				if !ok {
+					return
+				}
+				started := time.Now()
+				if packet.ch == s.audioChannel {
+					s.audioPacketReceived = packet.received
+				}
+				var err error
+				if packet.gamepad != nil {
+					err = s.updateXbox360USBInput(*packet.gamepad)
+				} else if packet.usbGamepadFallback {
+					err = s.requestXbox360USBDevice()
+				} else if packet.refresh {
+					if s.gameStreamHEVC {
+						err = s.recoverSourceHEVC()
+					} else {
+						err = s.recoverSourceAVC()
+					}
+				} else if packet.fast {
+					err = s.forwardSourcePointer(true, packet.data)
+				} else if packet.ch == s.channel {
+					err = s.handleSourceShare(packet.data)
+				} else {
+					err = s.handleSourceVC(packet.ch, packet.data)
+				}
+				elapsed := time.Since(started)
+				maxWait = max(maxWait, started.Sub(packet.received))
+				maxHandle = max(maxHandle, elapsed)
+				if time.Since(lastDelayLog) >= time.Second {
+					if maxWait > 50*time.Millisecond || maxHandle > 50*time.Millisecond {
+						logging.Debugf("rdp: source stream=%d channel=%d max_queue_wait_ms=%.1f max_handle_ms=%.1f", s.streamID, packet.ch, float64(maxWait)/1e6, float64(maxHandle)/1e6)
+					}
+					lastDelayLog = time.Now()
+					maxWait, maxHandle = 0, 0
+				}
+				if err != nil {
+					s.stop(fmt.Errorf("channel=%d fast_path=%t refresh=%t: %w", packet.ch, packet.fast, packet.refresh, err))
+					return
+				}
+			}
+		}(queue)
+	}
+	defer workers.Wait()
 	for {
 		p, fast, e := readPacket(s.conn)
 		if e != nil {
-			if s.graphicsVersion == 0 {
-				e = fmt.Errorf("%w: waiting for %s: %w", capture.ErrSourceConnection, s.startupPhase, e)
+			graphics.close()
+			audio.close()
+			workers.Wait()
+			select {
+			case <-s.ready:
+			default:
+				s.mu.Lock()
+				phase := s.startupPhase
+				s.mu.Unlock()
+				e = fmt.Errorf("%w: waiting for %s: %w", capture.ErrSourceConnection, phase, e)
 			}
 			s.stop(e)
 			return
 		}
-		if fast { // No fast-path output was advertised.
-			s.stop(fmt.Errorf("unexpected RDP fast-path output"))
-			return
+		if fast {
+			if s.cursor == nil && (s.graphicsOptions == nil || s.graphicsOptions.Pointer == nil || !s.graphicsOptions.PointerFastPath) ||
+				!graphics.push(sourceChannelPacket{fast: true, data: p, received: time.Now()}) {
+				s.stop(fmt.Errorf("unexpected or excessive RDP fast-path output"))
+				return
+			}
+			continue
 		}
 		if len(p) < 10 || !bytes.Equal(p[:3], []byte{2, 0xf0, 0x80}) || p[3] != 0x68 {
 			s.stop(errProtocol)
@@ -461,15 +665,15 @@ func (s *sourceSession) run() {
 			s.stop(errProtocol)
 			return
 		}
-		if ch == s.channel {
-			e = s.handleSourceShare(p)
-		} else if ch == s.dvc || ch == s.audioChannel {
-			e = s.handleSourceVC(ch, p)
-		} else {
-			e = fmt.Errorf("unexpected RDP channel")
+		queue := graphics
+		if ch == s.audioChannel {
+			queue = audio
+		} else if ch != s.channel && ch != s.dvc && ch != s.deviceChannel {
+			s.stop(fmt.Errorf("unexpected RDP channel"))
+			return
 		}
-		if e != nil {
-			s.stop(e)
+		if !queue.push(sourceChannelPacket{ch: ch, data: p, received: time.Now()}) {
+			s.stop(fmt.Errorf("RDP source channel %d exceeded queued data limit", ch))
 			return
 		}
 	}
@@ -480,7 +684,7 @@ func (s *sourceSession) handleSourceShare(p []byte) error {
 		if len(p) < 8 || p[4] != 0xff || len(p) < 20 || le.Uint32(p[8:]) != 7 {
 			return fmt.Errorf("RDP licensing exchange is unsupported (server must accept a valid client)")
 		}
-		s.startupPhase = "Demand Active after licensing"
+		s.setStartupPhase("Demand Active after licensing")
 		return nil
 	}
 	for len(p) > 0 {
@@ -495,13 +699,19 @@ func (s *sourceSession) handleSourceShare(p []byte) error {
 		p = p[n:]
 		switch le.Uint16(msg[2:]) & 15 {
 		case 1:
-			s.startupPhase = "Confirm Active"
+			s.setStartupPhase("Confirm Active")
 			if e := s.activate(msg); e != nil {
 				return e
 			}
 		case 6:
 			s.mappedOK = false
 		case 7:
+			if len(msg) >= 18 && msg[14] == 27 {
+				if err := s.forwardSourcePointer(false, msg); err != nil {
+					return err
+				}
+				continue
+			}
 			if len(msg) < 18 || msg[15] != 0 {
 				return errProtocol
 			}
@@ -549,22 +759,47 @@ func (s *sourceSession) handleSourceVC(ch uint16, p []byte) error {
 	if flags&^uint32(0x13) != 0 {
 		return errProtocol
 	}
-	f := s.vc[ch]
-	if f == nil {
-		f = &sourceFragments{}
-		s.vc[ch] = f
+	f := &s.audioFragments
+	if ch != s.audioChannel {
+		f = s.vc[ch]
+		if f == nil {
+			f = &sourceFragments{}
+			s.vc[ch] = f
+		}
 	}
 	body, e := f.append(total, flags&1 != 0, flags&2 != 0, p[8:])
 	if e != nil || body == nil {
 		return e
 	}
+	if ch == s.deviceChannel && ch != 0 {
+		return s.handleSourceDevice(body)
+	}
 	if ch == s.dvc {
 		return s.handleSourceDVC(body)
+	}
+	if ch == s.audioChannel && s.audioRelay != nil {
+		return s.audioRelay.Send(body)
 	} // Legacy WaveInfo declares the length of both channel messages.
+	if s.wavePending == nil && len(body) > 0 {
+		switch body[0] {
+		case soundWave:
+			if !s.firstWave {
+				s.firstWave = true
+				s.logFirstWave("WAVE", body)
+			}
+		case soundWave2:
+			if !s.firstWave2 {
+				s.firstWave2 = true
+				s.logFirstWave("WAVE2", body)
+			}
+		}
+	}
 	if s.wavePending == nil && len(body) == 16 && body[0] == soundWave {
-		if !s.audioFormats || s.audioFormat < 0 || le.Uint16(body[6:]) != 0 || int(le.Uint16(body[2:])) < 12 {
+		if int(le.Uint16(body[6:])) >= len(s.audioOffers) || int(le.Uint16(body[2:])) < 12 {
 			return errProtocol
 		}
+		s.waveHasSourceClock = false
+		s.waveFormat = le.Uint16(body[6:])
 		s.waveStamp = le.Uint16(body[4:])
 		s.waveBlock = body[8]
 		s.waveSize = int(le.Uint16(body[2:])) - 8
@@ -572,4 +807,10 @@ func (s *sourceSession) handleSourceVC(ch uint16, p []byte) error {
 		return nil
 	}
 	return s.handleSourceAudio(body)
+}
+
+func (s *sourceSession) setStartupPhase(phase string) {
+	s.mu.Lock()
+	s.startupPhase = phase
+	s.mu.Unlock()
 }

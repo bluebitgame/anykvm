@@ -79,3 +79,21 @@ func TestRDPSourceRelayNegotiationAndDesktopStayIsolated(t *testing.T) {
 		t.Fatal("Web capture retained RDP graphics passthrough")
 	}
 }
+
+func TestGameStreamRequestsUpstreamRDPDesktopSize(t *testing.T) {
+	dev := &relayCapture{}
+	b := NewBridge([]*MachineSession{{Capture: dev, CapW: 1920, CapH: 1080}}, "alt", 30, 0, 0)
+	if err := b.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer b.Stop()
+	if err := b.StartGameStream(0, capture.VideoStreamOptions{Width: 1280, Height: 720, FPS: 30}); err != nil {
+		t.Fatal(err)
+	}
+	dev.waitForRead(t)
+	dev.mu.Lock()
+	defer dev.mu.Unlock()
+	if dev.openW != 1280 || dev.openH != 720 || dev.options != nil {
+		t.Fatalf("opened upstream at %dx%d, relay options=%v", dev.openW, dev.openH, dev.options)
+	}
+}

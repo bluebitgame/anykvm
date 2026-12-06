@@ -13,16 +13,18 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 	"unsafe"
 
 	"anykvm/internal/logging"
 )
 
 type wasapiAudioDevice struct {
-	mu       sync.Mutex
-	selector string
-	ptr      *C.bk_wasapi
-	scratch  []byte
+	mu                    sync.Mutex
+	selector              string
+	ptr                   *C.bk_wasapi
+	scratch               []byte
+	generation, lastEpoch uint64
 }
 
 func newWASAPIAudioDevice(selector string) AudioDevice { return &wasapiAudioDevice{selector: selector} }
@@ -40,6 +42,7 @@ func (d *wasapiAudioDevice) Open() error {
 		return fmt.Errorf("WASAPI loopback: %s", C.GoString(&msg[0]))
 	}
 	d.scratch = make([]byte, AudioSampleRate/50*AudioChannels*AudioBitsPerSample/8)
+	d.generation++
 	nameLabel := d.selector
 	if nameLabel == "" {
 		nameLabel = "default multimedia playback device"
@@ -54,12 +57,17 @@ func (d *wasapiAudioDevice) Capture() (*AudioFrame, error) {
 		return nil, ErrStreamStopped
 	}
 	data := d.scratch
-	var epoch C.uint64_t
-	size := int(C.bk_wasapi_read(d.ptr, (*C.uint8_t)(unsafe.Pointer(&data[0])), C.size_t(len(data)), &epoch))
+	var epoch, age C.uint64_t
+	var pts C.int64_t
+	size := int(C.bk_wasapi_read(d.ptr, (*C.uint8_t)(unsafe.Pointer(&data[0])), C.size_t(len(data)), &epoch, &age, &pts))
+	now := time.Now()
 	if size == 0 {
 		return nil, nil
 	}
-	return &AudioFrame{PCM: append([]byte(nil), data[:size]...), SampleRate: AudioSampleRate, Channels: AudioChannels, Epoch: uint64(epoch)}, nil
+	outputEpoch := d.generation<<32 | uint64(epoch)&0xffffffff
+	gap := outputEpoch != d.lastEpoch
+	d.lastEpoch = outputEpoch
+	return &AudioFrame{PCM: append([]byte(nil), data[:size]...), SampleRate: AudioSampleRate, Channels: AudioChannels, Epoch: outputEpoch, Discontinuity: gap, CapturedAt: audioCapturedAt(now, uint64(age)), Timestamp: int64(pts)}, nil
 }
 func (d *wasapiAudioDevice) AudioAvailable() bool {
 	d.mu.Lock()

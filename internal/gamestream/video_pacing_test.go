@@ -62,6 +62,22 @@ func TestVideoPacingAcrossFrames(t *testing.T) {
 	}
 }
 
+func TestVideoEncodingUncontrolledSourceKeepsExplicitLimit(t *testing.T) {
+	p := videoPacer{bitrateKbps: 1100, uncontrolled: true}
+	if delay := p.duration(200000); delay != 0 {
+		t.Fatal("uncontrolled source inherited client bitrate", delay)
+	}
+	p.mbps = 20
+	if delay := p.duration(200000); delay != 80*time.Millisecond {
+		t.Fatal("explicit pacing was bypassed", delay)
+	}
+	p.uncontrolled = false
+	p.mbps = 0
+	if p.duration(200000) < 700*time.Millisecond {
+		t.Fatal("negotiated client budget lost")
+	}
+}
+
 func TestLargeVideoFrameDoesNotStallFollowingFrames(t *testing.T) {
 	peer, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
 	if err != nil {

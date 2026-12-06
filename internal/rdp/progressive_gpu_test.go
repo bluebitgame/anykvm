@@ -140,7 +140,7 @@ func TestProgressiveFloatShaderReference(t *testing.T) {
 // floating arithmetic. Transform quality is checked with bounded scalar error.
 func floatingWireReference(t *testing.T, q, bits int, compute progressiveCompute) *progressiveEncoder {
 	t.Helper()
-	e := &progressiveEncoder{first: true, required: true, quantization: q, refineBits: bits}
+	e := referenceProgressiveEncoder(progressiveEncoder{first: true, required: true, quantization: q, refineBits: bits})
 	if compute != nil {
 		e.native = &gpuProgressiveCodec{compute: compute, quantization: q}
 	} else {

@@ -1,3 +1,5 @@
+//go:build windows
+
 package videoenc
 
 import (
@@ -87,7 +89,7 @@ func TestWindowsDesktopAdapterSelection(t *testing.T) {
 	}
 }
 
-func TestWindowsDesktopFallbackIsExplicitlyUnbound(t *testing.T) {
+func TestWindowsDesktopCannotFallbackToUnboundHardware(t *testing.T) {
 	for _, vendor := range []uint32{0x1002, 0xffff} {
 		var boundCalls, compatibilityCalls, systemCalls int
 		e, err := selectWindowsEncoder(Options{Codec: "av1", WindowsAdapter: WindowsAdapter{Set: true, VendorID: vendor}}, []string{"av1_nvenc"},
@@ -106,9 +108,6 @@ func TestWindowsDesktopFallbackIsExplicitlyUnbound(t *testing.T) {
 				return nil, ErrUnavailable
 			}, func(o Options, hardware bool) (Encoder, error) {
 				systemCalls++
-				if o.WindowsAdapter.Set || !hardware {
-					t.Fatal("invalid system fallback")
-				}
 				return &probeEncoder{}, nil
 			}, func(Options, string, string) (Encoder, error) {
 				t.Fatal("unexpected library fallback")
@@ -118,8 +117,82 @@ func TestWindowsDesktopFallbackIsExplicitlyUnbound(t *testing.T) {
 		if vendor == 0x1002 {
 			wantBound = 1
 		}
-		if e == nil || err != nil || boundCalls != wantBound || compatibilityCalls != 1 || systemCalls != 1 {
+		if e != nil || err == nil || boundCalls != wantBound || compatibilityCalls != 0 || systemCalls != 1 {
 			t.Fatalf("bound=%d compatibility=%d system=%d err=%v", boundCalls, compatibilityCalls, systemCalls, err)
+		}
+	}
+}
+
+func TestWindowsRDPRejectsUnverifiedRangeFallback(t *testing.T) {
+	o := Options{Codec: "h264", LegacyQSVRDP: true, WindowsAdapter: WindowsAdapter{Set: true, VendorID: 0x8086}}
+	e, err := selectWindowsEncoder(o, nil, func(Options, string) (Encoder, error) { return nil, ErrUnavailable },
+		func(Options, bool) (Encoder, error) {
+			t.Fatal("RDP range contract lost on system fallback")
+			return nil, ErrUnavailable
+		},
+		func(Options, string, string) (Encoder, error) {
+			t.Fatal("RDP range contract lost on library fallback")
+			return nil, ErrUnavailable
+		})
+	if e != nil || err == nil {
+		t.Fatal("accepted an unverified RDP range")
+	}
+}
+
+type desktopSoftwareProbe struct{ probeEncoder }
+
+func (*desktopSoftwareProbe) desktopSoftwareEncoder() bool { return true }
+
+func TestWindowsDesktopOnlyAllowsExplicitSoftwareFallback(t *testing.T) {
+	for _, software := range []bool{false, true} {
+		adapter := WindowsAdapter{Set: true, VendorID: 0x8086, LUID: 7}
+		var libraries int
+		e, err := selectWindowsEncoder(Options{Codec: "h264", WindowsAdapter: adapter}, []string{"h264_nvenc"},
+			func(o Options, name string) (Encoder, error) {
+				if o.WindowsAdapter != adapter || name != "h264_qsv" {
+					t.Fatal("desktop attempted unbound or foreign hardware")
+				}
+				return nil, ErrUnavailable
+			}, func(Options, bool) (Encoder, error) {
+				return nil, ErrUnavailable
+			}, func(o Options, name, _ string) (Encoder, error) {
+				libraries++
+				if o.WindowsAdapter != adapter || name != "libx264" {
+					t.Fatal("desktop requested a hardware library encoder")
+				}
+				if software {
+					return &desktopSoftwareProbe{}, nil
+				}
+				return &probeEncoder{}, nil
+			})
+		if libraries != 1 || (e != nil) != software || (err == nil) != software {
+			t.Fatalf("software=%t calls=%d encoder=%v err=%v", software, libraries, e, err)
+		}
+	}
+}
+
+type desktopTextureProbe struct{ probeEncoder }
+
+func (*desktopTextureProbe) EncodeD3D11Texture(uintptr, int, bool) ([]byte, bool, error) {
+	return nil, true, nil
+}
+
+func TestWindowsDesktopAllowsMediaFoundationGPUFallback(t *testing.T) {
+	adapter := WindowsAdapter{Set: true, VendorID: 0x8086, LUID: 7}
+	for _, codec := range []string{"h264", "hevc", "av1"} {
+		e, err := selectWindowsEncoder(Options{Codec: codec, WindowsAdapter: adapter}, []string{codec + "_nvenc"},
+			func(Options, string) (Encoder, error) { return nil, ErrUnavailable },
+			func(o Options, hardware bool) (Encoder, error) {
+				if !hardware || o.WindowsAdapter != adapter {
+					t.Fatal("Media Foundation lost the capture adapter or hardware mode")
+				}
+				return &desktopTextureProbe{}, nil
+			}, func(Options, string, string) (Encoder, error) {
+				t.Fatal("software selected before Media Foundation texture fallback")
+				return nil, ErrUnavailable
+			})
+		if err != nil || e == nil {
+			t.Fatalf("codec %s rejected Media Foundation texture input: %v", codec, err)
 		}
 	}
 }

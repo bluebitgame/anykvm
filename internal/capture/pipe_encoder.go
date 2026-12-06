@@ -142,13 +142,6 @@ func pipePixFmt(f *Frame) string {
 	return "bgra"
 }
 
-func codecName(codec string) string {
-	if codec == "" {
-		return "mjpeg"
-	}
-	return codec
-}
-
 // jpegEncodeDevice compresses raw frames with the platform JPEG encoder when
 // the consumer wants compressed frames (SetDecodeImage(false)). Device JPEGs
 // pass through, so native MJPEG sources incur no extra encoding.
@@ -220,9 +213,4 @@ func (j *jpegEncodeDevice) Close() error {
 	j.outputLog = encodingLog{}
 	j.mu.Unlock()
 	return err
-}
-
-// bgraToJPEGBytes encodes BGRA pixels as JPEG.
-func bgraToJPEGBytes(pixels []byte, w, h, quality int) ([]byte, error) {
-	return jpegcodec.EncodeBGRA(pixels, w, h, quality)
 }

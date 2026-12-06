@@ -3,13 +3,16 @@ package jpegcodec
 import "image"
 
 // DesktopDamage is an advisory update from one desktop capture acquisition.
-// Rects use source pixel coordinates and include both ends of moves.
+// Rects use source pixel coordinates and cover changed pixels.
 // Previous/Sequence bound the acquisition interval covered by Rects. Queues may
 // merge consecutive intervals when replacing a frame.
 type DesktopDamage struct {
-	Moves                      []DesktopMove
-	TileMotion                 *DesktopTileMotion // Independent of dirty validity and acquisition coalescing.
-	Coalesced                  bool               // A queue dropped an intermediate acquisition; moves cannot be replayed.
+	Window       *DesktopWindow
+	Copy         *DesktopCopy // Derived only against this consumer's retained image.
+	CopyPrevious uint64
+	DXGI         bool // Pixels and acquisition identity originate from DXGI; Copy hints may be advisory.
+
+	Coalesced                  bool // A queue dropped an intermediate acquisition.
 	Stream, Previous, Sequence uint64
 	SourceWidth, SourceHeight  int
 	Valid                      bool
@@ -19,9 +22,11 @@ type DesktopDamage struct {
 type desktopDamageState struct {
 	stream, sequence uint64
 	valid            bool
+	copyState        DesktopCopyState
 }
 
 func (s *desktopDamageState) commit(d *DesktopDamage) {
+	s.copyState.Commit(d)
 	s.valid = d != nil && d.Stream != 0 && d.Sequence != 0
 	if s.valid {
 		s.stream, s.sequence = d.Stream, d.Sequence
@@ -32,7 +37,7 @@ func (s *desktopDamageState) commit(d *DesktopDamage) {
 // Filtering is safe only when this encoder consumed the immediately preceding
 // interval from the same capture session. An empty valid result means
 // no comparison dispatch; false means compare the whole frame.
-func (s desktopDamageState) candidateTiles(d *DesktopDamage, width, height, rotation int) ([]uint32, bool) {
+func (s desktopDamageState) candidateRectangles(d *DesktopDamage, width, height, rotation int) ([]image.Rectangle, bool) {
 	if d == nil || !d.Valid || !s.valid || d.Stream != s.stream || d.Previous != s.sequence ||
 		d.Sequence < d.Previous || d.Sequence == 0 || d.SourceWidth < 1 || d.SourceHeight < 1 ||
 		d.SourceWidth > 16384 || d.SourceHeight > 16384 || width < 1 || height < 1 || width > 8192 || height > 8192 ||
@@ -44,9 +49,8 @@ func (s desktopDamageState) candidateTiles(d *DesktopDamage, width, height, rota
 	if rotation == 90 || rotation == 270 {
 		dw, dh = sh, sw
 	}
-	cols, rows := (width+63)/64, (height+63)/64
-	tiles := make([]bool, cols*rows)
-	for _, r := range damageRectangles(d) {
+	var rectangles []image.Rectangle
+	for _, r := range d.Rects {
 		if r.Empty() || r.Min.X < 0 || r.Min.Y < 0 || r.Max.X > sw || r.Max.Y > sh {
 			return nil, false
 		}
@@ -80,19 +84,34 @@ func (s desktopDamageState) candidateTiles(d *DesktopDamage, width, height, rota
 		if height == dh {
 			y0, y1 = r.Min.Y, r.Max.Y
 		}
-		for y := y0 / 64; y < (y1+63)/64; y++ {
-			for x := x0 / 64; x < (x1+63)/64; x++ {
+		if x0 < x1 && y0 < y1 {
+			rectangles = append(rectangles, image.Rect(x0, y0, x1, y1))
+		}
+	}
+	return rectangles, true
+}
+
+func (s desktopDamageState) candidateTiles(d *DesktopDamage, width, height, rotation int) ([]uint32, bool) {
+	rects, valid := s.candidateRectangles(d, width, height, rotation)
+	if !valid {
+		return nil, false
+	}
+	cols := (width + 63) / 64
+	tiles := make([]bool, cols*((height+63)/64))
+	for _, r := range rects {
+		for y := r.Min.Y / 64; y < (r.Max.Y+63)/64; y++ {
+			for x := r.Min.X / 64; x < (r.Max.X+63)/64; x++ {
 				tiles[y*cols+x] = true
 			}
 		}
 	}
-	var result []uint32
-	for i, selected := range tiles {
-		if selected {
-			result = append(result, uint32(i))
+	var ids []uint32
+	for i, yes := range tiles {
+		if yes {
+			ids = append(ids, uint32(i))
 		}
 	}
-	return result, true
+	return ids, true
 }
 
 // DesktopDamageState tracks the last compared input independently of the last
@@ -100,6 +119,12 @@ func (s desktopDamageState) candidateTiles(d *DesktopDamage, width, height, rota
 type DesktopDamageState struct{ state desktopDamageState }
 
 func (s *DesktopDamageState) Commit(d *DesktopDamage) { s.state.commit(d) }
+
+// CandidateRectangles keeps capture damage as rectangles for GPU submission.
+func (s DesktopDamageState) CandidateRectangles(d *DesktopDamage, width, height, rotation int) ([]image.Rectangle, bool) {
+	return s.state.candidateRectangles(d, width, height, rotation)
+}
+
 func (s DesktopDamageState) CandidateTiles(d *DesktopDamage, width, height, rotation int) ([]uint32, bool) {
 	return s.state.candidateTiles(d, width, height, rotation)
 }
@@ -112,8 +137,8 @@ func MergeDesktopDamage(previous, next *DesktopDamage) *DesktopDamage {
 		return nil
 	}
 	merged := *next
-	merged.TileMotion = mergeDesktopTileMotion(previous, next)
-	merged.Moves, merged.Coalesced = nil, true
+	merged.Copy, merged.CopyPrevious = nil, 0
+	merged.Coalesced = true
 	merged.Rects = nil
 	merged.Valid = false
 	if previous == nil || !previous.Valid || !next.Valid ||
@@ -124,7 +149,7 @@ func MergeDesktopDamage(previous, next *DesktopDamage) *DesktopDamage {
 	}
 	merged.Previous = previous.Previous
 	merged.Valid = true
-	merged.Rects = append(append([]image.Rectangle(nil), damageRectangles(previous)...), damageRectangles(next)...)
+	merged.Rects = append(append([]image.Rectangle(nil), previous.Rects...), next.Rects...)
 	state := desktopDamageState{stream: merged.Stream, sequence: merged.Previous, valid: true}
 	ids, valid := state.candidateTiles(&merged, merged.SourceWidth, merged.SourceHeight, 0)
 	merged.Rects = nil
@@ -169,7 +194,7 @@ func (a *DesktopDamageAccumulator) Add(d *DesktopDamage, rotation int) *DesktopD
 		if rotation != a.rotation && d != nil {
 			invalid := *d
 			invalid.Valid, invalid.Rects = false, nil
-			invalid.TileMotion = nil
+			invalid.Copy, invalid.CopyPrevious = nil, 0
 			d = &invalid
 		}
 	}
@@ -185,77 +210,26 @@ func MapDesktopDamage(d *DesktopDamage, width, height, rotation int) *DesktopDam
 		return nil
 	}
 	mapped := *d
+	mapped.Window = MapDesktopWindow(d, width, height, rotation, image.Rect(0, 0, width, height))
+	mapped.Copy, mapped.CopyPrevious = nil, 0
 	mapped.SourceWidth, mapped.SourceHeight = width, height
 	mapped.Rects, mapped.Valid = nil, false
-	mapped.Moves = nil
-	mapped.TileMotion = MapDesktopTileMotion(d, width, height, rotation, image.Rect(0, 0, width, height))
+
 	state := DesktopDamageState{state: desktopDamageState{stream: d.Stream, sequence: d.Previous, valid: d.Stream != 0}}
-	ids, valid := state.state.candidateTiles(d, width, height, rotation)
+	rects, valid := state.state.candidateRectangles(d, width, height, rotation)
 	if valid {
 		mapped.Valid = true
-		mapped.Rects = damageTileRects(ids, width, height)
-		if !d.Coalesced {
-			mapped.Moves = mapDesktopMoves(d, width, height, rotation)
-		}
+		mapped.Rects = rects
 	}
 	return &mapped
 }
 
-// DesktopMove copies unchanged pixels from the preceding acquisition.
-type DesktopMove struct{ Source, Destination image.Rectangle }
-
-// Continuous permits move reuse only across a single, unmerged acquisition.
-// Accumulated tile motion has its own reference and does not use this guard.
+// Continuous describes one adjacent capture acquisition, independently of the
+// absolute window geometry used by retained-frame Copy.
 func (s DesktopDamageState) Continuous(d *DesktopDamage) bool {
 	return d != nil && d.Valid && !d.Coalesced && s.state.valid && d.Stream == s.state.stream && d.Previous == s.state.sequence && d.Sequence > d.Previous
 }
 
-func mapDesktopMoves(d *DesktopDamage, width, height, rotation int) []DesktopMove {
-	sw, sh := d.SourceWidth, d.SourceHeight
-	if sw < 1 || sh < 1 {
-		return nil
-	}
-	dw, dh := sw, sh
-	if rotation == 90 || rotation == 270 {
-		dw, dh = sh, sw
-	}
-	transform := func(r image.Rectangle) (image.Rectangle, bool) {
-		if r.Empty() || !r.In(image.Rect(0, 0, sw, sh)) {
-			return image.Rectangle{}, false
-		}
-		switch rotation {
-		case 90:
-			r = image.Rect(sh-r.Max.Y, r.Min.X, sh-r.Min.Y, r.Max.X)
-		case 180:
-			r = image.Rect(sw-r.Max.X, sh-r.Max.Y, sw-r.Min.X, sh-r.Min.Y)
-		case 270:
-			r = image.Rect(r.Min.Y, sw-r.Max.X, r.Max.Y, sw-r.Min.X)
-		}
-		if int64(r.Min.X)*int64(width)%int64(dw) != 0 || int64(r.Max.X)*int64(width)%int64(dw) != 0 || int64(r.Min.Y)*int64(height)%int64(dh) != 0 || int64(r.Max.Y)*int64(height)%int64(dh) != 0 {
-			return image.Rectangle{}, false
-		}
-		return image.Rect(r.Min.X*width/dw, r.Min.Y*height/dh, r.Max.X*width/dw, r.Max.Y*height/dh), true
-	}
-	var moves []DesktopMove
-	for _, m := range d.Moves {
-		src, a := transform(m.Source)
-		dst, b := transform(m.Destination)
-		if !a || !b || src.Size() != dst.Size() {
-			continue
-		}
-		moves = append(moves, DesktopMove{src, dst})
-	}
-	return moves
-}
-
-// Move endpoints are always comparison candidates, even after moves are dropped.
-func damageRectangles(d *DesktopDamage) []image.Rectangle {
-	if len(d.Moves) == 0 {
-		return d.Rects
-	}
-	rects := append([]image.Rectangle(nil), d.Rects...)
-	for _, move := range d.Moves {
-		rects = append(rects, move.Source, move.Destination)
-	}
-	return rects
+func (s DesktopDamageState) Copy(d *DesktopDamage, w, h int, force bool) *DesktopCopy {
+	return s.state.copyState.Copy(d, w, h, force)
 }

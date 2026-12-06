@@ -8,6 +8,20 @@ import (
 //go:embed shaders/progressive.hlsl
 var ProgressiveShaderSource string
 
+//go:embed shaders/progressive_dx10.hlsl
+var progressiveDX10Shader string
+
+// ProgressiveD3DSource isolates DX10 preprocessing from the unchanged SM5 codec.
+func ProgressiveD3DSource(source string) string {
+	source = strings.ReplaceAll(source, "\r\n", "\n")
+	start := strings.Index(source, "#if !BK_PROGRESSIVE_REDUCE\nuint upgradeCount")
+	end := strings.Index(source, "// Each lane owns an independent component stream.")
+	if start < 0 || end <= start {
+		return source
+	}
+	return "#ifdef BK_DX10\n" + progressiveDX10Shader + "\n#else\n" + source + "\n#endif\n"
+}
+
 //go:embed shaders/tile_compare.hlsl
 var tileCompareShader string
 
@@ -25,6 +39,9 @@ var frameExportShader string
 
 //go:embed planar_export.h
 var planarExportShader string
+
+//go:embed ict8_export.h
+var ict8ExportShader string
 
 //go:embed shaders/frame_surface.hlsl
 var FrameSurfaceSource string
@@ -44,6 +61,11 @@ func WithTileSolid(source string) string {
 // tools/build_shaders.py performs the same expansion for Vulkan and provenance.
 func WithTileCompare(source, entry string) string {
 	source = strings.ReplaceAll(source, "// ANYKVM_FRAME_SURFACE", FrameSurfaceSource)
+	for _, section := range strings.Split(ict8ExportShader, "BK_ICT8_SHADER(")[1:] {
+		name, body, _ := strings.Cut(section, ",\n")
+		body, _, _ = strings.Cut(body, "\n)")
+		source = strings.ReplaceAll(source, "// ANYKVM_ICT8_"+name, body)
+	}
 	for _, section := range strings.Split(planarExportShader, "BK_PLANAR_SHADER(")[1:] {
 		name, body, _ := strings.Cut(section, ",\n")
 		body, _, _ = strings.Cut(body, "\n)")

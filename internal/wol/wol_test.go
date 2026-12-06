@@ -45,24 +45,22 @@ func TestValidate(t *testing.T) {
 		t.Fatal(err)
 	}
 }
-func TestValidateDestinationTypes(t *testing.T) {
-	for _, address := range []string{"192.168.1.255:9", "192.168.1.20:7", "239.1.2.3:9", "[::1]:9", "[ff02::1%en0]:9", "wake.example:9"} {
-		if err := (Options{Broadcast: address}).Validate(); err != nil {
-			t.Errorf("rejected %q: %v", address, err)
-		}
-	}
-}
-
 func TestDestinationDefaultPort(t *testing.T) {
 	for _, tc := range []struct{ input, want string }{
 		{"", "255.255.255.255:9"},
 		{"192.168.1.255", "192.168.1.255:9"},
 		{"192.168.1.255:7", "192.168.1.255:7"},
+		{"192.168.1.255:9", "192.168.1.255:9"},
+		{"192.168.1.20:7", "192.168.1.20:7"},
+		{"239.1.2.3:9", "239.1.2.3:9"},
 		{"wake.example", "wake.example:9"},
 		{"wake.example:7", "wake.example:7"},
+		{"wake.example:9", "wake.example:9"},
 		{"::1", "[::1]:9"},
 		{"[::1]", "[::1]:9"},
 		{"[::1]:7", "[::1]:7"},
+		{"[::1]:9", "[::1]:9"},
+		{"[ff02::1%en0]:9", "[ff02::1%en0]:9"},
 		{"2001:db8::9", "[2001:db8::9]:9"},
 		{"fe80::1%en0", "[fe80::1%en0]:9"},
 		{"[fe80::1%en0]:7", "[fe80::1%en0]:7"},

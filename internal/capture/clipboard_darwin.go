@@ -110,6 +110,16 @@ func (systemClipboard) WriteRichText(html, rtf []byte) (uint64, error) {
 	if len(html) == 0 && len(rtf) == 0 || len(html) > maxNativeClipboardBytes || len(rtf) > maxNativeClipboardBytes {
 		return 0, errors.New("invalid macOS rich clipboard data")
 	}
+	// Parse before entering the native/UI critical section. Preserve the
+	// original rich formats; only the plain-text fallback is derived here.
+	var plainText *C.char
+	var plainLength int
+	if len(html) != 0 && len(rtf) == 0 {
+		text := clipboardHTMLText(html)
+		plainText = C.CString(text)
+		plainLength = len(text)
+		defer C.free(unsafe.Pointer(plainText))
+	}
 	systemClipboardMu.Lock()
 	defer systemClipboardMu.Unlock()
 	var htmlData, rtfData unsafe.Pointer
@@ -123,7 +133,7 @@ func (systemClipboard) WriteRichText(html, rtf []byte) (uint64, error) {
 	}
 	var revision C.uint64_t
 	runtime.LockOSThread()
-	status := C.bk_clipboard_write_rich((*C.char)(htmlData), C.size_t(len(html)), (*C.char)(rtfData), C.size_t(len(rtf)), &revision)
+	status := C.bk_clipboard_write_rich((*C.char)(htmlData), C.size_t(len(html)), (*C.char)(rtfData), C.size_t(len(rtf)), plainText, C.size_t(plainLength), &revision)
 	runtime.UnlockOSThread()
 	if status == 0 {
 		return uint64(revision), errors.New("macOS rich clipboard write failed")

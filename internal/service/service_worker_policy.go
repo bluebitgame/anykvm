@@ -12,24 +12,24 @@ const workerExitWinlogon = 1002
 
 // Windows environment keys are case-insensitive. Replace rather than append
 // duplicate PATH entries, and avoid inheriting another worker's control event.
-func serviceWorkerEnvironment(base []string, overrides map[string]string, stop, desktop string) []string {
+func serviceWorkerEnvironment(base []string, overrides map[string]string, stopEventName, desktopName string) []string {
 	entries := make(map[string]string)
 	for _, entry := range base {
-		index := strings.IndexByte(entry, '=')
-		if index == 0 { // Windows drive-current-directory variables, e.g. =C:=C:\.
-			if next := strings.IndexByte(entry[1:], '='); next >= 0 {
-				index = next + 1
+		separator := strings.IndexByte(entry, '=')
+		if separator == 0 { // Windows drive-current-directory variables, e.g. =C:=C:\.
+			if driveSeparator := strings.IndexByte(entry[1:], '='); driveSeparator >= 0 {
+				separator = driveSeparator + 1
 			}
 		}
-		if index > 0 {
-			entries[strings.ToUpper(entry[:index])] = entry
+		if separator > 0 {
+			entries[strings.ToUpper(entry[:separator])] = entry
 		}
 	}
 	for key, value := range overrides {
 		entries[strings.ToUpper(key)] = key + "=" + value
 	}
-	entries[WorkerStopEnvironment] = WorkerStopEnvironment + "=" + stop
-	entries[workerDesktopEnvironment] = workerDesktopEnvironment + "=" + desktop
+	entries[WorkerStopEnvironment] = WorkerStopEnvironment + "=" + stopEventName
+	entries[workerDesktopEnvironment] = workerDesktopEnvironment + "=" + desktopName
 	keys := make([]string, 0, len(entries))
 	for key := range entries {
 		keys = append(keys, key)

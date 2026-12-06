@@ -267,10 +267,11 @@ func TestAccountFallbackLifecycleAndInput(t *testing.T) {
 			}()
 		}
 	}()
-	c, err := NewClient("ard://"+ln.Addr().String(), Options{Username: "tester", Password: "test-password", Fallback: "vnc", Timeout: 2 * time.Second})
+	c, err := NewClient("ard://"+ln.Addr().String(), Options{Username: "obsolete", Password: "obsolete", Fallback: "vnc", Timeout: 2 * time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
+	c.UpdateSourceCredentials(capture.SourceCredentials{Username: "tester", Password: "test-password"})
 	for round := 0; round < 2; round++ {
 		if err := c.Open(); err != nil {
 			t.Fatal(err)

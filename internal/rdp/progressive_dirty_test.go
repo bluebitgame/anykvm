@@ -10,7 +10,7 @@ func TestProgressiveBatchTileLimit(t *testing.T) {
 	const w, h = 385, 257
 	pixels := progressivePixels(w, h, "gradient")
 	all := dirtyProgressiveRects(pixels, nil, w, h)
-	for _, backend := range []string{"go", "native-scalar", "native-sse2", "native-avx2", "native-avx512", "native"} {
+	for _, backend := range []string{"native-scalar", "native-sse2", "native-avx2", "native-avx512", "native"} {
 		t.Run(backend, func(t *testing.T) {
 			t.Setenv("ANYKVM_RDP_PROGRESSIVE_BACKEND", backend)
 			e, err := newProgressiveEncoder(0)

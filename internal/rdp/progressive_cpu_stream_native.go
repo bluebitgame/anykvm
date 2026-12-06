@@ -23,17 +23,19 @@ type nativeCPUStreamInput struct {
 	release func()
 }
 type nativeCPUStream struct {
-	ptr    *C.bk_rfx_stream_pool
-	mu     sync.Mutex
-	inputs []*nativeCPUStreamInput
-	frames map[*nativeCPUStreamFrame]bool
-	closed bool
+	ptr       *C.bk_rfx_stream_pool
+	copyState jpegcodec.DesktopCopyState
+	mu        sync.Mutex
+	inputs    []*nativeCPUStreamInput
+	frames    map[*nativeCPUStreamFrame]bool
+	closed    bool
 }
 type nativeCPUStreamFrame struct {
-	pool    *nativeCPUStream
-	ptr     *C.bk_rfx_stream_frame
-	once    sync.Once
-	onClose func()
+	comparison *gpuconv.ComparisonStats
+	pool       *nativeCPUStream
+	ptr        *C.bk_rfx_stream_frame
+	once       sync.Once
+	onClose    func()
 }
 
 func newProgressiveCPUStream(codec nativeProgressiveCodec, quant int) (progressiveCPUStream, error) {
@@ -95,6 +97,9 @@ func (p *nativeCPUStream) SubmitDamage(data []byte, owner *framebuf.Buffer, w, h
 	}
 	p.reap()
 	var damagePin runtime.Pinner
+	if len(data) != 0 {
+		damage = p.copyState.Prepare(damage, force)
+	}
 	hint := nativeStreamDamage(damage, &damagePin)
 	f := C.bk_rfx_stream_submit_damage(p.ptr, (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(data))), C.size_t(len(data)), C.int(w), C.int(h), C.int(quality), C.int(budget), b, 0, C.int(format), &hint, &i.ptr)
 	damagePin.Unpin()
@@ -103,6 +108,9 @@ func (p *nativeCPUStream) SubmitDamage(data []byte, owner *framebuf.Buffer, w, h
 		i.pin.Unpin()
 		i.owner.Release()
 		return nil, fmt.Errorf("native stream submission rejected")
+	}
+	if len(data) != 0 {
+		p.copyState.Commit(damage)
 	}
 	p.inputs = append(p.inputs, i)
 	r := &nativeCPUStreamFrame{pool: p, ptr: f}
@@ -149,7 +157,11 @@ func (f *nativeCPUStreamFrame) Plan() (progressivePlannedFrame, error) {
 	if C.bk_rfx_stream_info(f.ptr, &s, &actions, &qualities, &colors) == 0 {
 		return progressivePlannedFrame{}, fmt.Errorf("native stream analysis failed")
 	}
-	return progressivePlannedFrame{comparisons: int(s.compared_tiles), first: int(s.encoded - s.upgrades), solid: int(s.solid), upgrades: int(s.upgrades), pending: uint32(s.pending)}, nil
+	comparison := gpuconv.ComparisonStats{Total: uint32(s.comparison_total), Candidates: uint32(s.comparison_candidates), Actual: uint32(s.comparison_actual)}
+	if f.comparison != nil {
+		comparison = *f.comparison
+	}
+	return progressivePlannedFrame{copyRectangles: int(s.copy_rectangles), trustedCopies: int(s.trusted_copies), comparison: comparison, comparisons: int(s.compared_tiles), first: int(s.encoded - s.upgrades), solid: int(s.solid), copies: int(s.copies), upgrades: int(s.upgrades), pending: uint32(s.pending), copySourceRefinements: int(s.copy_source_refinements)}, nil
 }
 func (f *nativeCPUStreamFrame) Release() {
 	f.once.Do(func() {
@@ -193,9 +205,9 @@ func (p *nativeCPUStream) SubmitPrepared(frame gpuconv.PreparedFrame, quality in
 		frame.Release()
 		return nil, fmt.Errorf("invalid prepared native frame")
 	}
-	var descriptors [3]C.bk_rfx_stream_prepared
-	var handles [3]*C.bk_rfx_stream_input
-	var inputs [3]*nativeCPUStreamInput
+	var descriptors [4]C.bk_rfx_stream_prepared
+	var handles [4]*C.bk_rfx_stream_input
+	var inputs [4]*nativeCPUStreamInput
 	for j, pass := range frame.Passes {
 		inputs[j] = &nativeCPUStreamInput{}
 		if len(pass.Pixels) > 0 {
@@ -222,7 +234,34 @@ func (p *nativeCPUStream) SubmitPrepared(frame gpuconv.PreparedFrame, quality in
 		return nil, fmt.Errorf("native stream closed")
 	}
 	p.reap()
-	f := C.bk_rfx_stream_submit_prepared3(p.ptr, C.int(frame.Width), C.int(frame.Height), C.int(quality), &descriptors[0], (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(frame.Decisions))), (*C.uint32_t)(unsafe.Pointer(unsafe.SliceData(frame.Colors))), C.uint32_t(frame.Pending), &handles[0])
+	var xy []uint32
+	if len(frame.CopySources) > 0 {
+		xy = make([]uint32, n*2)
+		for i := range xy {
+			xy[i] = ^uint32(0)
+		}
+		work, err := gpuconv.SurfaceCopyTiles(frame.CopySources, frame.Width, frame.Height)
+		if err != nil {
+			frame.Release()
+			return nil, err
+		}
+		for _, m := range work {
+			if m.DestinationX >= 0 && m.DestinationY >= 0 && m.DestinationX%64 == 0 && m.DestinationY%64 == 0 && m.DestinationX < frame.Width && m.DestinationY < frame.Height {
+				id := m.DestinationY/64*((frame.Width+63)/64) + m.DestinationX/64
+				xy[id*2] = uint32(m.SourceX)
+				xy[id*2+1] = uint32(m.SourceY)
+			}
+		}
+	}
+	var rectangle C.bk_rfx_copy_rect
+	var rectanglePtr *C.bk_rfx_copy_rect
+	if len(frame.CopySources) == 1 {
+		m := frame.CopySources[0]
+		rectangle = C.bk_rfx_copy_rect{source_x: C.int(m.SourceX), source_y: C.int(m.SourceY), destination_x: C.int(m.DestinationX), destination_y: C.int(m.DestinationY), width: C.int(m.Width), height: C.int(m.Height)}
+		rectanglePtr = &rectangle
+	}
+	f := C.bk_rfx_stream_submit_prepared3_copies(p.ptr, C.int(frame.Width), C.int(frame.Height), C.int(quality), &descriptors[0], (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(frame.Decisions))), (*C.uint32_t)(unsafe.Pointer(unsafe.SliceData(frame.Colors))), C.uint32_t(frame.Pending), (*C.uint32_t)(unsafe.Pointer(unsafe.SliceData(xy))), rectanglePtr, &handles[0])
+	runtime.KeepAlive(xy)
 	runtime.KeepAlive(frame)
 	if f == nil {
 		for _, i := range inputs {
@@ -232,10 +271,14 @@ func (p *nativeCPUStream) SubmitPrepared(frame gpuconv.PreparedFrame, quality in
 		return nil, fmt.Errorf("prepared native submission rejected")
 	}
 	for j, i := range inputs {
+		if handles[j] == nil {
+			i.pin.Unpin()
+			continue
+		}
 		i.ptr = handles[j]
 		p.inputs = append(p.inputs, i)
 	}
-	r := &nativeCPUStreamFrame{pool: p, ptr: f, onClose: frame.Release}
+	r := &nativeCPUStreamFrame{pool: p, ptr: f, onClose: frame.Release, comparison: &frame.Comparison}
 	p.frames[r] = true
 	return r, nil
 }

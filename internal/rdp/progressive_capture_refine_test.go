@@ -79,7 +79,7 @@ func progressiveCaptureTiles(t *testing.T, packet []byte) []progressiveCaptureTi
 // Keep a capture queued even inside every transport write. This reproduces a
 // source which never goes idle, independently of goroutine timing or sleeps.
 func TestProgressiveContinuousCaptureTileProgress(t *testing.T) {
-	for _, backend := range []string{"go", "native-scalar", "gpu", "gpu-surface", "metal-async"} {
+	for _, backend := range []string{"native-scalar", "gpu", "gpu-surface", "metal-async"} {
 		t.Run(backend, func(t *testing.T) {
 			if backend == "metal-async" && (runtime.GOOS != "darwin" || os.Getenv("ANYKVM_TEST_RDP_GPU") != "1") {
 				t.Skip("requires Metal")
@@ -91,7 +91,7 @@ func TestProgressiveContinuousCaptureTileProgress(t *testing.T) {
 			for _, changing := range []bool{false, true} {
 				t.Run(fmt.Sprintf("changing=%t", changing), func(t *testing.T) {
 					const w, h = 192, 64
-					e := &progressiveEncoder{first: true, quantization: 6, required: true}
+					e := referenceProgressiveEncoder(progressiveEncoder{first: true, quantization: 6, required: true})
 					var fixture *surfaceComputeFixture
 					if backend == "native-scalar" {
 						var err error
@@ -251,7 +251,7 @@ func TestProgressiveContinuousCaptureTileProgress(t *testing.T) {
 }
 
 func TestProgressiveCaptureRefinementBudget(t *testing.T) {
-	e := &progressiveEncoder{first: true, quantization: 6, refineBits: 2}
+	e := referenceProgressiveEncoder(progressiveEncoder{first: true, quantization: 6, refineBits: 2})
 	defer e.close()
 	const w, h = 128, 64
 	rects := []bitmapRect{{0, 0, 64, 64}, {64, 0, 64, 64}}
@@ -296,7 +296,7 @@ func TestProgressiveCaptureRefinementBudget(t *testing.T) {
 }
 
 func TestProgressiveChangingTileDoesNotStarveFinalPass(t *testing.T) {
-	e := &progressiveEncoder{w: 192, h: 64, pending: []bool{true, true, true}, stages: []uint8{1, 2, 2}}
+	e := referenceProgressiveEncoder(progressiveEncoder{w: 192, h: 64, pending: []bool{true, true, true}, stages: []uint8{1, 2, 2}})
 	for range 6 {
 		// A new FIRST repeatedly resets only the changing tile's stage.
 		e.pending[0], e.stages[0] = true, 1
@@ -312,7 +312,7 @@ func TestProgressiveChangingTileDoesNotStarveFinalPass(t *testing.T) {
 }
 
 func TestProgressiveCheckedCaptureRechecksACKCapacity(t *testing.T) {
-	e := &progressiveEncoder{first: true, quantization: 6, refineBits: 2}
+	e := referenceProgressiveEncoder(progressiveEncoder{first: true, quantization: 6, refineBits: 2})
 	defer e.close()
 	if _, err := e.encode(progressivePixels(64, 64, "noise"), 64, 64, []bitmapRect{{0, 0, 64, 64}}, 1); err != nil {
 		t.Fatal(err)

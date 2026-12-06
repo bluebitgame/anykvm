@@ -1,5 +1,11 @@
 package capture
 
+// CursorConfigurer controls cursor inclusion in captured pixels on the next open.
+// A visible cursor is rendered by the capture source for remote cursor mode.
+type CursorConfigurer interface {
+	SetHideCursor(bool)
+}
+
 // CursorState with no image and zero dimensions explicitly hides the protocol cursor.
 // A nil state leaves fallback behavior to the consumer.
 type CursorState struct {
@@ -13,6 +19,9 @@ type CursorState struct {
 	HotY          int  // hotspot Y relative to image
 	Changed       bool // set by Capture: true when state differs from previous capture
 	Premultiplied bool // BGRA color channels are multiplied by alpha
+	// ANDMask selects classic (destination AND mask) XOR image rendering.
+	// One byte per pixel, either 0 or 255; empty uses alpha blending.
+	ANDMask []byte
 	// Native display pixels corresponding to this cursor's raster scale.
 	// Zero for cursors without local display geometry.
 	SourceWidth, SourceHeight int

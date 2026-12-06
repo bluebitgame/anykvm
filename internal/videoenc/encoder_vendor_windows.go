@@ -1,4 +1,4 @@
-//go:build windows && cgo && !ffmpeg
+//go:build windows && cgo
 
 package videoenc
 
@@ -13,25 +13,27 @@ import (
 	"anykvm/internal/logging"
 	"anykvm/internal/videotiming"
 	"fmt"
+	"os"
 	"runtime"
 	"sync"
 	"unsafe"
 )
 
 type vendorEncoder struct {
-	mu                                        sync.Mutex
-	ptr                                       *C.bk_vendor_encoder
-	options                                   Options
-	name                                      string
-	header                                    []byte
-	first                                     bool
-	failed                                    error
-	gpuLogged, fallbackLogged, gpuUnavailable bool
+	mu                             sync.Mutex
+	ptr                            *C.bk_vendor_encoder
+	options                        Options
+	name                           string
+	header                         []byte
+	first                          bool
+	failed                         error
+	fallbackLogged, gpuUnavailable bool
+	asyncRecovery                  map[uint64]bool
 }
 
 // Vendor SDK headers are compiled in; their driver runtimes are loaded lazily.
 // No libavcodec initialization takes place on any of these paths.
-func openWindowsVendor(o Options, name string) (Encoder, error) {
+func openWindowsVendorNative(o Options, name string) (Encoder, error) {
 	if o.Codec != "h264" && o.Codec != "hevc" && o.Codec != "av1" {
 		return nil, ErrUnavailable
 	}
@@ -57,6 +59,12 @@ func openWindowsVendor(o Options, name string) (Encoder, error) {
 	if o.H264444 {
 		codec = 4
 	}
+	if err := o.QSV.Validate(); err != nil {
+		return nil, err
+	}
+	if o.QSV != (QSVOptions{}) && (vendor != 2 || o.Codec != "h264") {
+		return nil, fmt.Errorf("explicit QSV controls require native Intel H.264")
+	}
 	rate := o.Rate.Or(o.FPS)
 	adapterSet := C.int(0)
 	if o.WindowsAdapter.Set {
@@ -71,13 +79,25 @@ func openWindowsVendor(o Options, name string) (Encoder, error) {
 	if o.lowLatencyEnabled() {
 		lowLatency = 1
 	}
+	rdp := C.int(0)
+	if o.LegacyQSVRDP {
+		rdp = 1
+	}
+	cqp := C.int(0)
+	if o.QSV.Mode == "cqp" {
+		cqp = 1
+	}
 	ptr := C.bk_vendor_open(vendor, C.int(o.Width), C.int(o.Height), C.int(rate.Num), C.int(rate.Den),
-		C.int(o.Bitrate), codec, adapterSet, C.uint64_t(o.WindowsAdapter.LUID), timing, lowLatency, &msg[0], C.size_t(len(msg)))
+		C.int(o.Bitrate), codec, adapterSet, C.uint64_t(o.WindowsAdapter.LUID), timing, lowLatency, rdp, cqp, C.int(o.QSV.targetUsage()), C.int(o.QSV.defaultQP()), &msg[0], C.size_t(len(msg)))
 	if ptr == nil {
 		return nil, fmt.Errorf("%s native: %s", name, C.GoString(&msg[0]))
 	}
 	legacy := C.bk_vendor_legacy_qsv(ptr) != 0
 	compatibility := C.bk_vendor_compat_qsv(ptr) != 0
+	if legacy && o.WindowsAdapter.Set {
+		C.bk_vendor_close(ptr)
+		return nil, fmt.Errorf("desktop QSV requires GPU texture input; system-memory hardware encoding is disabled")
+	}
 	nativeName := name + "_native"
 	if legacy {
 		nativeName = "h264_qsv_legacy_native"
@@ -99,13 +119,97 @@ func openWindowsVendor(o Options, name string) (Encoder, error) {
 	}
 	e := &vendorEncoder{ptr: ptr, options: o, name: nativeName, first: true, gpuUnavailable: legacy}
 	e.header = mediaFoundationParameterSets(packet, o.Codec)
+	if compatibility && o.LegacyQSVRDP {
+		units, _ := mediaFoundationUnits(e.header, 4)
+		constrained := false
+		for _, nal := range units {
+			if len(nal) >= 4 && nal[0]&31 == 7 {
+				constrained = nal[1] == 66 && nal[2]&0x40 != 0
+			}
+		}
+		if !constrained {
+			C.bk_vendor_close(ptr)
+			return nil, fmt.Errorf("legacy QSV did not emit requested RDP constrained Baseline SPS")
+		}
+	}
 	if legacy {
 		logging.Infof("videoenc: %s uses CPU preprocessing and system-memory NV12 input with Intel hardware encoding", nativeName)
-	} else if compatibility {
-		logging.Infof("videoenc: %s accepts D3D11 shared BGRA -> VideoProcessor -> RT-only NV12 -> Quick Sync", nativeName)
 	}
 
+	if compatibility && o.WindowsAdapter.Set && os.Getenv("ANYKVM_QSV_ASYNC") == "1" {
+		return newNativeTexturePipeline(e, e.submitTexture, e.receiveTexture), nil
+	}
 	return e, nil
+}
+
+func (e *vendorEncoder) submitTexture(j textureJob) (bool, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var msg [512]C.char
+	force := C.int(0)
+	if j.force || e.first {
+		force = 1
+	}
+	result := C.bk_vendor_async_submit(e.ptr, C.uintptr_t(j.handle), C.int(j.rotation), force, C.int(j.qp), C.uint64_t(j.id), &msg[0], 512)
+	if result < 0 {
+		return false, fmt.Errorf("QSV async submit: %s", C.GoString(&msg[0]))
+	}
+	if result == 0 {
+		if e.asyncRecovery == nil {
+			e.asyncRecovery = make(map[uint64]bool)
+		}
+		e.asyncRecovery[j.id] = force != 0
+		e.first = false
+	}
+	return result == 0, nil
+}
+func (e *vendorEncoder) receiveTexture(wait bool) (*Packet, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var msg [512]C.char
+	var id C.uint64_t
+	var timing C.bk_vendor_timing
+	var output *C.uint8_t
+	var size C.size_t
+	w := C.int(0)
+	if wait {
+		w = 1
+	}
+	result := C.bk_vendor_async_receive(e.ptr, w, &id, &timing, &output, &size, &msg[0], 512)
+	if result < 0 {
+		return nil, fmt.Errorf("QSV async receive: %s", C.GoString(&msg[0]))
+	}
+	if result > 0 {
+		return nil, nil
+	}
+	force, known := e.asyncRecovery[uint64(id)]
+	delete(e.asyncRecovery, uint64(id))
+	if !known {
+		C.free(unsafe.Pointer(output))
+		return nil, fmt.Errorf("unknown QSV completion ID %d", id)
+	}
+	b, err := e.packet(output, size, force)
+	if err != nil {
+		return nil, err
+	}
+	t := nativeVendorTiming(timing)
+	return &Packet{ID: uint64(id), Buffer: b, Data: b.Bytes(), NativeTiming: t}, nil
+}
+
+func (e *vendorEncoder) ValidatePictureControl(p PictureControl) (int, error) {
+	if p.QPSet && e.name != "h264_qsv_native" && e.name != "h264_qsv_native_compat" {
+		return 0, fmt.Errorf("per-picture QP requires native QSV H.264")
+	}
+	return p.qsvQP(e.options.QSV)
+}
+
+// QSVMapStats are cumulative session counters, never per-frame GPU timings.
+func (e *vendorEncoder) QSVMapStats() (calls, ticks, maximum int64) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var a, b, c C.int64_t
+	C.bk_vendor_qsv_map_stats(e.ptr, &a, &b, &c)
+	return int64(a), int64(b), int64(c)
 }
 
 func (e *vendorEncoder) Name() string { return e.name }
@@ -118,10 +222,20 @@ func (e *vendorEncoder) LastNativeTiming() videotiming.Native {
 	}
 	var t C.bk_vendor_timing
 	C.bk_vendor_last_timing(e.ptr, &t)
-	return videotiming.Native{ConversionStart: int64(t.conversion_start), ConversionEnd: int64(t.conversion_end), EncodeSubmit: int64(t.encode_submit), EncodeComplete: int64(t.encode_complete)}
+	return *nativeVendorTiming(t)
+}
+
+func nativeVendorTiming(t C.bk_vendor_timing) *videotiming.Native {
+	return &videotiming.Native{ConversionStart: int64(t.conversion_start), ConversionEnd: int64(t.conversion_end),
+		EncodeSubmit: int64(t.encode_submit), EncodeComplete: int64(t.encode_complete),
+		InputWaitStart: int64(t.input_wait_start), InputWaitEnd: int64(t.input_wait_end), SubmitReturn: int64(t.submit_return),
+		SyncStart: int64(t.sync_start), OutputReady: int64(t.output_ready)}
 }
 
 func (e *vendorEncoder) EncodeOwned(nv12 []byte, forceIDR bool) (*framebuf.Buffer, error) {
+	if e.options.WindowsAdapter.Set {
+		return nil, fmt.Errorf("desktop hardware encoder requires GPU texture input; CPU pixel upload is disabled")
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.ptr == nil {
@@ -156,6 +270,14 @@ func (e *vendorEncoder) EncodeOwned(nv12 []byte, forceIDR bool) (*framebuf.Buffe
 }
 
 func (e *vendorEncoder) EncodeD3D11TextureOwned(handle uintptr, rotation int, forceIDR bool) (*framebuf.Buffer, bool, error) {
+	return e.EncodeD3D11TextureControlled(handle, rotation, forceIDR, PictureControl{})
+}
+
+func (e *vendorEncoder) EncodeD3D11TextureControlled(handle uintptr, rotation int, forceIDR bool, control PictureControl) (*framebuf.Buffer, bool, error) {
+	qp, err := e.ValidatePictureControl(control)
+	if err != nil {
+		return nil, true, err
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.ptr == nil {
@@ -174,7 +296,7 @@ func (e *vendorEncoder) EncodeD3D11TextureOwned(handle uintptr, rotation int, fo
 	if forceIDR || e.first {
 		force = 1
 	}
-	result := C.bk_vendor_encode_texture(e.ptr, C.uintptr_t(handle), C.int(rotation), force, &output, &size, &msg[0], C.size_t(len(msg)))
+	result := C.bk_vendor_encode_texture(e.ptr, C.uintptr_t(handle), C.int(rotation), force, C.int(qp), &output, &size, &msg[0], C.size_t(len(msg)))
 	if result > 0 {
 		C.free(unsafe.Pointer(output))
 		e.gpuUnavailable = true
@@ -188,10 +310,6 @@ func (e *vendorEncoder) EncodeD3D11TextureOwned(handle uintptr, rotation int, fo
 		C.free(unsafe.Pointer(output))
 		e.failed = fmt.Errorf("%s GPU texture: %s", e.name, C.GoString(&msg[0]))
 		return nil, true, e.failed
-	}
-	if !e.gpuLogged {
-		logging.Infof("videoenc: %s D3D11 shared texture -> GPU NV12 -> hardware encoder (no desktop pixel readback)", e.name)
-		e.gpuLogged = true
 	}
 	data, err := e.packet(output, size, force != 0)
 	return data, true, err

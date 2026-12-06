@@ -3,6 +3,7 @@ package gpuconv
 import "anykvm/internal/framebuf"
 
 import "fmt"
+import "image"
 
 // FramePreprocessor owns one ordered consumer baseline. Consumers must preserve
 // submission order, including empty results. A failed result ends that baseline;
@@ -20,9 +21,14 @@ type FramePreparation interface {
 	Close()
 }
 type FramePreparationOptions struct {
-	Planar420        bool // BGRA FIRST payloads may be exported as Planar YCoCg420.
-	PixelTolerance   int  // CPU BGRA accumulated error bound; copy and solid tests stay exact.
-	MetadataOnly     bool // CPU consumers which already own pixels can omit a compact copy.
+	DirtyRectangles  []image.Rectangle
+	FilterRectangles bool
+	TrustedCopies    []SurfaceMove
+	CandidateTiles   []uint32 // CPU comparison candidates from a continuous capture interval.
+	FilterCandidates bool     // CPU only; an empty valid set skips comparison, not refinement.
+	Planar420        bool     // BGRA FIRST payloads may be exported as Planar YCoCg420.
+	PixelTolerance   int      // CPU BGRA accumulated error bound; copy and solid tests stay exact.
+	MetadataOnly     bool     // CPU consumers which already own pixels can omit a compact copy.
 	FirstQuality     ProgressiveQuality
 	RefinementBudget int
 }
@@ -50,13 +56,15 @@ func (f PixelFormat) TileBytes() int {
 }
 
 type PreparedFrame struct {
+	CopySources   []SurfaceMove
+	Comparison    ComparisonStats
 	Format        PixelFormat
 	Width, Height int
 	Decisions     []TileDecision
 	Colors        []uint32
-	Passes        [3]PreparedPass
+	Passes        [4]PreparedPass
 	Pending       uint32
-	readbacks     [3]*framebuf.Lease
+	readbacks     [4]*framebuf.Lease
 }
 
 // Release frees borrowed native pixels after encoding or reconstruction. Copies
@@ -72,6 +80,7 @@ func (f PreparedFrame) Release() {
 // shares a single ownership lease across repeated Wait calls and frame copies.
 type PreparedFrameResult interface{ Wait() (PreparedFrame, error) }
 type preparedFrameResult struct {
+	moves  []SurfaceMove
 	source ProgressiveFrameResult
 	w, h   int
 	format PixelFormat
@@ -84,6 +93,7 @@ func (r *preparedFrameResult) Wait() (PreparedFrame, error) {
 		return PreparedFrame{}, err
 	}
 	f, err := preparedFrameOutputFormat(out, r.w, r.h, r.format)
+	f.CopySources = r.moves
 	if err != nil {
 		out.Release()
 	}
@@ -93,7 +103,7 @@ func preparedFrameOutput(out ProgressiveFrameOutput, w, h int) (PreparedFrame, e
 	return preparedFrameOutputFormat(out, w, h, PixelBGRA)
 }
 func preparedFrameOutputFormat(out ProgressiveFrameOutput, w, h int, format PixelFormat) (PreparedFrame, error) {
-	f := PreparedFrame{Format: format, Width: w, Height: h, Decisions: out.Decisions, Colors: out.Colors, Pending: out.Pending, readbacks: out.readbacks}
+	f := PreparedFrame{Comparison: out.Comparison, Format: format, Width: w, Height: h, Decisions: out.Decisions, Colors: out.Colors, Pending: out.Pending, readbacks: out.readbacks}
 	n := ((w + 63) / 64) * ((h + 63) / 64)
 	if w < 1 || h < 1 || format > PixelYCoCg420 || len(f.Decisions) != n || len(f.Colors) != n || f.Pending > uint32(n) {
 		return PreparedFrame{}, fmt.Errorf("invalid GPU preprocessing geometry")
@@ -160,7 +170,7 @@ func (p *FramePreprocessor) Submit(s *Surface, w, h int, force bool, moves []Sur
 	if planar && (o.FirstQuality != ProgressiveQuality100 || o.RefinementBudget != 0) {
 		return nil, fmt.Errorf("Planar preprocessing requires complete FIRST tiles")
 	}
-	result, err := p.compute.SubmitSurfaceFrame(s, w, h, force, moves, ProgressiveFrameOptions{Quantization: 6, FirstQuality: o.FirstQuality, RefinementBudget: o.RefinementBudget, Planar420: planar})
+	result, err := p.compute.SubmitSurfaceFrame(s, w, h, force, moves, ProgressiveFrameOptions{Quantization: 6, FirstQuality: o.FirstQuality, RefinementBudget: o.RefinementBudget, Planar420: planar, TrustedCopies: o.TrustedCopies, DirtyRectangles: o.DirtyRectangles, FilterRectangles: o.FilterRectangles})
 	if err != nil {
 		return nil, err
 	}
@@ -168,5 +178,5 @@ func (p *FramePreprocessor) Submit(s *Surface, w, h int, force bool, moves []Sur
 	if planar {
 		format = PixelYCoCg420
 	}
-	return &preparedFrameResult{source: result, w: w, h: h, format: format}, nil
+	return &preparedFrameResult{source: result, w: w, h: h, format: format, moves: MergeSurfaceMoves(moves, o.TrustedCopies)}, nil
 }

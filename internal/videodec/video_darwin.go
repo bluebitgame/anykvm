@@ -19,6 +19,7 @@ import (
 	"unsafe"
 
 	"anykvm/internal/avmedia"
+	"anykvm/internal/logging"
 )
 
 type SystemDecoder struct {
@@ -75,9 +76,10 @@ func (d *SystemDecoder) Decode(data []byte) (*avmedia.Frame, error) {
 		status := C.anykvm_airplay_video_configure(d.ptr, (*C.uint8_t)(unsafe.Pointer(&sps[0])), C.size_t(len(sps)), (*C.uint8_t)(unsafe.Pointer(&pps[0])), C.size_t(len(pps)))
 		if status != 0 {
 			d.configured = false
-			return nil, fmt.Errorf("video: VideoToolbox initialization: %d", int(status))
+			return nil, fmt.Errorf("video: hardware VideoToolbox initialization: %d (software fallback disabled)", int(status))
 		}
 		d.sps, d.pps, d.configured = append([]byte(nil), sps...), append([]byte(nil), pps...), true
+		logging.Infof("video: H.264 VideoToolbox decoder hardware acceleration verified")
 	}
 	if len(packet) == 0 {
 		return nil, nil

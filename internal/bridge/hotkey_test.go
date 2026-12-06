@@ -2,31 +2,37 @@ package bridge
 
 import "testing"
 
-func TestHotkeyMatcher_AltDigit(t *testing.T) {
-	h := NewHotkeyMatcher("alt", 10)
-
-	// Alt+1 should match machine 0.
-	idx, matched := h.CheckKeyDown(hidKeyAltLeft)
-	if matched {
-		t.Fatal("Alt key alone should not match")
-	}
-
-	idx, matched = h.CheckKeyDown(0x1E) // Digit1
-	if !matched {
-		t.Fatal("Alt+1 should match")
-	}
-	if idx != 0 {
-		t.Fatalf("Alt+1 should match machine 0, got %d", idx)
-	}
-
-	// Release Digit1 should be swallowed.
-	if !h.CheckKeyRelease(0x1E) {
-		t.Fatal("Digit1 release should be swallowed")
-	}
-
-	// Release AltLeft should be swallowed (part of hotkey combo).
-	if !h.CheckKeyRelease(hidKeyAltLeft) {
-		t.Fatal("Alt release after hotkey should be swallowed")
+func TestHotkeyMatcherMatchesAndConsumesRelease(t *testing.T) {
+	for _, tc := range []struct {
+		name, mod     string
+		keys          []uint8
+		digit         uint8
+		machines, idx int
+	}{
+		{"left Alt+1", "alt", []uint8{hidKeyAltLeft}, 0x1e, 10, 0},
+		{"right Alt+2", "alt", []uint8{hidKeyAltRight}, 0x1f, 5, 1},
+		{"Alt+0", "alt", []uint8{hidKeyAltLeft}, 0x27, 10, 9},
+		{"Ctrl+Alt+5", "ctrl+alt", []uint8{hidKeyCtrlLeft, hidKeyAltLeft}, 0x22, 10, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := NewHotkeyMatcher(tc.mod, tc.machines)
+			for _, key := range tc.keys {
+				if _, matched := h.CheckKeyDown(key); matched {
+					t.Fatal("modifier alone selected a target")
+				}
+			}
+			if idx, matched := h.CheckKeyDown(tc.digit); !matched || idx != tc.idx {
+				t.Fatalf("matched=%v target=%d, want target=%d", matched, idx, tc.idx)
+			}
+			if !h.CheckKeyRelease(tc.digit) {
+				t.Fatal("matched digit release was not consumed")
+			}
+			for _, key := range tc.keys {
+				if !h.CheckKeyRelease(key) {
+					t.Fatalf("matched modifier %x release was not consumed", key)
+				}
+			}
+		})
 	}
 }
 
@@ -50,56 +56,6 @@ func TestHotkeyMatcher_AltNoMatch(t *testing.T) {
 	// Release Alt: not swallowed (no hotkey matched).
 	if h.CheckKeyRelease(hidKeyAltLeft) {
 		t.Fatal("Alt release without hotkey should NOT be swallowed")
-	}
-}
-
-func TestHotkeyMatcher_AltRight(t *testing.T) {
-	h := NewHotkeyMatcher("alt", 5)
-
-	// AltRight+2 should match machine 1.
-	h.CheckKeyDown(hidKeyAltRight)
-
-	idx, matched := h.CheckKeyDown(0x1F) // Digit2
-	if !matched {
-		t.Fatal("RightAlt+2 should match")
-	}
-	if idx != 1 {
-		t.Fatalf("RightAlt+2 should match machine 1, got %d", idx)
-	}
-
-	if !h.CheckKeyRelease(0x1F) {
-		t.Fatal("Digit2 release should be swallowed")
-	}
-	if !h.CheckKeyRelease(hidKeyAltRight) {
-		t.Fatal("RightAlt release after hotkey should be swallowed")
-	}
-}
-
-func TestHotkeyMatcher_Digit0(t *testing.T) {
-	h := NewHotkeyMatcher("alt", 10)
-
-	h.CheckKeyDown(hidKeyAltLeft)
-	idx, matched := h.CheckKeyDown(0x27) // Digit0
-	if !matched {
-		t.Fatal("Alt+0 should match")
-	}
-	if idx != 9 {
-		t.Fatalf("Alt+0 should match machine 9, got %d", idx)
-	}
-}
-
-func TestHotkeyMatcher_CtrlAlt(t *testing.T) {
-	h := NewHotkeyMatcher("ctrl+alt", 10)
-
-	h.CheckKeyDown(hidKeyCtrlLeft)
-	h.CheckKeyDown(hidKeyAltLeft)
-
-	idx, matched := h.CheckKeyDown(0x22) // Digit5
-	if !matched {
-		t.Fatal("Ctrl+Alt+5 should match")
-	}
-	if idx != 4 {
-		t.Fatalf("Ctrl+Alt+5 should match machine 4, got %d", idx)
 	}
 }
 

@@ -9,6 +9,7 @@
 #include <mutex>
 #include <thread>
 #include <vector>
+#include "binary_stdio.h"
 #define _Static_assert static_assert
 #include "../../gpuconv/jpeg_layout.h"
 #undef _Static_assert
@@ -258,6 +259,7 @@ bool checkDCT() {
 }
 
 int main() {
+    if (!binaryStdio()) return 1;
     if (!checkDCT()) return 7;
     std::cin.read((char *)&width,4);std::cin.read((char *)&height,4);
     uint quantization[128];

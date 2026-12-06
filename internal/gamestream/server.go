@@ -28,6 +28,7 @@ import (
 type PairingRequest struct{ ClientName, Address string }
 
 type Config struct {
+	CurrentTarget                func() int // Reports the bridge's current zero-based target index.
 	EnableH264444, EnableHEVC444 bool
 	YUV444Enabled                func() bool // Optional global preference, sampled during negotiation.
 	Supports444                  func(machineIndex int, codec string) bool
@@ -37,9 +38,11 @@ type Config struct {
 	SupportsAV1                  func(machineIndex int) bool
 	EnableHEVC                   bool // explicit opt-in; hardware support alone must not enable HEVC
 	SupportsHEVC                 func(machineIndex int) bool
+	InputCapabilities            func(machineIndex int) uint32
 	VideoPacingMbps              int // UDP burst ceiling; 0 uses twice the negotiated video bitrate.
 	HTTPAddr                     string
 	HTTPSAddr                    string
+	SinglePort                   bool // Share HTTP/HTTPS/RTSP and media/control on one TCP/UDP port.
 	StateFile                    string
 	Name                         string
 	Machines                     []string
@@ -50,7 +53,8 @@ type Config struct {
 	// MachineAudio enables audio encoding for each configured target; omitted entries disable it.
 	MachineAudio []bool
 	// ClientOS overrides client OS by paired certificate SHA-256 fingerprint.
-	ClientOS map[string]string
+	ClientOS                   map[string]string
+	DisableAutoShortcutMapping bool // Default false; only Apple clients on Windows/Linux map Cmd shortcuts.
 	// WrapClientHID creates an optional per-session input mapper. Nil (or a nil
 	// result) keeps HID unchanged. The wrapper must forward mouse events and
 	// handle matched key releases, including disconnect cleanup. It must not
@@ -68,8 +72,10 @@ type Config struct {
 	// A local encoder can transition from a placeholder to passive raw capture
 	// without reopening the sender. Nil retains the restart-based default.
 	OnVideoPlaceholderAllowed func() bool
-	OnStreamStop              func()
-	HID                       bridge.HIDSender
+	// True for an encoded upstream that cannot honor the client's FPS/bitrate.
+	SourceRateUncontrolled func() bool
+	OnStreamStop           func()
+	HID                    bridge.HIDSender
 }
 
 type app struct {
@@ -112,6 +118,7 @@ func writeResponse(w http.ResponseWriter, r response) {
 
 type Server struct {
 	cfg                         Config
+	targetsMu                   sync.RWMutex
 	apps                        []app
 	cert                        tls.Certificate
 	mu                          sync.Mutex
@@ -127,7 +134,8 @@ type Server struct {
 	streamMu                    sync.Mutex
 	session                     *streamSession
 	rtspListener                net.Listener
-	videoSocket, audioSocket    *net.UDPConn
+	videoSocket, audioSocket    mediaSocket
+	tcpMux                      *tcpMux
 	control                     *native.Host
 	rtspPort, controlPort       int
 	streamWorkers, rtspHandlers sync.WaitGroup
@@ -157,33 +165,21 @@ func NewServer(cfg Config) (*Server, error) {
 	if len(cfg.Machines) == 0 {
 		return nil, errors.New("GameStream needs at least one target")
 	}
-	apps := make([]app, 0, len(cfg.Machines))
-	ids := make(map[int]bool)
-	for _, name := range cfg.Machines {
-		if strings.TrimSpace(name) == "" {
-			return nil, errors.New("GameStream targets need nonempty names")
-		}
-		// Stable across reordering; fail rather than silently route a collision.
-		h := sha256.Sum256([]byte(name))
-		id := int(binary.BigEndian.Uint32(h[:4]) & 0x7fffffff)
-		if id == 0 {
-			id = 1
-		}
-		if ids[id] {
-			return nil, fmt.Errorf("duplicate GameStream target name or app ID: %q", name)
-		}
-		ids[id] = true
-		apps = append(apps, app{Title: name, ID: id})
+
+	apps, err := targetApps(cfg.Machines)
+	if err != nil {
+		return nil, err
 	}
 	state, cert, err := loadIdentity(cfg.StateFile)
 	if err != nil {
 		return nil, fmt.Errorf("GameStream identity: %w", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Server{cfg: cfg, apps: apps, state: state, cert: cert, ctx: ctx, cancel: cancel}, nil
+	s := &Server{cfg: cfg, apps: apps, state: state, cert: cert, ctx: ctx, cancel: cancel}
+	return s, nil
 }
 
-// Start binds both listeners before serving, so a port conflict leaves no
+// Start binds all public sockets before serving, so a port conflict leaves no
 // partially running host. A Server can be started once and closed repeatedly.
 func (s *Server) Start() error {
 	s.lifeMu.Lock()
@@ -195,16 +191,27 @@ func (s *Server) Start() error {
 	if err != nil {
 		return err
 	}
-	secure, err := net.Listen("tcp", s.cfg.HTTPSAddr)
-	if err != nil {
-		plain.Close()
-		return err
+	var secure net.Listener
+	if s.cfg.SinglePort {
+		s.tcpMux = newTCPMux(plain)
+		plain, secure = s.tcpMux.routes[0], s.tcpMux.routes[1]
+		s.rtspListener = s.tcpMux.routes[2]
+		s.rtspPort = plain.Addr().(*net.TCPAddr).Port
+	} else {
+		secure, err = net.Listen("tcp", s.cfg.HTTPSAddr)
+		if err != nil {
+			plain.Close()
+			return err
+		}
 	}
 	s.httpPort = plain.Addr().(*net.TCPAddr).Port
 	s.httpsPort = secure.Addr().(*net.TCPAddr).Port
 	if s.cfg.OnStreamStart != nil {
 		ip, baseText, _ := net.SplitHostPort(s.cfg.HTTPAddr)
 		base, _ := strconv.Atoi(baseText)
+		if s.cfg.SinglePort {
+			base = s.httpPort
+		}
 		if err := s.bindStreaming(ip, base); err != nil {
 			plain.Close()
 			secure.Close()
@@ -233,6 +240,14 @@ func (s *Server) Start() error {
 			}
 		}(listener, srv)
 	}
+	if s.tcpMux != nil {
+		go s.tcpMux.serve()
+	}
+	mode := "multiport"
+	if s.cfg.SinglePort {
+		mode = "singleport"
+	}
+	logging.Infof("gamestream: listening on %s mode=%s HTTPS=%d RTSP=%d control=%d", plain.Addr(), mode, s.httpsPort, s.rtspPort, s.controlPort)
 	return nil
 }
 
@@ -308,7 +323,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		switch r.URL.Path {
 		case "/applist":
-			writeResponse(w, response{Code: 200, Apps: s.apps})
+			apps, _, _ := s.targetSnapshot()
+			writeResponse(w, response{Code: 200, Apps: apps})
 		case "/appasset":
 			s.appAsset(w, r)
 		case "/launch", "/resume":
@@ -335,7 +351,10 @@ func (s *Server) serverInfo(w http.ResponseWriter, r *http.Request, auth bool) {
 		game, state = strconv.Itoa(x.appID), "SUNSHINE_SERVER_BUSY"
 	}
 	codecMask, hevcPixels := 1, "0"
-	for i := range s.cfg.Machines {
+	s.targetsMu.RLock()
+	machineCount := len(s.cfg.Machines)
+	s.targetsMu.RUnlock()
+	for i := 0; i < machineCount; i++ {
 		if s.supports444(i, "h264") {
 			codecMask |= 0x00040000
 		}
@@ -351,7 +370,9 @@ func (s *Server) serverInfo(w http.ResponseWriter, r *http.Request, auth bool) {
 			codecMask |= 0x10000
 		}
 	}
-	reply(w, 200, "", "hostname", s.cfg.Name, "appversion", "7.1.431.0", "GfeVersion", "3.23.0.74",
+	// Moonlight uses a negative fourth version component to negotiate the
+	// Sunshine control encryption extension, which permits recurring feedback.
+	reply(w, 200, "", "hostname", s.cfg.Name, "appversion", "7.1.431.-1", "GfeVersion", "3.23.0.74",
 		"uniqueid", s.state.ID, "HttpsPort", strconv.Itoa(s.httpsPort), "ExternalPort", strconv.Itoa(s.httpPort),
 		"LocalIP", ip, "mac", "00:00:00:00:00:00", "PairStatus", paired,
 		"currentgame", game, "state", state, "MaxLumaPixelsHEVC", hevcPixels, "ServerCodecModeSupport", strconv.Itoa(codecMask))
@@ -374,4 +395,30 @@ func (s *Server) supports444(machine int, codec string) bool {
 		enabled = s.cfg.YUV444Enabled() && (codec == "h264" || codec == "hevc" && s.cfg.EnableHEVC)
 	}
 	return enabled && s.cfg.Supports444(machine, codec)
+}
+
+func targetApps(names []string) ([]app, error) {
+	if len(names) == 0 {
+		return nil, errors.New("GameStream needs at least one target")
+	}
+	apps := make([]app, 0, len(names))
+	ids := make(map[int]bool)
+	for _, name := range names {
+		if strings.TrimSpace(name) == "" {
+			return nil, errors.New("GameStream targets need nonempty names")
+		}
+		// Stable across reordering and restarts. A cover-format version change
+		// gives clients a fresh cache entry without changing the target name.
+		h := sha256.Sum256([]byte(machineArtworkVersion + "\x00" + name))
+		id := int(binary.BigEndian.Uint32(h[:4]) & 0x7fffffff)
+		if id == 0 {
+			id = 1
+		}
+		if ids[id] {
+			return nil, fmt.Errorf("duplicate GameStream target name or app ID: %q", name)
+		}
+		ids[id] = true
+		apps = append(apps, app{Title: name, ID: id})
+	}
+	return apps, nil
 }

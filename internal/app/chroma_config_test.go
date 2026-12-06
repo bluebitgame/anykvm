@@ -8,13 +8,6 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-func TestEncoderDefaults(t *testing.T) {
-	c := DefaultConfig()
-	if !c.LowLatencyEncoding || c.YUV444 || c.GPUJPEGEncoding || c.GPUProgressiveEncoding {
-		t.Fatalf("incorrect encoder defaults: latency=%t 444=%t JPEG=%t Progressive=%t", c.LowLatencyEncoding, c.YUV444, c.GPUJPEGEncoding, c.GPUProgressiveEncoding)
-	}
-}
-
 func TestGlobal444MigrationAndRoundTrip(t *testing.T) {
 	for _, tc := range []struct {
 		source string

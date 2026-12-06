@@ -47,9 +47,12 @@ func (b *liteBits) read(n int) (int, error) {
 		return 0, fmt.Errorf("%w: truncated RDP8 Lite token", errProtocol)
 	}
 	v := 0
-	for i := 0; i < n; i++ {
-		v = v<<1 | int((b.data[b.pos/8]>>uint(7-b.pos%8))&1)
-		b.pos++
+	for n > 0 {
+		available := 8 - b.pos%8
+		take := min(n, available)
+		v = v<<uint(take) | int(b.data[b.pos/8]>>uint(available-take))&((1<<uint(take))-1)
+		b.pos += take
+		n -= take
 	}
 	return v, nil
 }

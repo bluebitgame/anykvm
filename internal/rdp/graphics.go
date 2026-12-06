@@ -42,6 +42,13 @@ func (codec displayCodec) String() string {
 }
 
 func (c *client) sendVC(p []byte) error {
+	if len(p) >= 2 && p[1] == gfxChannel && (p[0]>>4 == 2 || p[0]>>4 == 3) {
+		c.graphicsSendMu.Lock()
+		defer c.graphicsSendMu.Unlock()
+		if conn := c.graphicsUDP(); conn != nil {
+			return writeTunnel(conn, 2, p)
+		}
+	}
 	return c.sendStaticVC(c.data.dvc, p)
 }
 
@@ -103,7 +110,10 @@ func (c *client) handleVC(p []byte) error {
 		return fmt.Errorf("%w: incomplete static-channel message (%d of %d bytes)", errProtocol, len(c.vcBuf), total)
 	}
 	c.vcTotal = 0
-	if err := c.handleDVC(c.vcBuf); err != nil {
+	c.dvcReadMu.Lock()
+	err := c.handleDVC(c.vcBuf)
+	c.dvcReadMu.Unlock()
+	if err != nil {
 		return fmt.Errorf("static-channel flags=%#x length=%d: %w", flags, total, err)
 	}
 	return nil
@@ -127,6 +137,9 @@ func dvcInteger(p []byte, width byte) (uint32, []byte, error) {
 func (c *client) handleDVC(p []byte) error {
 	if len(p) == 0 {
 		return fmt.Errorf("%w: empty DVC message", errProtocol)
+	}
+	if p[0]>>4 == 9 {
+		return c.handleSoftSyncResponse(p)
 	}
 	header := p[0]
 	p = p[1:]
@@ -152,9 +165,11 @@ func (c *client) handleDVC(p []byte) error {
 		}
 		if c.s.cfg.OnDesktopResize != nil {
 			c.dispCreated = true
-			return c.sendVC(join([]byte{0x10, dispChannel}, []byte("Microsoft::Windows::RDS::DisplayControl\x00")))
+			if err := c.sendVC(join([]byte{0x10, dispChannel}, []byte("Microsoft::Windows::RDS::DisplayControl\x00"))); err != nil {
+				return err
+			}
 		}
-		return nil
+		return c.createExtensionChannels()
 	}
 	ch, p, err := dvcInteger(p, header&3)
 	if err != nil {
@@ -162,6 +177,18 @@ func (c *client) handleDVC(p []byte) error {
 	}
 	if ch == dispChannel {
 		return c.handleDisplayDVC(header, p)
+	}
+	if ch == gamepadChannel && c.gamepad != nil && c.gamepad.requested {
+		return c.handleExtensionDVC(c.gamepad, gamepadChannel, header, p)
+	}
+	if ch == cursorChannel && c.cursorExtension != nil && c.cursorExtension.requested {
+		return c.handleExtensionDVC(c.cursorExtension, cursorChannel, header, p)
+	}
+	if ch == videoChannel && c.videoExtension != nil && c.videoExtension.requested {
+		return c.handleExtensionDVC(c.videoExtension, videoChannel, header, p)
+	}
+	if ch == inputChannel && c.inputExtension != nil && c.inputExtension.requested {
+		return c.handleDigitizerDVC(header, p)
 	}
 	if ch != gfxChannel || !c.gfxCreated {
 		return fmt.Errorf("%w: DVC command=%#x channel=%d, graphics requested=%t", errProtocol, cmd, ch, c.gfxCreated)
@@ -175,6 +202,7 @@ func (c *client) handleDVC(p []byte) error {
 			return fmt.Errorf("client rejected the RDPGFX channel (HRESULT=%#08x)", status)
 		}
 		c.gfxOpen = true
+		return c.trySwitchUDP()
 	case 2, 6:
 		if !c.gfxOpen {
 			return fmt.Errorf("%w: DVC data-first before create response", errProtocol)
@@ -216,7 +244,6 @@ func (c *client) handleDVC(p []byte) error {
 	default:
 		return fmt.Errorf("%w: unsupported DVC command=%#x header=%#x", errProtocol, cmd, header)
 	}
-	return nil
 }
 
 func (c *client) appendGFX(p []byte) error {
@@ -412,6 +439,25 @@ func (c *client) handleGFX(p []byte) error {
 			if c.ready {
 				return fmt.Errorf("%w: repeated GFX capability advertisement", errProtocol)
 			}
+			if c.s.cfg.OnSessionStartResult != nil && c.s.cfg.GraphicsPassthrough != nil && c.s.cfg.GraphicsPassthrough() {
+				if err := validateGraphicsCapabilities(body); err != nil {
+					return err
+				}
+				c.relayOptions.Capabilities = bytes.Clone(body)
+				c.relayOptions.PointerCapabilities = bytes.Clone(c.pointerCapabilities)
+				c.relayOptions.PointerFastPath = c.pointerFastPath
+				c.relayOptions.Pointer = c.relayPointer
+				c.pointerInitializing.Store(true)
+				c.codec = codecPlanar // Bridge startup label; no local encoder is used.
+				logging.Infof("rdp: %s: forwarding complete RDPGFX capabilities upstream (%d sets, %d bytes)", c.conn.RemoteAddr(), le.Uint16(body), len(body))
+				if err := c.activate(); err != nil {
+					return err
+				}
+				if err := c.trySwitchUDP(); err != nil {
+					return err
+				}
+				continue
+			}
 			runtime := c.s.runtimeConfig()
 			allowed := DefaultCodecOptions()
 			if runtime.AllowedCodecs != nil {
@@ -436,9 +482,15 @@ func (c *client) handleGFX(p []byte) error {
 			if err := c.activate(); err != nil {
 				return err
 			}
+			if err := c.trySwitchUDP(); err != nil {
+				return err
+			}
 		case 0xd:
 			if !c.ready || len(body) != 12 {
 				return fmt.Errorf("%w: GFX frame-ack length %d, ready=%t", errProtocol, len(body), c.ready)
+			}
+			if le.Uint32(body[4:]) <= 8 {
+				logging.Infof("rdp: graphics ACK frame=%d queue=%d decoded=%d", le.Uint32(body[4:]), le.Uint32(body), le.Uint32(body[8:]))
 			}
 			if err := c.acknowledgeFrame(le.Uint32(body[4:]), le.Uint32(body)); err != nil {
 				return err
@@ -523,12 +575,36 @@ func graphicsFrame(data []byte, w, h int, id uint32, timestamp time.Time) []byte
 // Keep the AU separate from its small headers. The sender borrows all parts
 // through completion; callers must retain or copy mutable capture storage.
 func graphicsFrameParts(data []byte, w, h int, id uint32, timestamp time.Time) [][]byte {
+	return graphicsAVCFrameParts(data, w, h, id, timestamp, false, false)
+}
+
+const avcRenderSurface = 0xfffd
+
+func graphicsAVCFrameParts(data []byte, w, h int, id uint32, timestamp time.Time, separate, legacy bool) [][]byte {
 	rect := join(u16(0), u16(0), u16(w), u16(h))
-	avc := join(u32(1), rect, []byte{22, 100})
-	wire := join(u16(1), u16(0xb), []byte{0x20}, rect, u32(uint32(len(avc)+len(data))), avc)
+	// MS-RDPEGFX AVC metadata must describe whether this region refines a
+	// previous picture. Keep recovery pictures independent, including IDRs
+	// after resize/session recovery, rather than deriving this from frame ID.
+	quant := byte(22)
+	if legacy {
+		quant = legacyQSVQuant(data)
+	}
+	avc := join(u32(1), rect, []byte{quant, 100})
+	surface, wireRect := 1, rect
+	if separate {
+		surface = avcRenderSurface
+		wireRect = join(u16(0), u16(0), u16((w+15)&^15), u16((h+15)&^15))
+	}
+	wire := join(u16(surface), u16(0xb), []byte{0x20}, wireRect, u32(uint32(len(avc)+len(data))), avc)
 	header := gfxPDU(1, wire)
 	le.PutUint32(header[4:], uint32(len(header)+len(data)))
-	return [][]byte{graphicsStartFrame(id, timestamp), header, data, gfxPDU(0xc, u32(id))}
+	parts := [][]byte{graphicsStartFrame(id, timestamp), header, data}
+	if separate {
+		// Keep the decoded padding off the mapped surface. The copy is part of
+		// this logical frame and must complete before display/acknowledgment.
+		parts = append(parts, gfxPDU(5, join(u16(avcRenderSurface), u16(1), rect, u16(1), u16(0), u16(0))))
+	}
+	return append(parts, gfxPDU(0xc, u32(id)))
 }
 
 func (c *client) frameWindowFull() bool {
@@ -537,6 +613,19 @@ func (c *client) frameWindowFull() bool {
 	return c.graphicsWindowFull(time.Now(), false)
 }
 
+// Snapshot the condition and its notification under the same lock. The legacy
+// ACK channel also wakes idle rendering, which must not steal a sender's wakeup.
+func (c *client) graphicsWindowWait() <-chan struct{} {
+	c.ackMu.Lock()
+	defer c.ackMu.Unlock()
+	if !c.graphicsWindowFull(time.Now(), false) {
+		return nil
+	}
+	if c.ackChanged == nil {
+		c.ackChanged = make(chan struct{})
+	}
+	return c.ackChanged
+}
 func (c *client) waitWindow() error {
 	var timer *time.Timer
 	defer func() {
@@ -545,7 +634,8 @@ func (c *client) waitWindow() error {
 		}
 	}()
 	for {
-		if !c.frameWindowFull() {
+		wake := c.graphicsWindowWait()
+		if wake == nil {
 			return nil
 		}
 		if timer == nil {
@@ -556,9 +646,12 @@ func (c *client) waitWindow() error {
 		select {
 		case <-c.done:
 			return nil
-		case <-c.ack:
+		case <-wake:
 		case <-timer.C:
-			return errors.New("graphics frame acknowledgment timed out")
+			if !c.frameWindowFull() {
+				return nil
+			}
+			return fmt.Errorf("graphics frame acknowledgment timed out: %s; transport %s", c.graphicsFlowStatus(), c.graphicsTransportStatus())
 		}
 	}
 }

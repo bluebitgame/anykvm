@@ -1,17 +1,43 @@
 package gamestream
 
 import (
-	"anykvm/internal/netstats"
-	"anykvm/internal/videoclock"
 	"context"
 	"net"
 	"time"
+
+	"anykvm/internal/bridge"
+	"anykvm/internal/netstats"
+	"anykvm/internal/videoclock"
 )
+
+// Frame scheduling is separate from source timestamps and packet burst pacing.
+// The production path uses real time; tests can drive frame deadlines explicitly.
+type videoFrameSchedule interface {
+	Now() time.Time
+	Wait(context.Context, time.Time) error
+}
+
+type wallVideoFrameSchedule struct{}
+
+func (wallVideoFrameSchedule) Now() time.Time { return time.Now() }
+func (wallVideoFrameSchedule) Wait(ctx context.Context, due time.Time) error {
+	return waitVideoPacing(ctx, due)
+}
 
 // Retain the local adapter for existing senders; timing policy is shared with RDP.
 type sourceFramePacer struct {
 	fps   int
 	clock videoclock.Pacer
+}
+
+func (p *sourceFramePacer) reserveFrame(frame bridge.Frame, now time.Time) time.Time {
+	if frame.CaptureScalesOutput || frame.VirtualDesktop {
+		// Native desktop encoding is live and backpressured. Cap catch-up
+		// without anchoring later sends to an old startup picture. Source
+		// QPC still determines RTP timestamps independently of this wait.
+		return p.reserve(time.Time{}, now)
+	}
+	return p.reservePlayback(frame.PresentationPTS, frame.CapturedAt, now)
 }
 
 func (p *sourceFramePacer) reservePlayback(pts int64, captured, now time.Time) time.Time {
@@ -27,9 +53,10 @@ func (p *sourceFramePacer) reserve(captured, now time.Time) time.Time {
 // Automatic pacing uses twice the negotiated video bitrate. One sender owns this
 // state across frames and encoder restarts; it must not be shared concurrently.
 type videoPacer struct {
-	mbps        int
-	bitrateKbps int
-	next        time.Time
+	mbps         int
+	bitrateKbps  int
+	uncontrolled bool // Preserve a passive source; explicit mbps still applies.
+	next         time.Time
 }
 
 func (p *videoPacer) bytesPerSecond() int64 {
@@ -44,6 +71,9 @@ func (p *videoPacer) bytesPerSecond() int64 {
 }
 
 func (p *videoPacer) duration(bytes int) time.Duration {
+	if p.uncontrolled && p.mbps == 0 {
+		return 0
+	}
 	return time.Duration(int64(bytes) * int64(time.Second) / p.bytesPerSecond())
 }
 
@@ -72,7 +102,7 @@ func waitVideoPacing(ctx context.Context, due time.Time) error {
 	return ctx.Err()
 }
 
-func (p *videoPacer) send(ctx context.Context, conn *net.UDPConn, peer *net.UDPAddr, packets [][]byte) error {
+func (p *videoPacer) send(ctx context.Context, conn mediaSocket, peer *net.UDPAddr, packets [][]byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}

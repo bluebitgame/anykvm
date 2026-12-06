@@ -97,9 +97,6 @@ func newProgressiveEncoder(quantization int) (*progressiveEncoder, error) {
 	if err == nil {
 		if _, gpu := e.native.(*gpuProgressiveCodec); !gpu {
 			codec := e.native
-			if codec == nil {
-				codec = &goProgressiveTileCodec{quantization: e.quantization}
-			}
 			var stream progressiveCPUStream
 			var planErr error
 			if os.Getenv("ANYKVM_RDP_CPU_STREAM") != "0" {
@@ -119,6 +116,8 @@ func newProgressiveEncoder(quantization int) (*progressiveEncoder, error) {
 						compute.nativePreprocessor, planErr = newNativeGPUPreprocessor(stream, e.quantization)
 						if planErr != nil {
 							logging.Infof("rdp: native GPU preprocessing unavailable: %v", planErr)
+						} else {
+							logging.Infof("rdp: native GPU preprocessing enabled: %s", compute.nativePreprocessor.Stats())
 						}
 					}
 				}
@@ -181,9 +180,6 @@ func openProgressiveEncoderPolicy(quantization int, mode string, allowGPU bool, 
 			return e, err
 		}
 	}
-	if mode == "go" {
-		return e, nil
-	}
 	selection, ok := progressiveCPUModes[mode]
 	if !ok {
 		return nil, fmt.Errorf("invalid ANYKVM_RDP_PROGRESSIVE_BACKEND %q", mode)
@@ -200,7 +196,7 @@ func openProgressiveEncoderPolicy(quantization int, mode string, allowGPU bool, 
 	}
 	e.required = selection != progressiveAuto
 	e.native, err = cpu(mode, quantization)
-	if err != nil && e.required {
+	if err != nil {
 		return nil, err
 	}
 	return e, nil
@@ -225,7 +221,7 @@ func (e *progressiveEncoder) backend() string {
 	if e.native != nil {
 		return e.native.name()
 	}
-	return "Go"
+	return "unavailable"
 }
 
 func (e *progressiveEncoder) close() {
@@ -293,29 +289,19 @@ func (e *progressiveEncoder) encodePrepared(pixels []byte, w, h int, rects []bit
 		}
 		return out, err
 	}
-	if e.native != nil {
-		out, err := e.native.encode(pixels, w, h, rects, frame, e.first, format)
-		if err == nil {
-			e.first = false
-			return out, nil
-		}
-		if e.required {
-			return nil, err
-		}
-		// Both paths send original SIMPLE tiles with the same quantization and
-		// context flags. An unsent failed batch can safely be retried in Go.
-		logging.Infof("rdp: Progressive native encoder failed, switching to Go: %v", err)
-		e.native.close()
-		e.native = nil
+	if e.native == nil {
+		return nil, errProgressiveNativeUnavailable
 	}
-	out := encodeProgressiveRectsFormat(pixels, w, h, rects, frame, e.first, e.quantization, format)
-	e.first = false
-	return out, nil
+	out, err := e.native.encode(pixels, w, h, rects, frame, e.first, format)
+	if err == nil {
+		e.first = false
+	}
+	return out, err
 }
 
 // encodeWindow returns packets in their original rectangle order. Pending state
 // commits after all workers have finished writing their disjoint cache entries.
-// A failed, unsent window can be recomputed without changing FIRST ordering.
+// A failed window returns its native error without committing FIRST or pending state.
 func (e *progressiveEncoder) encodeWindow(pixels []byte, w, h int, rects []bitmapRect, frame uint32, format progressivePixelFormat) ([][]byte, error) {
 	return e.encodeWindowPrepared(pixels, w, h, rects, frame, format, false)
 }
@@ -364,7 +350,7 @@ func (e *progressiveEncoder) encodeWindowPrepared(pixels []byte, w, h int, rects
 		}
 		bits := 0
 		if len(e.pending) != 0 {
-			bits = progressiveFirst50
+			bits = e.firstPass()
 		}
 		output, err := pool.encodeBatches(pixels, w, h, rects, frame, e.first, format, bits, e.coefficients)
 		if err == nil {
@@ -381,12 +367,7 @@ func (e *progressiveEncoder) encodeWindowPrepared(pixels []byte, w, h int, rects
 			e.first = false
 			return output, nil
 		}
-		if e.required {
-			return nil, err
-		}
-		logging.Infof("rdp: Progressive window failed, switching to Go: %v", err)
-		e.native.close()
-		e.native = nil
+		return nil, err
 	}
 	var output [][]byte
 	for i := 0; i < len(rects); {

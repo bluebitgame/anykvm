@@ -16,26 +16,26 @@ def git(*args):
 
 
 def changed(tags, current_tag=""):
-    candidates = []
-    for tag in tags:
-        if tag == current_tag:
+    ancestor_candidates = []
+    for release_tag in tags:
+        if release_tag == current_tag:
             continue
-        ref = "refs/tags/" + tag
+        tag_ref = "refs/tags/" + release_tag
         # Published tags can be on another branch or refer to deleted refs.
-        resolved = subprocess.run(["git", "rev-parse", "--verify", ref + "^{commit}"],
+        resolution = subprocess.run(["git", "rev-parse", "--verify", tag_ref + "^{commit}"],
                                   capture_output=True, text=True)
-        if resolved.returncode:
+        if resolution.returncode:
             continue
-        commit = resolved.stdout.strip()
-        ancestor = subprocess.run(["git", "merge-base", "--is-ancestor", commit, "HEAD"])
-        if ancestor.returncode == 1:
+        commit_hash = resolution.stdout.strip()
+        ancestry_check = subprocess.run(["git", "merge-base", "--is-ancestor", commit_hash, "HEAD"])
+        if ancestry_check.returncode == 1:
             continue
-        ancestor.check_returncode()
-        candidates.append((int(git("rev-list", "--count", commit + "..HEAD")), tag, commit))
-    if not candidates:
+        ancestry_check.check_returncode()
+        ancestor_candidates.append((int(git("rev-list", "--count", commit_hash + "..HEAD")), release_tag, commit_hash))
+    if not ancestor_candidates:
         return True, ""
-    _, tag, commit = min(candidates)
-    return bool(git("diff", "--name-only", commit, "HEAD", "--", *INPUTS)), tag
+    _, release_tag, commit_hash = min(ancestor_candidates)
+    return bool(git("diff", "--name-only", commit_hash, "HEAD", "--", *INPUTS)), release_tag
 
 
 def published_firmware_tags(releases):

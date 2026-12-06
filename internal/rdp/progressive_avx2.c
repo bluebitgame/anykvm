@@ -194,15 +194,14 @@ static inline ANYKVM_RFX_TARGET_AVX2 void even_odd16(const int16_t *p, __m256i *
 #define ANYKVM_REDUCE_SIMD 1
 #include "progressive_reduce.h"
 
-ANYKVM_RFX_TARGET_AVX2 void bk_rfx_dwt_avx2(const int16_t *first_input, bk_rfx_dwt_scratch *scratch, int32_t *bands, int32_t *coeffs,
-                                         unsigned quantization) {
+static inline __attribute__((always_inline)) ANYKVM_RFX_TARGET_AVX2 void bk_rfx_dwt_avx2_impl(const int16_t *first_input, bk_rfx_dwt_scratch *scratch, int32_t *bands, int32_t *coeffs, unsigned quantization, int prepared) {
     const int32_t *input = NULL;
     int32_t low[32], high[32];
     int32_t *vertical = scratch->wide;
     size_t offset = 0;
     for (unsigned size = 64; size >= 16; size /= 2) {
         unsigned n = size / 2;
-        if (size == 64) first_vertical16(first_input, scratch->narrow, 0, 1);
+        if (size == 64) { if (!prepared) first_vertical16(first_input, scratch->narrow, 0, 1); }
         else {
             for (unsigned y = 0; y < n; ++y) {
                 unsigned right = 2 * y + 2 < size ? 2 * y + 2 : size - 2;
@@ -244,6 +243,8 @@ ANYKVM_RFX_TARGET_AVX2 void bk_rfx_dwt_avx2(const int16_t *first_input, bk_rfx_d
     for (size_t i = 4039; i > 4032; --i) coeffs[i] -= coeffs[i - 1];
     _mm256_zeroupper();
 }
+ANYKVM_RFX_TARGET_AVX2 void bk_rfx_dwt_avx2(const int16_t *first_input, bk_rfx_dwt_scratch *scratch, int32_t *bands, int32_t *coeffs, unsigned quantization) { bk_rfx_dwt_avx2_impl(first_input,scratch,bands,coeffs,quantization,0); }
+ANYKVM_RFX_TARGET_AVX2 void bk_rfx_dwt_avx2_vertical(const int16_t *first_input, bk_rfx_dwt_scratch *scratch, int32_t *bands, int32_t *coeffs, unsigned quantization) { bk_rfx_dwt_avx2_impl(first_input,scratch,bands,coeffs,quantization,1); }
 
 static inline ANYKVM_RFX_TARGET_AVX2 __m256i color8(__m256i a, __m256i b, int16_t wb, int16_t wg, int16_t wr) {
     __m128i four_weights = _mm_setr_epi16(wb, wg, wr, 0, wb, wg, wr, 0);

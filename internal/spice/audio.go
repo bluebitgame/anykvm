@@ -102,8 +102,8 @@ func (a *sourceAudio) Capture() (*capture.AudioFrame, error) {
 	frame, err := a.converter.convert(*packet)
 	if frame != nil {
 		// Reserve the upper bits for session reconnects and lower bits for
-		// playback restarts within that session.
-		frame.Epoch = d.generation<<32 | packet.epoch&0xffffffff
+		// converter restarts (including dropped samples) within that session.
+		frame.Epoch = d.generation<<32 | frame.Epoch&0xffffffff
 		d.audioFrames.Add(1)
 	}
 	return frame, err

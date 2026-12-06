@@ -126,7 +126,7 @@ func TestAudioChannelAllocationAndOffer(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Independently specified WAVEFORMATEX: PCM/stereo/48000/192000/4/16/no extra.
-	want, _ := hex.DecodeString("0700260000000000000000000000000000000100000800000100020080bb000000ee0200040010000000")
+	want, _ := hex.DecodeString("0700380000000000000000000000000000000200000800004f70020080bb0000803e00000400100000000100020080bb000000ee0200040010000000")
 	if got := readAudioMessage(t, conn); !bytes.Equal(got, want) {
 		t.Fatalf("server formats: %x want %x", got, want)
 	}
@@ -485,6 +485,17 @@ func TestAudioLoopStopsAtPlaybackBudget(t *testing.T) {
 func TestAudioLoopDoesNotBurstAfterTransportStall(t *testing.T) {
 	c, conn := audioTestClient(t)
 	negotiateTestAudio(t, c, conn, 8)
+	// Isolate pacing from freshness, which TestAudioRechecksAgeAfterTransportWait
+	// checks separately. Synthetic capture time stays beyond the watchdog so a
+	// delayed test goroutine cannot turn the transport stall into an age drop.
+	captured := audioTicks(time.Now().Add(time.Minute))
+	enqueue := func() {
+		c.audio.mu.Lock()
+		defer c.audio.mu.Unlock()
+		c.audio.enqueueLocked(audioChunk{pcm: make([]byte, audioChunkBytes),
+			captured: captured, generation: c.audio.generation})
+		c.audio.signalLocked()
+	}
 	c.staticWriteMu.Lock()
 	locked := true
 	defer func() {
@@ -492,7 +503,7 @@ func TestAudioLoopDoesNotBurstAfterTransportStall(t *testing.T) {
 			c.staticWriteMu.Unlock()
 		}
 	}()
-	c.s.PushAudio(capture.AudioFrame{PCM: make([]byte, audioChunkBytes)})
+	enqueue()
 	c.startAudioLoop()
 	deadline := time.Now().Add(time.Second)
 	for len(c.audio.queue) != 0 {
@@ -502,13 +513,21 @@ func TestAudioLoopDoesNotBurstAfterTransportStall(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	time.Sleep(40 * time.Millisecond)
-	c.s.PushAudio(capture.AudioFrame{PCM: make([]byte, audioChunkBytes)})
+	enqueue()
 	c.staticWriteMu.Unlock()
 	locked = false
-	readAudioMessage(t, conn)
-	first := time.Now()
-	readAudioMessage(t, conn)
-	if elapsed := time.Since(first); elapsed < 15*time.Millisecond {
+	first := readAudioMessage(t, conn)
+	second := readAudioMessage(t, conn)
+	// Observe transmission timestamps, not when this goroutine happens to read
+	// buffered wire packets. The receiver may itself be descheduled.
+	c.audio.mu.Lock()
+	firstSend, firstOK := c.audio.outstanding[first[8]]
+	secondSend, secondOK := c.audio.outstanding[second[8]]
+	c.audio.mu.Unlock()
+	if !firstOK || !secondOK || second[8] != first[8]+1 {
+		t.Fatal("pacing fixture did not send two consecutive audio blocks")
+	}
+	if elapsed := secondSend.sent.Sub(firstSend.sent); elapsed < 15*time.Millisecond {
 		t.Fatalf("burst after transport stall: %s between 20ms packets", elapsed)
 	}
 }

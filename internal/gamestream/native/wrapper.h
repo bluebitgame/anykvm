@@ -3,6 +3,7 @@
 #include "enet/enet.h"
 #include "rs.h"
 #ifndef _WIN32
+#include <errno.h>
 #include <netdb.h>
 #include <arpa/inet.h>
 #endif
@@ -23,6 +24,63 @@ static int bk_port(ENetHost *h) {
     ENetAddress a; if(enet_socket_get_address(h->socket,&a))return 0;
     if(a.address.ss_family==AF_INET)return ntohs(((struct sockaddr_in*)&a.address)->sin_port);
     return ntohs(((struct sockaddr_in6*)&a.address)->sin6_port);
+}
+/* Report session probes to the owner without passing them to ENet's parser. */
+static int bk_media_probe(ENetHost *h, ENetEvent *e) {
+    if (h->receivedDataLength != 20) return 0;
+    for (size_t i = 0; i < 16; i++) {
+        unsigned char c = h->receivedData[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return 0;
+    }
+    if (e) { memset(e, 0, sizeof(*e)); e->type = (ENetEventType)4; }
+    return 1;
+}
+static void bk_shared_udp(ENetHost *h) { h->intercept = bk_media_probe; }
+static int bk_udp_temporary_error(int error) {
+#ifdef _WIN32
+    return error == WSAEWOULDBLOCK || error == WSAEINTR || error == WSAENOBUFS;
+#else
+    return error == EAGAIN || error == EWOULDBLOCK || error == EINTR || error == ENOBUFS;
+#endif
+}
+typedef struct { int sent, error; } bk_udp_write_result;
+static bk_udp_write_result bk_udp_write(ENetHost *h, const unsigned char *ip, unsigned port,
+                                        unsigned scope, const void *data, size_t size) {
+    ENetAddress a;
+    memset(&a, 0, sizeof(a));
+    if (h->address.address.ss_family == AF_INET) {
+        struct sockaddr_in *v4 = (struct sockaddr_in *)&a.address;
+        v4->sin_family = AF_INET;
+        v4->sin_port = htons((enet_uint16)port);
+        memcpy(&v4->sin_addr, ip + 12, 4);
+        a.addressLength = sizeof(*v4);
+    } else {
+        struct sockaddr_in6 *v6 = (struct sockaddr_in6 *)&a.address;
+        v6->sin6_family = AF_INET6;
+        v6->sin6_port = htons((enet_uint16)port);
+        v6->sin6_scope_id = scope;
+        memcpy(&v6->sin6_addr, ip, 16);
+        a.addressLength = sizeof(*v6);
+    }
+    /* sendto only touches the socket, not ENet's owner-thread state. */
+    bk_udp_write_result result;
+    result.sent = (int)sendto(h->socket, (const char *)data, (int)size, 0,
+                            (struct sockaddr *)&a.address, a.addressLength);
+    /* Capture the thread-local error before returning through cgo. */
+    result.error = 0;
+    if (result.sent < 0) {
+#ifdef _WIN32
+        result.error = WSAGetLastError();
+#else
+        result.error = errno;
+#endif
+    }
+    return result;
+}
+static void bk_probe_address(ENetHost *h, char *ip, size_t size, char *port, size_t port_size) {
+    ip[0] = port[0] = 0;
+    getnameinfo((struct sockaddr *)&h->receivedAddress.address, h->receivedAddress.addressLength,
+                 ip, (socklen_t)size, port, (socklen_t)port_size, NI_NUMERICHOST | NI_NUMERICSERV);
 }
 static void bk_address(ENetPeer *p,char *out,size_t size) {
     out[0]=0;

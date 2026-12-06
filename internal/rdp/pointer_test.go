@@ -24,9 +24,9 @@ func TestDemandActiveInputAndPointerCapabilities(t *testing.T) {
 		case 1:
 			fast = le.Uint16(body[10:])&1 != 0
 		case 26:
-			fragment = le.Uint32(body) >= 38055
+			fragment = le.Uint32(body) >= 608299
 		case 27:
-			large = le.Uint16(body) == 1
+			large = le.Uint16(body) == 3
 		case 13:
 			input = true
 			if flags := le.Uint16(body); flags&0x31 != 0x31 {

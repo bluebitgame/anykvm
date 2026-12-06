@@ -51,18 +51,22 @@ static ANYKVM_REDUCE_TARGET void ANYKVM_REDUCE_LINE(const int32_t *input, int32_
 }
 
 #endif
+#define BK_DWT_JOIN_(a,b) a##b
+#define BK_DWT_JOIN(a,b) BK_DWT_JOIN_(a,b)
 #if defined(ANYKVM_REDUCE_PREPARED)
-ANYKVM_REDUCE_PREPARED_STORAGE ANYKVM_REDUCE_TARGET void ANYKVM_REDUCE_PREPARED(
+#define BK_DWT_NAME ANYKVM_REDUCE_PREPARED
+#define BK_DWT_STORAGE ANYKVM_REDUCE_PREPARED_STORAGE
 #else
-ANYKVM_REDUCE_TARGET void ANYKVM_REDUCE_DWT(
+#define BK_DWT_NAME ANYKVM_REDUCE_DWT
+#define BK_DWT_STORAGE
 #endif
+static inline __attribute__((always_inline)) ANYKVM_REDUCE_TARGET void BK_DWT_JOIN(BK_DWT_NAME,_impl)(
     const int16_t *first_input, bk_rfx_dwt_scratch *scratch, int32_t *bands, int32_t *coeffs,
-    unsigned quantization, int simd
+    unsigned quantization, int simd,
 #if defined(ANYKVM_REDUCE_PREPARED)
-    ,
-    int16_t *cache, unsigned quality, unsigned component
+    int16_t *cache, unsigned quality, unsigned component,
 #endif
-) {
+    int prepared) {
     const int32_t *input = NULL;
     int32_t low[33], high[32];
     int32_t *vertical = scratch->wide;
@@ -70,7 +74,7 @@ ANYKVM_REDUCE_TARGET void ANYKVM_REDUCE_DWT(
     size_t offset = 0;
     for (unsigned level = 0; level < 3; ++level) {
         unsigned size = sizes[level], n = size == 64 ? 31 : size/2, lo = size == 64 ? 33 : (size+1)/2;
-        if (level == 0) ANYKVM_REDUCE_FIRST_VERTICAL(first_input, scratch->narrow, 1, ANYKVM_REDUCE_SIMD);
+        if (level == 0) { if (!prepared) ANYKVM_REDUCE_FIRST_VERTICAL(first_input, scratch->narrow, 1, ANYKVM_REDUCE_SIMD); }
         else {
             for (unsigned y = 0; y < n; ++y) {
                 unsigned x = 0;
@@ -154,6 +158,7 @@ ANYKVM_REDUCE_TARGET void ANYKVM_REDUCE_DWT(
             coeffs[i] -= coeffs[i - 1];
 #else
     memcpy(coeffs+offset,input,81*sizeof(int32_t));
+    if (quantization == 1) return; /* Raw scalar transform for C reference tests. */
     unsigned bits = quantization-1, i = 0;
     int32_t round = (int32_t)(1u << (bits-1));
 #if ANYKVM_REDUCE_LANES
@@ -163,12 +168,48 @@ ANYKVM_REDUCE_TARGET void ANYKVM_REDUCE_DWT(
     for (; i < 4096; ++i) coeffs[i] = (coeffs[i]+round)>>bits;
 #endif
 }
+BK_DWT_STORAGE ANYKVM_REDUCE_TARGET void BK_DWT_JOIN(BK_DWT_NAME,)(
+    const int16_t *first_input, bk_rfx_dwt_scratch *scratch, int32_t *bands, int32_t *coeffs,
+    unsigned quantization, int simd
+#if defined(ANYKVM_REDUCE_PREPARED)
+    , int16_t *cache, unsigned quality, unsigned component
+#endif
+) {
+    BK_DWT_JOIN(BK_DWT_NAME,_impl)(first_input,scratch,bands,coeffs,quantization,simd,
+#if defined(ANYKVM_REDUCE_PREPARED)
+    cache,quality,component,
+#endif
+    0);
+}
+BK_DWT_STORAGE ANYKVM_REDUCE_TARGET void BK_DWT_JOIN(BK_DWT_NAME,_vertical)(
+    const int16_t *first_input, bk_rfx_dwt_scratch *scratch, int32_t *bands, int32_t *coeffs,
+    unsigned quantization, int simd
+#if defined(ANYKVM_REDUCE_PREPARED)
+    , int16_t *cache, unsigned quality, unsigned component
+#endif
+) {
+    BK_DWT_JOIN(BK_DWT_NAME,_impl)(first_input,scratch,bands,coeffs,quantization,simd,
+#if defined(ANYKVM_REDUCE_PREPARED)
+    cache,quality,component,
+#endif
+    1);
+}
 #if defined(ANYKVM_REDUCE_PREPARED)
 ANYKVM_REDUCE_TARGET void ANYKVM_REDUCE_DWT(const int16_t *input, bk_rfx_dwt_scratch *scratch, int32_t *bands,
                                             int32_t *coeffs, unsigned quantization, int simd) {
     ANYKVM_REDUCE_PREPARED(input, scratch, bands, coeffs, quantization, simd, NULL, 0, 0);
 }
 #endif
+#if defined(ANYKVM_REDUCE_PREPARED)
+ANYKVM_REDUCE_TARGET void BK_DWT_JOIN(ANYKVM_REDUCE_DWT,_vertical)(const int16_t *input,
+    bk_rfx_dwt_scratch *scratch,int32_t *bands,int32_t *coeffs,unsigned quantization,int simd) {
+    BK_DWT_JOIN(ANYKVM_REDUCE_PREPARED,_vertical)(input,scratch,bands,coeffs,quantization,simd,NULL,0,0);
+}
+#endif
+#undef BK_DWT_NAME
+#undef BK_DWT_STORAGE
+#undef BK_DWT_JOIN
+#undef BK_DWT_JOIN_
 #undef ANYKVM_REDUCE_PREPARED
 #undef ANYKVM_REDUCE_PREPARED_STORAGE
 #undef ANYKVM_REDUCE_FINISH

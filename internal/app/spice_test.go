@@ -31,7 +31,7 @@ func TestSPICEConfigSecretsAndSource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0600 {
+	if info.Mode().Perm() != privateConfigFileMode(t) {
 		t.Fatalf("SPICE password saved with mode %o", info.Mode().Perm())
 	}
 	cfg.Targets[0].Video.Source = "spice://host:5900"

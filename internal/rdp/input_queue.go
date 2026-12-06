@@ -14,6 +14,7 @@ type queuedRDPInput struct {
 	data     []byte
 	fast     bool
 	received time.Time
+	relative bool // Capability snapshot at admission, before later reactivation.
 }
 
 // One FIFO worker executes every input event, including every mouse position.
@@ -85,9 +86,9 @@ func (c *client) startInputWorker() {
 			started := time.Now()
 			var err error
 			if p.fast {
-				err = c.input.fast(p.data)
+				err = c.input.fastWithRelative(p.data, p.relative)
 			} else {
-				err = c.input.slow(p.data)
+				err = c.input.slowWithRelative(p.data, p.relative)
 			}
 			elapsed := time.Since(started)
 			q.mu.Lock()
@@ -125,7 +126,7 @@ func (c *client) queueInput(p []byte, fast bool) error {
 		return net.ErrClosed
 	default:
 	}
-	q.packets = append(q.packets, queuedRDPInput{append([]byte(nil), p...), fast, time.Now()})
+	q.packets = append(q.packets, queuedRDPInput{append([]byte(nil), p...), fast, time.Now(), c.input.relativeMouse.Load()})
 	q.bytes += len(p)
 	q.received++
 	select {

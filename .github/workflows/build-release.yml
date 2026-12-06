@@ -76,12 +76,15 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install Linux build dependencies
-        if: matrix.target == 'linux/amd64'
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libv4l-dev libasound2-dev
+          sudo apt-get install -y build-essential pkg-config libv4l-dev libasound2-dev squashfs-tools desktop-file-utils
       - name: Check release packaging
         run: python -m unittest discover -s tools -p test_package_release.py
+      - name: Check AppImage packaging
+        if: runner.os == 'Linux'
+        run: python -m unittest discover -s tools -p test_package_appimage.py
       - name: Check DMA-BUF header compatibility
         if: runner.os == 'Linux'
         run: python -m unittest discover -s tools -p test_dma_buf_compat.py
@@ -98,10 +101,61 @@ jobs:
         env:
           BUILD_TARGET: ${{ matrix.target }}
         run: python tools/package_release.py --target "$BUILD_TARGET"
+      - name: Prepare AppImage packaging tool
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p "$RUNNER_TEMP/appimagetool"
+          curl --fail --location --retry 3 \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage \
+            --output "$RUNNER_TEMP/appimagetool/appimagetool.AppImage"
+          chmod +x "$RUNNER_TEMP/appimagetool/appimagetool.AppImage"
+      - name: Package Linux AppImage from release files
+        if: runner.os == 'Linux'
+        env:
+          BUILD_TARGET: ${{ matrix.target }}
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: |
+          python tools/package_appimage.py --target "$BUILD_TARGET" \
+            --appimagetool "$RUNNER_TEMP/appimagetool/appimagetool.AppImage"
       - uses: actions/upload-artifact@v7
         with:
           name: anykvm-${{ matrix.artifact }}
           path: build/dist/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  macos-app:
+    name: Package universal macOS app
+    needs: build
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: anykvm-darwin-*
+          path: build/dist
+          merge-multiple: true
+      - name: Check macOS app packaging
+        run: python -m unittest discover -s tools -p test_package_macos_app.py
+      - name: Merge and sign universal app
+        run: |
+          mkdir -p build/releases
+          for arch in arm64 amd64; do
+            tar -xzf "build/dist/anykvm-darwin-$arch.tar.gz" -C build/releases
+            mv "build/releases/anykvm-darwin-$arch" "build/releases/darwin-$arch"
+          done
+          python tools/package_macos_app.py
+          python tools/package_release.py --target macOS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: anykvm-macOS
+          path: build/dist/anykvm-macOS.tar.gz*
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
@@ -162,9 +216,10 @@ jobs:
     if: >-
       always() && startsWith(github.ref, 'refs/tags/v') && github.event_name != 'pull_request' &&
       needs.firmware-plan.result == 'success' && needs.build.result == 'success' &&
+      needs.macos-app.result == 'success' &&
       (needs.firmware.result == 'success' ||
        (needs.firmware-plan.outputs.include == 'false' && needs.firmware.result == 'skipped'))
-    needs: [firmware-plan, build, firmware]
+    needs: [firmware-plan, build, macos-app, firmware]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -186,11 +241,15 @@ jobs:
           INCLUDE_FIRMWARE: ${{ needs.firmware-plan.outputs.include == 'true' }}
         working-directory: dist
         run: |
-          for platform in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64; do
+          for platform in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64 macOS; do
             test -s "anykvm-$platform.tar.gz"
           done
           for platform in windows-amd64 windows-arm64; do
             test -s "anykvm-$platform.zip"
+          done
+          for arch in x86_64 aarch64; do
+            test -s "AnyKVM-$arch.AppImage"
+            test -s "AnyKVM-$arch.AppImage.sha256"
           done
           if [[ "$INCLUDE_FIRMWARE" == "true" ]]; then
             for board in pico1 pico2 rp2350-usb-a nrf52840 esp32s3-ble; do

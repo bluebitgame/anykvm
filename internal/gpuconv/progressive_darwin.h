@@ -33,9 +33,12 @@ int bk_metal_frame_matches(const bk_metal_progressive *p, uint32_t width, uint32
 int bk_metal_frame_submit(bk_metal_progressive *,uintptr_t,const uint32_t *,size_t,uint32_t,uint32_t,uint32_t,bk_metal_job **,char *,size_t);
 // The supplied pixel buffer must remain immutable while retained by the encoder.
 int bk_metal_frame_submit_snapshot(bk_metal_progressive *,uintptr_t,const uint32_t *,size_t,uint32_t,uint32_t,uint32_t,bk_metal_job **,char *,size_t);
+void bk_metal_job_comparison(bk_metal_job *,uint32_t *);
 uint32_t bk_metal_job_selection(bk_metal_job *,uint32_t *,uint32_t *);
 /* Native streaming borrows completed GPU buffers; no full-frame CPU copy. */
 int bk_metal_frame_view_submit(bk_metal_progressive *,uintptr_t,const uint32_t *,size_t,uint32_t,uint32_t,uint32_t,void **,char *,size_t);
 int bk_metal_frame_view_poll(void *,const bk_progressive_frame_output **,char *,size_t);
+// One completion owner may block without holding the submit/session lock.
+int bk_metal_frame_view_wait(void *,const bk_progressive_frame_output **,char *,size_t);
 void bk_metal_frame_view_free(bk_metal_progressive *,void *);
 #endif

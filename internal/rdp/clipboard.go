@@ -175,7 +175,7 @@ func (c *client) clipboardLoop() {
 		case <-ticker.C:
 			if err := c.pollClipboard(); err != nil {
 				logging.Infof("rdp: clipboard channel: %v", err)
-				c.close()
+				c.closeWithReason("clipboard loop failed")
 				return
 			}
 		}

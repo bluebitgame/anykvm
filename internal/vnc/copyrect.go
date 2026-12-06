@@ -6,6 +6,8 @@ import (
 	"image"
 
 	"anykvm/internal/capture"
+	"anykvm/internal/gpuconv"
+	"anykvm/internal/jpegcodec"
 	"anykvm/internal/pixelops"
 )
 
@@ -15,24 +17,41 @@ func losslessPixelEncoding(enc int32) bool {
 	return enc == encRaw || enc == encHextile || enc == encZlib || enc == encZRLE
 }
 
-// planCopies treats DXGI moves as hints, then proves each against the actual
-// viewer baseline. Queue coalescing discards moves and keeps their damage union.
+// copyHints maps the retained foreground rectangle to complete output tiles.
+// The CPU/GPU analyzer verifies candidate pixels before transmission.
+func (c *client) copyHints(state *jpegcodec.DesktopCopyState, frame *frameData, force bool) []gpuconv.SurfaceMove {
+	return state.Candidates(frame.damage, int(frame.width), int(frame.height), force)
+}
+
+// planCopies validates Copy proposals against the actual viewer baseline.
 func (c *client) planCopies(frame *frameData, full bool, enc int32) []copyRectangle {
 	d := frame.damage
-	if full || !c.hasEncoding(encCopyRect) || !c.damageState.Continuous(d) || len(d.Moves) > 64 ||
+	if full || !c.hasEncoding(encCopyRect) || d == nil ||
 		d.SourceWidth != int(frame.width) || d.SourceHeight != int(frame.height) {
 		return nil
 	}
+	var hints []copyRectangle
+	if d.Window != nil {
+		for _, m := range c.copyHints(&c.jpegMotion, frame, full) {
+			hints = append(hints, copyRectangle{image.Rect(m.SourceX, m.SourceY, m.SourceX+m.Width, m.SourceY+m.Height), image.Rect(m.DestinationX, m.DestinationY, m.DestinationX+m.Width, m.DestinationY+m.Height)})
+		}
+	}
 	bounds := image.Rect(0, 0, int(frame.width), int(frame.height))
+	currentJPEG := frame.jpegRegions
+	if frame.format == capture.FormatJPEG && currentJPEG == nil && len(hints) != 0 {
+		// Desktop IPC carries encoded bytes, not a process-local JPEG view.
+		// The temporary parser is used only while the frame lease is held.
+		currentJPEG, _ = jpegcodec.ParseRestartJPEG(frame.data)
+	}
 	var copies []copyRectangle
-	for _, move := range d.Moves {
-		src, dst := move.Source, move.Destination
+	for _, move := range hints {
+		src, dst := move.source, move.destination
 		if src.Empty() || src.Size() != dst.Size() || !src.In(bounds) || !dst.In(bounds) || src == dst {
 			continue
 		}
 		match := false
-		if frame.format == capture.FormatJPEG && frame.jpegRegions != nil && c.jpegPrevious != nil {
-			match = frame.jpegRegions.EqualMovedRect(c.jpegPrevious.restart, src, dst)
+		if frame.format == capture.FormatJPEG && currentJPEG != nil && c.jpegPrevious != nil {
+			match = currentJPEG.EqualMovedRect(c.jpegPrevious.restart, src, dst)
 		} else if frame.format == capture.FormatRaw && c.rawCopySafe && losslessPixelEncoding(enc) &&
 			c.prevW == int(frame.width) && c.prevH == int(frame.height) && len(c.prevFrame) == int(frame.width)*int(frame.height)*4 && len(frame.data) == len(c.prevFrame) {
 			stride := int(frame.width) * 4
@@ -42,9 +61,7 @@ func (c *client) planCopies(frame *frameData, full bool, enc int32) []copyRectan
 			copies = append(copies, copyRectangle{src, dst})
 		}
 	}
-	// A single self-overlapping move is valid (memmove semantics). Independent
-	// copies may run in any order. Reject interdependent copies, including cycles,
-	// rather than reading pixels overwritten by an earlier CopyRect.
+	// RFB copies read the live viewer: order dependencies before overwriting sources.
 	return independentCopies(copies)
 }
 
@@ -53,15 +70,41 @@ func independentCopies(copies []copyRectangle) []copyRectangle {
 	for i, a := range copies {
 		for j := i + 1; j < len(copies); j++ {
 			b := copies[j]
-			if a.destination.Overlaps(b.source) || b.destination.Overlaps(a.source) || a.destination.Overlaps(b.destination) {
+			if a.destination.Overlaps(b.destination) {
 				unsafe[i], unsafe[j] = true, true
 			}
 		}
 	}
-	result := copies[:0]
-	for i, copy := range copies {
-		if !unsafe[i] {
-			result = append(result, copy)
+	// A self-overlap has memmove semantics. Cycles have no safe RFB order and
+	// fall back to pixels; dropped candidates are never omitted from encoding.
+	blocked := make([]int, len(copies))
+	dependents := make([][]int, len(copies))
+	for i, a := range copies {
+		if unsafe[i] {
+			continue
+		}
+		for j, b := range copies {
+			if i != j && !unsafe[j] && a.destination.Overlaps(b.source) {
+				blocked[i]++
+				dependents[j] = append(dependents[j], i)
+			}
+		}
+	}
+	var ready []int
+	for i := range copies {
+		if !unsafe[i] && blocked[i] == 0 {
+			ready = append(ready, i)
+		}
+	}
+	var result []copyRectangle
+	for head := 0; head < len(ready); head++ {
+		i := ready[head]
+		result = append(result, copies[i])
+		for _, j := range dependents[i] {
+			blocked[j]--
+			if blocked[j] == 0 {
+				ready = append(ready, j)
+			}
 		}
 	}
 	return result

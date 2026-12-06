@@ -14,12 +14,21 @@
 #include <vector>
 using uint=uint32_t;
 using std::min; using std::max; using std::clamp;
-struct uint3 { uint x,y,z; uint3(uint x,uint y,uint z):x(x),y(y),z(z) {} };
+struct int3;
+struct uint3 { uint x,y,z; explicit uint3(int3 v); uint3(uint x,uint y,uint z):x(x),y(y),z(z) {} };
 struct int3 {
     int x,y,z;
     int3(int x,int y,int z):x(x),y(y),z(z) {}
 };
 int3 operator+(int3 a,int3 b) {return int3(a.x+b.x,a.y+b.y,a.z+b.z);}
+uint3::uint3(int3 v): x(v.x), y(v.y), z(v.z) {}
+int3 operator+(int3 a,int n) {return int3(a.x+n,a.y+n,a.z+n);}
+int3 operator>>(int3 a,int n) {return int3(a.x>>n,a.y>>n,a.z>>n);}
+int3 clamp(int3 v,int3 lo,int3 hi) {
+    return int3(std::clamp(v.x,lo.x,hi.x),std::clamp(v.y,lo.y,hi.y),std::clamp(v.z,lo.z,hi.z));
+}
+uint3 operator<<(uint3 v,uint n) {return uint3(v.x<<n,v.y<<n,v.z<<n);}
+uint3 &operator|=(uint3 &a,uint3 b) {a.x|=b.x; a.y|=b.y; a.z|=b.z; return a;}
 struct float2 {float x,y;float2(float x,float y):x(x),y(y){}};
 struct float3 {float x,y,z;float3(float x=0,float y=0,float z=0):x(x),y(y),z(z){}};
 uint asuint(float f){uint v;memcpy(&v,&f,4);return v;}

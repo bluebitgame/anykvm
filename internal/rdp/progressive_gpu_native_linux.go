@@ -8,7 +8,7 @@ import (
 
 func nativeGPUSources() (string, string, [][]byte) {
 	base := progressiveSPIRV()
-	data := make([][]byte, 112)
+	data := make([][]byte, 116)
 	copy(data, base[:])
 	copy(data[12:], gpuconv.NativeFrameSPIRV())
 	entries := []string{"main", "encodeTiles", "indexSegments", "packSegments", "", "mainResident", "encodeIndependent", "encodeIndependentSparse", "prepareUpgrade", "encodeUpgrade", "encodeUpgradeSparse"}
@@ -23,6 +23,8 @@ func nativeGPUSources() (string, string, [][]byte) {
 		}
 	}
 	copy(data[107:], gpuconv.NativeFloatFrameSPIRV())
+	data[112] = gpuconv.NativeICT8ExportSPIRV()
+	copy(data[113:], gpuconv.NativeRetainedFrameSPIRV())
 	return "", "", data
 }
 func nativeGPUSurface(s *gpuconv.Surface) (uintptr, uintptr, error) {

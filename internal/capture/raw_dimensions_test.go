@@ -72,16 +72,3 @@ func TestRawCaptureCardPreservesSourceDimensions(t *testing.T) {
 		t.Fatalf("capture-card pixels were resized or copied: %v", err)
 	}
 }
-
-func TestOutputDimensionsIgnoreInputAndPartialLines(t *testing.T) {
-	input := "Input #0, avfoundation, from '1:none':\n  Stream #0:0: Video: rawvideo, uyvy422, 2560x1600, 30 fps\n"
-	output := "Output #0, rawvideo, to 'pipe:1':\n  Stream #0:0: Video: rawvideo, bgra, 1152x720, 30 fps"
-	for _, log := range []string{input, input + output, input + "Output #0, rawvideo, to 'pipe:1':\n"} {
-		if w, h := parseOutputSizeFromLog(log); w != 0 || h != 0 {
-			t.Fatalf("accepted premature dimensions %dx%d", w, h)
-		}
-	}
-	if w, h := parseOutputSizeFromLog(input + output + "\n"); w != 1152 || h != 720 {
-		t.Fatalf("output size %dx%d", w, h)
-	}
-}

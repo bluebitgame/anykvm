@@ -46,15 +46,19 @@ func graphicsRelayOptions(advertisement []byte, version, flags uint32, selected 
 }
 
 // SourceGraphicsOptions is read by the bridge before opening an upstream RDP
-// source. It never enables a codec outside the listener's negotiated policy.
+// source. A viewer advertisement bypasses policy for locally encoded output.
 func (s *Server) SourceGraphicsOptions() *capture.RDPGFXOptions {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.active == nil || len(s.active.relayOptions.Codecs) == 0 {
+	if s.active == nil || len(s.active.relayOptions.Codecs) == 0 && len(s.active.relayOptions.Capabilities) == 0 {
 		return nil
 	}
 	options := s.active.relayOptions
+	options.CommandParts = true
+	options.InputTrace = s.active.input.currentInputTrace
 	options.Codecs = slices.Clone(options.Codecs)
+	options.Capabilities = slices.Clone(options.Capabilities)
+	options.PointerCapabilities = slices.Clone(options.PointerCapabilities)
 	if desktop := s.active.relayDesktop.Load(); desktop != nil {
 		options.Desktop = *desktop
 	}
@@ -64,6 +68,7 @@ func (s *Server) SourceGraphicsOptions() *capture.RDPGFXOptions {
 type graphicsRelay struct {
 	streamID uint64
 	surfaces map[uint16]bool
+	cache    map[uint16]bool
 }
 
 func (r *graphicsRelay) clear(c *client) error {
@@ -79,6 +84,14 @@ func (r *graphicsRelay) clear(c *client) error {
 	for _, id := range ids {
 		p = append(p, gfxPDU(0xa, u16(id))...)
 	}
+	ids = ids[:0]
+	for slot := range r.cache {
+		ids = append(ids, int(slot))
+	}
+	sort.Ints(ids)
+	for _, slot := range ids {
+		p = append(p, gfxPDU(8, u16(slot))...)
+	}
 	*r = graphicsRelay{}
 	c.graphics = graphicsLayout{}
 	if len(p) != 0 {
@@ -88,8 +101,11 @@ func (r *graphicsRelay) clear(c *client) error {
 }
 
 func (r *graphicsRelay) send(c *client, f bridge.Frame) error {
-	if f.RDPStreamID == 0 || !validSourceSize(f.Width, f.Height) || len(f.Data) > maxMessage-4096 {
+	if f.RDPStreamID == 0 || !validSourceSize(f.Width, f.Height) || !validGraphicsFrameSize(f, maxMessage-4096) {
 		return fmt.Errorf("invalid RDP graphics relay frame")
+	}
+	if len(c.relayOptions.Capabilities) != 0 {
+		return r.sendTransparent(c, f)
 	}
 	if err := c.waitWindow(); err != nil {
 		return err
@@ -100,6 +116,9 @@ func (r *graphicsRelay) send(c *client, f bridge.Frame) error {
 	default:
 	}
 	if r.streamID != f.RDPStreamID {
+		if err := c.ensureDesktopSize(f.Width, f.Height); err != nil {
+			return err
+		}
 		if err := r.clear(c); err != nil {
 			return err
 		}
@@ -116,6 +135,7 @@ func (r *graphicsRelay) send(c *client, f bridge.Frame) error {
 		}
 		c.graphics = graphicsLayout{}
 		r.streamID, r.surfaces = f.RDPStreamID, make(map[uint16]bool)
+		r.cache = make(map[uint16]bool)
 		logging.Infof("rdp: %s: upstream graphics passthrough enabled; codecs=%v", c.conn.RemoteAddr(), c.relayOptions.Codecs)
 	}
 	timestamp, err := c.pictureTimestamp(f, time.Now())
@@ -163,6 +183,20 @@ func (r *graphicsRelay) send(c *client, f bridge.Frame) error {
 				return errProtocol
 			}
 			delete(r.surfaces, le.Uint16(b))
+		case 6:
+			if !started || len(b) != 20 {
+				return errProtocol
+			}
+			r.cache[le.Uint16(b[10:])] = true
+		case 7:
+			if !started || len(b) < 6 || len(b) != 6+int(le.Uint16(b[4:]))*4 || !r.cache[le.Uint16(b)] {
+				return errProtocol
+			}
+		case 8:
+			if len(b) != 2 || !r.cache[le.Uint16(b)] {
+				return errProtocol
+			}
+			delete(r.cache, le.Uint16(b))
 		case 3, 4, 5, 0xe, 0xf, 0x17:
 			// Source validation already checked geometry and object lifetimes.
 		default:
@@ -178,4 +212,18 @@ func (r *graphicsRelay) send(c *client, f bridge.Frame) error {
 	c.input.frameGeometry(f, f.Width, f.Height)
 	c.reset.Store(false)
 	return c.sendGraphicsFrameParts(parts, id, true)
+}
+
+func validGraphicsFrameSize(f bridge.Frame, limit int) bool {
+	if len(f.Data) > limit || len(f.RDPGFXParts) > limit/8 || len(f.Data) != 0 && len(f.RDPGFXParts) != 0 {
+		return false
+	}
+	remaining := limit - len(f.Data)
+	for _, p := range f.RDPGFXParts {
+		if len(p) < 8 || len(p) > remaining {
+			return false
+		}
+		remaining -= len(p)
+	}
+	return true
 }

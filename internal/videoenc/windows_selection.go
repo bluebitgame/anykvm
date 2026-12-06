@@ -1,3 +1,5 @@
+//go:build windows
+
 package videoenc
 
 import (
@@ -7,20 +9,18 @@ import (
 	"anykvm/internal/logging"
 )
 
-// Vendor backends follow the build tag; Media Foundation stays available even
-// when an FFmpeg-enabled build cannot load its runtime libraries.
+// Desktop hardware must accept textures from the exact capture adapter.
+// Only FFmpeg software encoding may read desktop pixels back as a last resort.
 func selectWindowsEncoder(o Options, hardware []string,
 	vendor func(Options, string) (Encoder, error),
 	system func(Options, bool) (Encoder, error),
 	library func(Options, string, string) (Encoder, error)) (Encoder, error) {
 	var failures []error
-	compatibilityHardware := hardware
 	if o.WindowsAdapter.Set {
 		hardware = nil
 		if suffix := windowsVendorEncoder(o.WindowsAdapter.VendorID); suffix != "" {
 			hardware = []string{o.Codec + "_" + suffix}
 		}
-		logging.Infof("videoenc: desktop adapter=%s; requesting exact GPU match", o.WindowsAdapter)
 	}
 	try := func(name string, open func() (Encoder, error)) Encoder {
 		e, err := open()
@@ -37,16 +37,32 @@ func selectWindowsEncoder(o Options, hardware []string,
 			return e, nil
 		}
 	}
+	if o.QSV != (QSVOptions{}) {
+		return nil, errors.Join(append(failures, fmt.Errorf("explicit QSV controls require native QSV"))...)
+	}
+	if o.LegacyQSVRDP && o.WindowsAdapter.Set && o.WindowsAdapter.VendorID == 0x8086 {
+		return nil, errors.Join(append(failures, fmt.Errorf("RDP requires verified full-range BT.709 QSV texture encoding"))...)
+	}
 	if o.WindowsAdapter.Set {
-		logging.Infof("videoenc: desktop adapter=%s native texture encoder unavailable; compatibility fallback uses CPU readback/upload, encoder adapter=unbound", o.WindowsAdapter)
-		// Compatibility backends do not promise an exact device binding.
-		o.WindowsAdapter = WindowsAdapter{}
-		for _, name := range compatibilityHardware {
-			if e := try(name+" compatibility", func() (Encoder, error) { return vendor(o, name) }); e != nil {
-				logging.Infof("videoenc: compatibility selected %s adapter=unbound; desktop GPU import is not guaranteed", e.Name())
+		if e := try("Media Foundation D3D11 hardware", func() (Encoder, error) { return system(o, true) }); e != nil {
+			if _, ok := e.(D3D11TextureEncoder); ok {
+				logging.Infof("videoenc: selected %s adapter=%s (GPU texture fallback)", e.Name(), o.WindowsAdapter)
 				return e, nil
 			}
+			e.Close()
+			failures = append(failures, fmt.Errorf("Media Foundation hardware fallback cannot accept GPU textures"))
 		}
+		if o.Codec == "h264" {
+			if e := try("libx264 desktop software fallback", func() (Encoder, error) { return library(o, "libx264", "") }); e != nil {
+				if AllowsDesktopReadback(e) {
+					logging.Infof("videoenc: desktop texture encoder unavailable; selected FFmpeg software encoding with CPU readback")
+					return e, nil
+				}
+				e.Close()
+				failures = append(failures, fmt.Errorf("desktop fallback did not identify itself as software encoding"))
+			}
+		}
+		return nil, errors.Join(append(failures, fmt.Errorf("desktop adapter=%s requires GPU texture encoding; CPU readback/upload to hardware is disabled", o.WindowsAdapter))...)
 	}
 	if e := try("Media Foundation hardware", func() (Encoder, error) { return system(o, true) }); e != nil {
 		return e, nil

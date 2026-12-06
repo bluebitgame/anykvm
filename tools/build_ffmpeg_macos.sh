@@ -28,7 +28,7 @@ case "$target_arch" in
     *) echo "Unsupported macOS architecture: $target_arch" >&2; exit 1 ;;
 esac
 arch_options=(--arch="$ffmpeg_arch" --cc=clang --enable-cross-compile
-              --extra-cflags="-arch $target_arch -mmacosx-version-min=$deployment_target"
+              --extra-cflags="-arch $target_arch -mmacosx-version-min=$deployment_target -ffile-prefix-map=$ffmpeg_source=. -ffile-prefix-map=$output_prefix=."
               --extra-ldflags="-arch $target_arch -mmacosx-version-min=$deployment_target")
 if [[ $target_arch == x86_64 ]] && ! command -v nasm >/dev/null; then
     arch_options+=(--disable-x86asm)

@@ -10,6 +10,7 @@ import (
 	"anykvm/internal/bridge"
 	"anykvm/internal/capture"
 	"anykvm/internal/logging"
+	"anykvm/internal/opuscodec"
 )
 
 // MS-RDPEA audio output travels on the client's rdpsnd static virtual channel.
@@ -36,8 +37,17 @@ func audioTicks(now time.Time) uint32 { return uint32(now.Sub(audioClock) / time
 
 type audioChunk struct {
 	pcm        []byte
+	opus       bool
+	samples    int
 	captured   uint32
 	generation uint64
+}
+
+func (c audioChunk) duration() time.Duration {
+	if c.opus {
+		return time.Duration(c.samples) * time.Second / 48000
+	}
+	return time.Duration(len(c.pcm)) * time.Second / 192000
 }
 
 type audioPending struct {
@@ -49,7 +59,9 @@ type audioPending struct {
 }
 
 type audioState struct {
-	mu sync.Mutex
+	mu        sync.Mutex
+	relayMode bool
+	relay     *audioRelaySession
 	// Fragment assembly belongs exclusively to the protocol reader.
 	buf                                       []byte
 	total                                     int
@@ -58,8 +70,11 @@ type audioState struct {
 	qualityPending                            bool
 	formatsAt                                 time.Time
 	version, format, trainingStamp            uint16
+	pcmFormat, opusFormat                     int
 	nextBlock                                 byte
 	queue                                     chan audioChunk
+	queuedDuration                            time.Duration
+	sourceEpoch                               uint64
 	wake                                      chan struct{}
 	outstanding                               map[byte]audioPending
 	received                                  map[byte]audioPending
@@ -86,18 +101,21 @@ func (c *client) startAudio() error {
 	}
 	a := &c.audio
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	if a.started {
+		a.mu.Unlock()
 		return nil
 	}
 	a.started = true
-	a.nextBlock = 1 // The offered cLastBlockConfirmed is zero.
-	a.queue, a.wake = make(chan audioChunk, audioQueueSize), make(chan struct{}, 1)
+	a.queue, a.wake = make(chan audioChunk, audioQueueSize*4), make(chan struct{}, 1)
 	a.outstanding = make(map[byte]audioPending)
 	a.received = make(map[byte]audioPending)
-	// No UDP port: audio shares the authenticated TLS connection with RDP.
-	body := join(u32(0), u32(0), u32(0), u16(0), u16(1), []byte{0}, u16(soundVersion), []byte{0}, pcmAudioFormat())
-	return c.sendStaticVC(c.data.audio, audioPDU(soundFormats, body))
+	a.relayMode = c.s.cfg.AudioPassthrough != nil && c.s.cfg.AudioPassthrough()
+	relay := a.relayMode
+	a.mu.Unlock()
+	if relay {
+		return nil
+	}
+	return c.offerLocalAudio()
 }
 
 func (c *client) handleAudioVC(p []byte) error {
@@ -131,12 +149,21 @@ func (c *client) handleAudioVC(p []byte) error {
 }
 
 func (c *client) handleAudio(p []byte) error {
+	if relay, active := c.audioRelayTarget(); active {
+		if relay == nil {
+			return nil
+		}
+		return relay.receive(p)
+	}
 	if len(p) < 4 || len(p) > maxAudioMessage || int(le.Uint16(p[2:])) != len(p)-4 {
 		return fmt.Errorf("%w: audio PDU length", errProtocol)
 	}
 	a := &c.audio
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.relayMode {
+		return nil
+	} // The source changed after the initial route check.
 	if !a.started {
 		return nil
 	} // Ignore out-of-sequence optional channel messages.
@@ -155,6 +182,7 @@ func (c *client) handleAudio(p []byte) error {
 		}
 		formats := body[20:]
 		selected := -1
+		a.pcmFormat, a.opusFormat = -1, -1
 		for i := 0; i < count; i++ {
 			if len(formats) < 18 {
 				return fmt.Errorf("%w: truncated audio format", errProtocol)
@@ -163,17 +191,25 @@ func (c *client) handleAudio(p []byte) error {
 			if n > len(formats) {
 				return fmt.Errorf("%w: audio format extra data", errProtocol)
 			}
-			if bytes.Equal(formats[:n], pcmAudioFormat()) && selected < 0 {
-				selected = i
+			if bytes.Equal(formats[:n], pcmAudioFormat()) && a.pcmFormat < 0 {
+				a.pcmFormat = i
+			}
+			if bytes.Equal(formats[:n], opusAudioFormat()) && a.opusFormat < 0 {
+				a.opusFormat = i
 			}
 			formats = formats[n:]
 		}
 		if len(formats) != 0 {
 			return fmt.Errorf("%w: trailing audio formats", errProtocol)
 		}
+		selected = a.opusFormat
+		if selected < 0 {
+			selected = a.pcmFormat
+		}
 		a.negotiated, a.version = true, min(version, uint16(soundVersion))
 		if selected < 0 || le.Uint32(body)&1 == 0 || version < 2 {
-			logging.Infof("rdp: audio disabled by client or no compatible PCM format")
+			a.pcmFormat, a.opusFormat = -1, -1
+			logging.Infof("rdp: audio disabled by client or no compatible format")
 			return nil
 		}
 		a.format = uint16(selected)
@@ -191,7 +227,7 @@ func (c *client) handleAudio(p []byte) error {
 		}
 		a.trained = true
 		a.statsStarted, a.statsLogged = time.Now(), time.Now()
-		logging.Infof("rdp: audio ready (48000 Hz stereo PCM, version=%d, TLS virtual channel)", a.version)
+		logging.Infof("rdp: audio ready (48000 Hz stereo, opus_index=%d pcm_index=%d version=%d, TLS virtual channel)", a.opusFormat, a.pcmFormat, a.version)
 		a.signalLocked()
 	case soundQuality:
 		if len(body) != 4 {
@@ -218,8 +254,23 @@ func (c *client) sendAudioTrainingLocked() error {
 	a := &c.audio
 	a.trainingStamp = uint16(audioTicks(time.Now()))
 	a.trainingSent = true
-	// With no training payload, wPackSize must be zero (MS-RDPEA 2.2.3.1).
-	return c.sendStaticVC(c.data.audio, audioPDU(soundTraining, join(u16(int(a.trainingStamp)), u16(0))))
+	// Take the transport lock outside audio.mu, matching relay transitions and
+	// queued PCM writes. Recheck after waiting so a Target switch cannot emit a
+	// stale local training message into the relayed negotiation.
+	stamp := a.trainingStamp
+	a.mu.Unlock()
+	c.staticWriteMu.Lock()
+	a.mu.Lock()
+	valid := !a.relayMode && a.trainingSent && a.trainingStamp == stamp
+	a.mu.Unlock()
+	var err error
+	if valid {
+		// With no payload, wPackSize is zero (MS-RDPEA 2.2.3.1).
+		err = c.sendStaticVCLocked(c.data.audio, audioPDU(soundTraining, join(u16(int(stamp)), u16(0))))
+	}
+	c.staticWriteMu.Unlock()
+	a.mu.Lock()
+	return err
 }
 
 // A receipt ACK does not mean that the device has played the samples. Detect
@@ -287,11 +338,30 @@ func (a *audioState) signalLocked() {
 	}
 }
 
-// PushAudio admits bounded, owned PCM chunks without blocking capture/video.
-// The shared bridge converts compressed sources before calling this sink.
+func (s *Server) SupportsEncodedAudio(f capture.AudioFrame) bool {
+	if !opuscodec.Compatible(f) {
+		return false
+	}
+	s.mu.Lock()
+	c := s.active
+	s.mu.Unlock()
+	if c == nil {
+		return false
+	}
+	c.audio.mu.Lock()
+	defer c.audio.mu.Unlock()
+	return c.audio.trained && !c.audio.relayMode && c.audio.opusFormat >= 0 &&
+		(c.audio.version >= 8 || len(f.Encoded) >= 4)
+}
+
+// PushAudio admits owned PCM chunks or complete negotiated Opus packets.
 func (s *Server) PushAudio(f capture.AudioFrame) {
-	if len(f.Encoded) != 0 || len(f.PCM) == 0 || len(f.PCM)%4 != 0 || len(f.PCM) > 1<<20 ||
-		(f.SampleRate != 0 && f.SampleRate != 48000) || (f.Channels != 0 && f.Channels != 2) {
+	encoded := len(f.Encoded) != 0
+	if encoded && !opuscodec.Compatible(f) {
+		return
+	}
+	if !encoded && (len(f.PCM) == 0 || len(f.PCM)%4 != 0 || len(f.PCM) > 1<<20 ||
+		(f.SampleRate != 0 && f.SampleRate != 48000) || (f.Channels != 0 && f.Channels != 2)) {
 		return
 	}
 	s.mu.Lock()
@@ -308,7 +378,25 @@ func (s *Server) PushAudio(f capture.AudioFrame) {
 		return
 	default:
 	}
-	if !a.trained {
+	if !a.trained || a.relayMode {
+		return
+	}
+	if f.Epoch != a.sourceEpoch || f.Discontinuity {
+		a.sourceEpoch = f.Epoch
+		a.generation++
+		for len(a.queue) > 0 {
+			a.dequeueLocked()
+		}
+	}
+	if encoded {
+		if a.opusFormat < 0 || (a.version < 8 && len(f.Encoded) < 4) {
+			return
+		}
+		samples := opuscodec.Samples(f.Encoded)
+		a.capturedDuration += time.Duration(samples) * time.Second / 48000
+		a.enqueueLocked(audioChunk{pcm: bytes.Clone(f.Encoded), opus: true, samples: samples,
+			captured: audioTicks(time.Now()), generation: a.generation})
+		a.signalLocked()
 		return
 	}
 	a.capturedDuration += time.Duration(len(f.PCM)) * time.Second / 192000
@@ -317,20 +405,42 @@ func (s *Server) PushAudio(f capture.AudioFrame) {
 	captured := audioTicks(time.Now()) - uint32(len(f.PCM)/192)
 	// Only retain the newest 100 ms if a source provides an unusually big chunk.
 	start := max(0, len(f.PCM)-audioQueueSize*audioChunkBytes)
-	for off := start; off < len(f.PCM); off += audioChunkBytes {
-		end := min(off+audioChunkBytes, len(f.PCM))
+	chunkBytes := audioChunkBytes
+	if a.opusFormat >= 0 {
+		chunkBytes = 960
+	} // 5 ms matches GameStream's default.
+	for off := start; off < len(f.PCM); off += chunkBytes {
+		end := min(off+chunkBytes, len(f.PCM))
 		chunk := audioChunk{pcm: bytes.Clone(f.PCM[off:end]), captured: captured + uint32(off/192), generation: a.generation}
-		select {
-		case a.queue <- chunk:
-		default:
-			select {
-			case <-a.queue:
-			default:
-			}
-			a.queue <- chunk
-		}
+		a.enqueueLocked(chunk)
 	}
 	a.signalLocked()
+}
+
+func (a *audioState) enqueueLocked(chunk audioChunk) {
+	if len(a.queue) == 0 {
+		a.queuedDuration = 0
+	}
+	for len(a.queue) > 0 && (len(a.queue) == cap(a.queue) || a.queuedDuration+chunk.duration() > audioMaxAge) {
+		a.dequeueLocked()
+	}
+	select {
+	case a.queue <- chunk:
+		a.queuedDuration += chunk.duration()
+	default:
+		select {
+		case <-a.queue:
+		default:
+		}
+		a.queue <- chunk
+		a.queuedDuration += chunk.duration()
+	}
+}
+
+func (a *audioState) dequeueLocked() audioChunk {
+	c := <-a.queue
+	a.queuedDuration = max(0, a.queuedDuration-c.duration())
+	return c
 }
 
 func (s *Server) SetAudioAvailable(available bool) {
@@ -350,6 +460,7 @@ func (s *Server) SetAudioAvailable(available bool) {
 	for {
 		select {
 		case <-a.queue:
+			a.queuedDuration = 0
 		default:
 			return
 		}
@@ -359,7 +470,7 @@ func (s *Server) SetAudioAvailable(available bool) {
 func (c *client) startAudioLoop() {
 	a := &c.audio
 	a.mu.Lock()
-	if !a.started || a.loopStarted {
+	if !a.started || a.loopStarted || a.relayMode {
 		a.mu.Unlock()
 		return
 	}
@@ -370,7 +481,7 @@ func (c *client) startAudioLoop() {
 		defer c.s.wg.Done()
 		if err := c.audioLoop(); err != nil {
 			logging.Infof("rdp: audio transport: %v", err)
-			c.close()
+			c.closeWithReason("audio transport failed")
 		}
 	}()
 }
@@ -380,6 +491,8 @@ func (c *client) audioLoop() error {
 	defer restoreQoS()
 
 	a := &c.audio
+	var codec audioEncoderState
+	defer codec.close()
 	var nextSend time.Time
 	timer := time.NewTimer(time.Hour)
 	defer timer.Stop()
@@ -431,22 +544,32 @@ func (c *client) audioLoop() error {
 			logging.Debugf("rdp: audio timing elapsed_ms=%d captured_ms=%d sent_ms=%d queued=%d unplayed_ms=%d confirms=%d playback_confirms=%d max_client_hold_ms=%d", now.Sub(a.statsStarted).Milliseconds(), a.capturedDuration.Milliseconds(), a.sentDuration.Milliseconds(), len(a.queue), a.playbackQueuedLocked().Milliseconds(), a.confirmCount, a.playbackCount, a.maxConfirmHold.Milliseconds())
 			a.statsLogged, a.maxConfirmHold = now, 0
 		}
-		if !a.trained || len(a.outstanding) >= audioWindow || a.playbackQueuedLocked() >= audioPlayWindow || now.Before(nextSend) {
+		if a.relayMode || !a.trained || len(a.outstanding) >= audioWindow || a.playbackQueuedLocked() >= audioPlayWindow || now.Before(nextSend) {
 			a.mu.Unlock()
 			continue
 		}
 		var chunk audioChunk
 		select {
 		case chunk = <-a.queue:
+			a.queuedDuration = max(0, a.queuedDuration-chunk.duration())
 		default:
 			a.mu.Unlock()
 			continue
 		}
-		if chunk.generation != a.generation || int32(audioTicks(now)-chunk.captured) > int32(audioMaxAge/time.Millisecond) || (a.version < 8 && len(chunk.pcm) <= 4) {
+		if a.relayMode || chunk.generation != a.generation || int32(audioTicks(now)-chunk.captured) > int32(audioMaxAge/time.Millisecond) || (a.version < 8 && len(chunk.pcm) < 4) {
 			a.mu.Unlock()
 			continue
 		}
+		wantOpus, allowPCM := a.opusFormat >= 0, a.pcmFormat >= 0
 		a.mu.Unlock()
+		chunk, err := codec.prepare(chunk, wantOpus, allowPCM)
+		if err != nil {
+			logging.Debugf("rdp: Opus encoding unavailable: %v", err)
+			continue
+		}
+		if len(chunk.pcm) == 0 {
+			continue
+		}
 		sent, err := c.sendQueuedAudio(chunk)
 		if err != nil {
 			return err
@@ -454,7 +577,7 @@ func (c *client) audioLoop() error {
 		if !sent.IsZero() {
 			// Do not repay a scheduling/network stall by bursting old samples into
 			// the client's playback queue. Pace from the actual transmission start.
-			nextSend = sent.Add(time.Duration(len(chunk.pcm)) * time.Second / 192000)
+			nextSend = sent.Add(chunk.duration())
 		}
 	}
 }
@@ -475,7 +598,11 @@ func (c *client) sendQueuedAudio(chunk audioChunk) (time.Time, error) {
 	}
 	block := a.nextBlock
 	_, busy := a.outstanding[block]
-	if chunk.generation != a.generation || int32(audioTicks(now)-chunk.captured) > int32(audioMaxAge/time.Millisecond) || busy || a.playbackQueuedLocked()+time.Duration(len(chunk.pcm))*time.Second/192000 > audioPlayWindow {
+	formatIndex := a.pcmFormat
+	if chunk.opus {
+		formatIndex = a.opusFormat
+	}
+	if formatIndex < 0 || a.relayMode || chunk.generation != a.generation || int32(audioTicks(now)-chunk.captured) > int32(audioMaxAge/time.Millisecond) || busy || a.playbackQueuedLocked()+chunk.duration() > audioPlayWindow {
 		a.mu.Unlock()
 		return time.Time{}, nil
 	}
@@ -483,9 +610,14 @@ func (c *client) sendQueuedAudio(chunk audioChunk) (time.Time, error) {
 	a.nextBlock++
 	// Retire the previous generation of this eight-bit block number.
 	delete(a.received, block)
-	a.outstanding[block] = audioPending{sent: now, stamp: stamp, duration: time.Duration(len(chunk.pcm)) * time.Second / 192000}
-	a.sentDuration += time.Duration(len(chunk.pcm)) * time.Second / 192000
+	a.outstanding[block] = audioPending{sent: now, stamp: stamp, duration: chunk.duration()}
+	a.sentDuration += chunk.duration()
 	version, format := a.version, a.format
+	if chunk.opus {
+		format = uint16(a.opusFormat)
+	} else {
+		format = uint16(a.pcmFormat)
+	}
 	a.mu.Unlock()
 	return now, c.sendAudioWaveLocked(chunk, version, format, block, stamp)
 }

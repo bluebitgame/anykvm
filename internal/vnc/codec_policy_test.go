@@ -21,7 +21,7 @@ func TestOptionalCodecPolicy(t *testing.T) {
 		})
 		c.refreshPixelNeed()
 		c.refreshVideoH264Want()
-		if pixels != (!p.JPEG && !p.Tight) || h264 != p.H264 {
+		if pixels != (!p.H264 && !p.JPEG && !p.Tight) || h264 != p.H264 {
 			t.Fatalf("mask %d: capture pixel need=%v, H264=%v", mask, pixels, h264)
 		}
 		for enc, want := range map[int32]bool{encJPEG: p.JPEG, encTight: p.Tight, encH264: p.H264, encHextile: true, encZlib: true, encZRLE: p.ZRLE, encCursor: true} {
@@ -62,6 +62,37 @@ func TestCodecPolicySnapshot(t *testing.T) {
 	s.UpdateCodecs(CodecOptions{})
 	if !old.H264 || !old.ZRLE || s.config.Codecs.H264 || s.config.Codecs.ZRLE {
 		t.Fatal("update changed existing client policy")
+	}
+}
+
+func TestOpenH264DoesNotRequestBitmapPixels(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		quality       int
+		preprocessing bool
+	}{
+		{name: "H264 only"},
+		{name: "JPEG quality lock", quality: 80},
+		{name: "stale bitmap preprocessor", preprocessing: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, peer := net.Pipe()
+			defer conn.Close()
+			defer peer.Close()
+			got := true
+			c := &client{conn: conn, encodings: []int32{encH264, encRaw}, pixelFmt: defaultPixelFormat(), jpegLock: tc.quality}
+			c.gpuPreprocessing.Store(tc.preprocessing)
+			c.server = NewServer(Config{OnPixelNeedChanged: func(need bool) { got = need }})
+			c.refreshPixelNeed()
+			if got {
+				t.Fatal("Open H.264 requested bitmap pixels, which suppresses the configured video bitrate")
+			}
+			c.encodings = []int32{encRaw}
+			c.refreshPixelNeed()
+			if !got {
+				t.Fatal("Raw fallback did not restore pixel capture")
+			}
+		})
 	}
 }
 

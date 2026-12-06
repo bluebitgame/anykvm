@@ -20,6 +20,22 @@ func TestDirectH264ForwardingAndRestart(t *testing.T) {
 	t.Run("native keyframe", func(t *testing.T) { testDirectVideoRefresh(t, true, "h264") })
 }
 
+func TestDirectVideoReturnsComposedFrameForEncoding(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	for _, format := range []capture.VideoFormat{capture.FormatRaw, capture.FormatSurface, capture.FormatJPEG} {
+		x := &streamSession{ctx: ctx, server: &Server{}, options: streamOptions{Codec: "h264", FPS: 30}}
+		first := bridge.Frame{Format: format, Width: 64, Height: 48, Data: []byte{1, 2, 3}}
+		if format == capture.FormatSurface {
+			first.Data = nil
+		}
+		next, err := x.streamEncodedVideo(first, &videoPacketizer{}, time.Now())
+		if err != nil || next.Format != format || next.Width != 64 {
+			t.Fatal("encoded-to-composed transition failed", format, err)
+		}
+	}
+}
+
 func testDirectVideoRefresh(t *testing.T, native bool, codec string) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

@@ -5,6 +5,8 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#define BK_PCM_FRAME_BYTES 8u
+#include "wasapi_queue.h"
 #include "pixels_darwin.h"
 #include "screen_damage_darwin.h"
 #include "screen_window_moves_darwin.h"
@@ -97,6 +99,35 @@ void bk_screen_list_displays(char *out, int outlen) {
 }
 @end
 
+// Each completion owns its result independently, including after a timeout.
+// Keep retries bounded so an unresponsive system service cannot prevent exit.
+static NSString *bk_screen_stop_stream(SCStream *stream, NSTimeInterval timeout) {
+    NSString *message = nil;
+    for (int attempt = 1; attempt <= 2; attempt++) {
+        BKScreenResult *result = [[[BKScreenResult alloc] init] autorelease];
+        [stream stopCaptureWithCompletionHandler:^(NSError *error) {
+            [result finish:nil error:error];
+        }];
+        [result->condition lock];
+        NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeout];
+        while (!result->done && [result->condition waitUntilDate:deadline]) {}
+        if (!result->done)
+            message = [NSString stringWithFormat:@"stopCapture timed out after %.1fs", timeout];
+        else if (result->error)
+            message = [NSString stringWithFormat:@"stopCapture failed: %@ (%@:%ld)",
+                result->error.localizedDescription, result->error.domain, (long)result->error.code];
+        else
+            message = nil;
+        [result->condition unlock];
+        if (!message) {
+            if (attempt > 1) NSLog(@"AnyKVM: ScreenCaptureKit stopCapture recovered on attempt %d", attempt);
+            return nil;
+        }
+        NSLog(@"AnyKVM: ScreenCaptureKit stop attempt %d/2: %@", attempt, message);
+    }
+    return message;
+}
+
 typedef struct {
     CGRect rect;
     long long acquired, submitted, completed;
@@ -164,7 +195,10 @@ static bk_screen_frame_context bk_screen_sample_timing(CMSampleBufferRef sample,
     NSLock *lock;
     NSMutableArray *frames;
     NSString *failure;
-    NSMutableData *audio;
+    bk_pcm_queue audio;
+    uint64_t audioExpected;
+    int64_t audioOrigin;
+    BOOL audioClockStarted;
     NSString *audioFailure;
     BOOL audioEnabled;
     BOOL closed, forceIDR, awaitingIDR, disableLowLatency, nativeCadence;
@@ -195,7 +229,7 @@ static bk_screen_frame_context bk_screen_sample_timing(CMSampleBufferRef sample,
         idleFrames, repeatedFrames, pendingReplaced, notReadyDrops;
     unsigned long long encodeCallCount, encodeCallTotalNS, encodeCallMaxNS;
 }
-- (void)shutdown;
+- (NSString *)shutdown;
 - (void)desktopResumed:(NSNotification *)notification;
 - (void)startIdleTimer;
 - (void)stopIdleTimer;
@@ -292,40 +326,9 @@ static NSDictionary *bk_frame_damage(BKScreen *s, NSDictionary *info, CVPixelBuf
     }
     if (valid) s->damageValidFrames++;
     else s->damageInvalidFrames++;
-    NSData *moves = [NSData data];
-    NSData *tileOffsets = nil;
-    uint64_t tilePrevious = 0;
-    if (s->windowMovesEnabled && s->damageWindowGeneration == windowGeneration) {
-        if (sameGeometry && s->damageWindows && windows &&
-            CGRectEqualToRect(displayBounds, s->damageWindowDisplayBounds) &&
-            CGRectEqualToRect(pixelContent, s->damageWindowContentRect)) {
-            s->windowMoveChecks++;
-            NSData *hints = bk_window_move_candidates(s->damageWindows, windows, displayBounds, pixelContent,
-                (int)CVPixelBufferGetWidth(pixel), (int)CVPixelBufferGetHeight(pixel));
-            tileOffsets = bk_window_tile_offsets(hints, (int)CVPixelBufferGetWidth(pixel), (int)CVPixelBufferGetHeight(pixel));
-            tilePrevious = s->damageWindowSequence;
-            // Preserve the legacy adjacent-acquisition rectangle contract.
-            if (valid && s->damageWindowSequence + 1 == s->damageSequence) moves = hints;
-        }
-        [windows retain];
-        [s->damageWindows release];
-        s->damageWindows = windows;
-        s->damageWindowSequence = s->damageSequence;
-        s->damageWindowDisplayBounds = displayBounds;
-        s->damageWindowContentRect = pixelContent;
-    }
-    // CG and SCK are asynchronous: include both ends even if SCK's dirty list
-    // did not report them. Queue coalescing must retain this conservative damage.
-    const bk_screen_move *items = moves.bytes;
-    size_t count = moves.length / sizeof(*items);
-    s->windowCandidates += count;
-    for (size_t i = 0; i < count; i++) {
-        [rects appendBytes:&items[i].source length:sizeof(items[i].source)];
-        [rects appendBytes:&items[i].destination length:sizeof(items[i].destination)];
-    }
     return @{@"stream": @(s->damageStream), @"previous": @(s->damageSequence-1), @"sequence": @(s->damageSequence),
-        @"valid": @(valid), @"rects": rects, @"moves": moves, @"coalesced": @NO,
-        @"tile_previous": @(tilePrevious), @"tile_offsets": tileOffsets ?: [NSData data]};
+        @"valid": @(valid), @"rects": rects, @"coalesced": @NO,
+        @"foreground": s->windowMovesEnabled ? bk_window_foreground(windows,displayBounds,pixelContent) : [NSData data]};
 }
 
 // Merge the replaceable native queue slot before releasing its old pixels.
@@ -334,11 +337,7 @@ static NSDictionary *bk_merge_frame_damage(NSDictionary *previous, NSDictionary 
     NSMutableDictionary *result = [[next mutableCopy] autorelease];
     result[@"valid"] = @NO;
     result[@"rects"] = [NSData data];
-    result[@"moves"] = [NSData data];
     result[@"coalesced"] = @YES;
-    NSData *tileOffsets = bk_merge_tile_offsets(previous, next, width, height);
-    result[@"tile_offsets"] = tileOffsets ?: [NSData data];
-    result[@"tile_previous"] = tileOffsets ? previous[@"tile_previous"] : @0;
     if (!previous || ![previous[@"valid"] boolValue] || ![next[@"valid"] boolValue] ||
         ![previous[@"stream"] isEqual:next[@"stream"]] ||
         ![previous[@"sequence"] isEqual:next[@"previous"]] ||
@@ -422,14 +421,10 @@ int bk_screen_lease_damage(void *lease, bk_screen_damage *out) {
     out->valid = [d[@"valid"] boolValue];
     out->count = (int)(rects.length / sizeof(bk_screen_dirty_rect));
     out->rects = rects.bytes;
-    NSData *moves = d[@"moves"];
     out->coalesced = [d[@"coalesced"] boolValue];
-    out->move_count = (int)(moves.length / sizeof(bk_screen_move));
-    out->moves = moves.bytes;
-    NSData *tiles = d[@"tile_offsets"];
-    out->tile_previous = [d[@"tile_previous"] unsignedLongLongValue];
-    out->tile_count = (int)(tiles.length / sizeof(bk_screen_tile_offset));
-    out->tiles = tiles.bytes;
+    NSData *foreground=d[@"foreground"];
+    memset(&out->foreground,0,sizeof(out->foreground));
+    if(foreground.length==sizeof(out->foreground))memcpy(&out->foreground,foreground.bytes,sizeof(out->foreground));
     return 1;
 }
 
@@ -454,7 +449,7 @@ void bk_screen_set_audio_ready(void *handle, void (*notify)(uintptr_t), uintptr_
     BKScreen *s = handle;
     [s->lock lock];
     s->audioReady = notify; s->audioReadyContext = context;
-    if (notify && s->audio.length) notify(context);
+    if (notify && s->audio.count) notify(context);
     [s->lock unlock];
 }
 
@@ -685,19 +680,24 @@ static void bk_screen_buffer_audio(BKScreen *s, CMSampleBufferRef sample) {
         [s->lock lock];
         if (!s->closed && s->audioEnabled) {
             // At most 100ms of 48kHz stereo Float32; retain the live edge.
-            [s->audio appendData:pcm];
-            if (s->audioReady) s->audioReady(s->audioReadyContext);
-            if (s->audio.length > 38400)
-                [s->audio replaceBytesInRange:NSMakeRange(0, s->audio.length - 38400)
-                                    withBytes:NULL
-                                       length:0];
+            CMTime pts=CMSampleBufferGetPresentationTimeStamp(sample);
+            if(CMTIME_IS_NUMERIC(pts) && pts.value>=0) {
+                uint64_t captured=(uint64_t)CMTimeConvertScale(pts,10000000,kCMTimeRoundingMethod_Default).value;
+                int64_t presentation=CMTimeConvertScale(pts,1000000,kCMTimeRoundingMethod_Default).value;
+                if(!s->audioClockStarted){s->audioOrigin=presentation;s->audioClockStarted=YES;}
+                uint64_t difference=captured>s->audioExpected?captured-s->audioExpected:s->audioExpected-captured;
+                int gap=s->audioExpected && difference>100; // Tolerate timestamp rounding, not lost samples.
+                bk_pcm_queue_push_timed(&s->audio,pcm.bytes,pcm.length,0,gap,captured,presentation-s->audioOrigin);
+                s->audioExpected=captured+(uint64_t)count*10000000u/48000u;
+                if (s->audioReady) s->audioReady(s->audioReadyContext);
+            } else { bk_pcm_queue_reset(&s->audio);s->audioExpected=0; }
         }
         [s->lock unlock];
     }
 }
 
 // A zero-sized read checks availability without consuming buffered audio.
-int bk_screen_audio_read(void *handle, void *out, int capacity, char *error, int error_size) {
+int bk_screen_audio_read(void *handle, void *out, int capacity, uint64_t *epoch, uint64_t *age, int64_t *pts, char *error, int error_size) {
     @autoreleasepool {
         BKScreen *s = handle;
         [s->lock lock];
@@ -706,12 +706,12 @@ int bk_screen_audio_read(void *handle, void *out, int capacity, char *error, int
             [s->lock unlock];
             return -1;
         }
-        int size = MIN((NSUInteger)MAX(0, capacity), s->audio.length);
-        size -= size % 8;
-        if (size && out) {
-            memcpy(out, s->audio.bytes, size);
-            [s->audio replaceBytesInRange:NSMakeRange(0, size) withBytes:NULL length:0];
-        }
+        uint64_t nativeEpoch,captured;int64_t presentation;
+        int size=(int)bk_pcm_queue_read_timed(&s->audio,out,(size_t)MAX(0,capacity),&nativeEpoch,&captured,&presentation);
+        uint64_t now=(uint64_t)CMTimeConvertScale(CMClockGetTime(CMClockGetHostTimeClock()),10000000,kCMTimeRoundingMethod_Default).value;
+        if(epoch)*epoch=nativeEpoch;
+        if(age)*age=bk_pcm_capture_age(now,captured);
+        if(pts)*pts=presentation;
         [s->lock unlock];
         return size;
     }
@@ -724,7 +724,7 @@ int bk_screen_audio_read(void *handle, void *out, int capacity, char *error, int
         damageStream = __sync_add_and_fetch(&nextDamageStream, 1);
         lock = [NSLock new];
         frames = [NSMutableArray new];
-        audio = [NSMutableData new];
+        bk_pcm_queue_reset(&audio);
         queue = dispatch_queue_create("anykvm.screen", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
         encodeQueue = dispatch_queue_create("anykvm.screen.encode", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
         windowQueue = dispatch_queue_create("anykvm.screen.windows", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
@@ -1099,7 +1099,8 @@ int bk_screen_audio_read(void *handle, void *out, int capacity, char *error, int
         idleTimer = NULL;
     }
 }
-- (void)shutdown {
+- (NSString *)shutdown {
+    NSString *stopError = nil;
     [lock lock];
     closed = YES;
     frameReady = NULL;
@@ -1111,11 +1112,7 @@ int bk_screen_audio_read(void *handle, void *out, int capacity, char *error, int
     [[NSDistributedNotificationCenter defaultCenter] removeObserver:self];
     [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:self];
     if (stream) {
-        BKScreenResult *result = [[[BKScreenResult alloc] init] autorelease];
-        [stream stopCaptureWithCompletionHandler:^(NSError *e) {
-          [result finish:nil error:e];
-        }];
-        [result wait];
+        stopError = bk_screen_stop_stream(stream, 5);
         [stream removeStreamOutput:self type:SCStreamOutputTypeScreen error:NULL];
         if (@available(macOS 13.0, *))
             if (audioEnabled)
@@ -1136,6 +1133,7 @@ int bk_screen_audio_read(void *handle, void *out, int capacity, char *error, int
     }
     [stream release];
     stream = nil;
+    return stopError;
 }
 - (void)dealloc {
     [damageGeometry release];
@@ -1143,7 +1141,6 @@ int bk_screen_audio_read(void *handle, void *out, int capacity, char *error, int
     [windowSnapshot release];
     if (verifiedRangeFormat)
         CFRelease(verifiedRangeFormat);
-    [audio release];
     [audioFailure release];
     [lock release];
     [frames release];
@@ -1725,12 +1722,20 @@ int bk_screen_read(void *handle, void **data, int *size, int *w, int *h, int *sw
     return bk_screen_read_geometry(handle, data, size, w, h, sw, sh, NULL, age_ns, error,
                                    error_size);
 }
-void bk_screen_close(void *handle) {
+int bk_screen_close_checked(void *handle, char *error, int error_size) {
     @autoreleasepool {
         BKScreen *s = handle;
-        [s shutdown];
+        NSString *message = [[s shutdown] retain];
         [s release];
+        if (error && error_size > 0)
+            snprintf(error, error_size, "%s", message.UTF8String ?: "");
+        int ok = message == nil;
+        [message release];
+        return ok;
     }
+}
+void bk_screen_close(void *handle) {
+    bk_screen_close_checked(handle, NULL, 0);
 }
 
 // Queried only when Go has received no frame for several seconds. A static

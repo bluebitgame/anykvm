@@ -15,3 +15,11 @@ func runApplicationMain(cfg Config, fn func()) {
 	}
 	capture.RunWithMainLoop(fn)
 }
+
+func runDesktopApplicationMain(cfg Config, fn func()) {
+	if cfg.Viewer && viewer.Available {
+		fn()
+		return
+	}
+	capture.RunWithAppKitLoop(fn)
+}

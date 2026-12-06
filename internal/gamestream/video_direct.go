@@ -14,6 +14,10 @@ import (
 
 // streamEncodedVideo forwards capture access units without decoding or re-encoding.
 func (x *streamSession) streamEncodedVideo(first bridge.Frame, v *videoPacketizer, epoch time.Time) (bridge.Frame, error) {
+	return x.streamEncodedVideoWithSchedule(first, v, epoch, wallVideoFrameSchedule{})
+}
+
+func (x *streamSession) streamEncodedVideoWithSchedule(first bridge.Frame, v *videoPacketizer, epoch time.Time, schedule videoFrameSchedule) (bridge.Frame, error) {
 	x.logVideoEncoder(x.options.Codec, "passthrough")
 	if first.Width != x.options.Width || first.Height != x.options.Height {
 		logging.Infof("gamestream: source is %dx%d, client requested %dx%d; preserving encoded source (match client resolution if decoding fails)", first.Width, first.Height, x.options.Width, x.options.Height)
@@ -27,12 +31,7 @@ func (x *streamSession) streamEncodedVideo(first bridge.Frame, v *videoPacketize
 	nativePending := false
 	recoveryRestarts := 0
 	lastRestart := time.Now()
-	statsStart := time.Now()
-	var lastSent time.Time
 	var refreshRequested time.Time
-	var maxGap, maxSend time.Duration
-	frames, idrs := 0, 0
-	received, recoverySeen, noPeer, awaitingIDR := 0, 0, 0, 0
 	requestRefresh := func() error {
 		if refreshRequested.IsZero() {
 			refreshRequested = time.Now()
@@ -60,16 +59,22 @@ func (x *streamSession) streamEncodedVideo(first bridge.Frame, v *videoPacketize
 	tick := time.NewTicker(100 * time.Millisecond)
 	defer tick.Stop()
 	for {
+		if current.Width > 0 && current.Height > 0 && current.Format != x.options.videoFormat() {
+			switch current.Format {
+			case capture.FormatRaw, capture.FormatSurface, capture.FormatJPEG:
+				// Keep the same packetizer/timestamp clock. The local encoder
+				// starts with an IDR before replacing upstream references.
+				return current, nil
+			default:
+				return current, errors.New("capture format differs from negotiated video codec")
+			}
+		}
 		if current.Data != nil {
 			if err := chroma.check(x.options, current.Data); err != nil {
 				return current, err
 			}
 			if !countedCurrent {
-				received++
 				idr = isRecoveryFrameInfo(current.Data, current.Format, current.Buffer.Video())
-				if idr {
-					recoverySeen++
-				}
 				countedCurrent = true
 			}
 			if current.Format != x.options.videoFormat() {
@@ -103,7 +108,6 @@ func (x *streamSession) streamEncodedVideo(first bridge.Frame, v *videoPacketize
 					continue
 				}
 				waitingIDR = true
-				noPeer++
 			} else if !waitingIDR || idr {
 				if idr {
 					// Startup requests may have queued while waiting for the phone.
@@ -118,10 +122,24 @@ func (x *streamSession) streamEncodedVideo(first bridge.Frame, v *videoPacketize
 				// bounded decoder queue. UDP burst pacing only spaces packets inside
 				// a picture; source pacing spaces whole pictures without dropping
 				// H.264 references or changing their RTP capture timestamps.
-				if err := waitVideoPacing(x.ctx, framePacer.reservePlayback(current.PresentationPTS, current.CapturedAt, time.Now())); err != nil {
+				pacingNow := schedule.Now()
+				due := pacingNow
+				uncontrolled := x.server.cfg.SourceRateUncontrolled != nil && x.server.cfg.SourceRateUncontrolled()
+				if uncontrolled != v.pacer.uncontrolled {
+					v.pacer.uncontrolled = uncontrolled
+					v.pacer.next = time.Time{}
+					framePacer = sourceFramePacer{fps: x.options.FPS}
+					logging.Infof("gamestream: passthrough source_rate_uncontrolled=%t client_fps=%d client_bitrate_kbps=%d explicit_pacing_mbps=%d", uncontrolled, x.options.FPS, x.options.Bitrate, v.pacer.mbps)
+				}
+				// An uncontrolled peer never accepted the client's frame-rate
+				// preference. Keep its reference pictures and capture timestamps.
+				if !uncontrolled {
+					due = framePacer.reserveFrame(current, pacingNow)
+				}
+				if err := schedule.Wait(x.ctx, due); err != nil {
 					return current, err
 				}
-				sendStart := time.Now()
+				sendStart := schedule.Now()
 				timestamp, err := v.playback.timestamp(current.PresentationPTS, current.CapturedAt, epoch, sendStart, x.options.FPS, false)
 				if err != nil {
 					return current, err
@@ -133,28 +151,12 @@ func (x *streamSession) streamEncodedVideo(first bridge.Frame, v *videoPacketize
 				current.Timing.Sent("gamestream", sendStart)
 				waitingIDR = false
 				if idr {
-					if v.frame == 1 && refreshRequested.IsZero() {
-						logging.Infof("gamestream: sent first recovery frame=%d bytes=%d", v.frame, len(current.Data))
-					}
-					if !refreshRequested.IsZero() {
-						logging.Infof("gamestream: sent recovery frame=%d bytes=%d after=%.1fms", v.frame, len(current.Data), float64(time.Since(refreshRequested))/float64(time.Millisecond))
-						refreshRequested = time.Time{}
-					}
+					refreshRequested = time.Time{}
 					// A naturally occurring IDR satisfies a pending refresh. Avoid
 					// closing/reopening capture after recovery already happened.
 					wantIDR = false
 					nativePending, recoveryRestarts = false, 0
-					idrs++
 				}
-				now := time.Now()
-				maxSend = max(maxSend, now.Sub(sendStart))
-				if !lastSent.IsZero() {
-					maxGap = max(maxGap, now.Sub(lastSent))
-				}
-				lastSent = now
-				frames++
-			} else {
-				awaitingIDR++
 			}
 			current.Release()
 		}
@@ -172,11 +174,6 @@ func (x *streamSession) streamEncodedVideo(first bridge.Frame, v *videoPacketize
 			x.mu.Lock()
 			peerReady := x.videoPeer != nil
 			x.mu.Unlock()
-			if elapsed := now.Sub(statsStart); elapsed >= 5*time.Second {
-				logging.Debugf("gamestream: video %.1f fps target=%d idrs=%d max_gap=%.1fms max_packetize_send=%.1fms received=%d recovery_seen=%d dropped_no_peer=%d dropped_waiting_IDR=%d peer_ready=%t waiting_IDR=%t", float64(frames)/elapsed.Seconds(), x.options.FPS, idrs, float64(maxGap)/float64(time.Millisecond), float64(maxSend)/float64(time.Millisecond), received, recoverySeen, noPeer, awaitingIDR, peerReady, waitingIDR)
-				statsStart, frames, idrs, maxGap, maxSend = now, 0, 0, 0, 0
-				received, recoverySeen, noPeer, awaitingIDR = 0, 0, 0, 0
-			}
 			if !waitingIDR || !peerReady {
 				continue
 			}

@@ -3,9 +3,34 @@
 package capture
 
 import (
+	"bytes"
 	"errors"
+	"log"
+	"strings"
 	"testing"
+
+	"anykvm/internal/logging"
 )
+
+func TestVirtualDisplayRestoreFailureLoggedWithoutInfo(t *testing.T) {
+	backend, _ := fakeSharedVirtualDisplay(t)
+	d := NewDevice("screen:virtual").(*screenDevice)
+	if d.DesktopDisplayID() == 0 {
+		t.Fatal("display acquisition failed")
+	}
+	var output bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&output)
+	t.Cleanup(func() { log.SetOutput(previous) })
+	logging.Configure(false, false)
+	backend.restoreError = errors.New("physical output enable rejected")
+	if err := d.RestoreDesktopSize(); err == nil {
+		t.Fatal("restore error lost")
+	}
+	if !strings.Contains(output.String(), "restoring physical desktop") || !strings.Contains(output.String(), backend.restoreError.Error()) {
+		t.Fatalf("default logs omitted restore failure: %s", &output)
+	}
+}
 
 type fakeVirtualDesktop struct {
 	mode, idle                   DesktopSize

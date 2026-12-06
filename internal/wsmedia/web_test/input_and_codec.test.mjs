@@ -121,7 +121,7 @@ test('forced H.264 suppresses HEVC even when both decoders are available', async
   };
   try {
     await import('../web/app.js');
-    assert.deepEqual(contexts, [{ kind: '2d', options: { alpha: false, desynchronized: false } }]);
+    assert.deepEqual(contexts, [{ kind: '2d', options: { alpha: true, desynchronized: false } }]);
     socket.onopen();
     const caps = JSON.parse(new TextDecoder().decode(socket.sent.subarray(1)));
     assert.deepEqual(caps, { h264: true, hevc: false, av1: false, audioCodecs: [], audioFormats: [], rawPointer: false });

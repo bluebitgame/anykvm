@@ -121,9 +121,9 @@ func (c *client) startSession(size capture.DesktopSize) (*progressiveEncoder, er
 		if err == nil {
 			if !c.sessionStarted {
 				c.sessionStarted = true
-				err = c.s.cfg.OnSessionStartResult(codec.String(), size, progressive.gpuSurface() || c.cpuPreprocessor != nil)
+				err = c.s.cfg.OnSessionStartResult(codec.String(), size, progressive.gpuSurface() || c.cpuPreprocessor != nil || (codec.video() && gpuconv.CPUPreprocessingEnabled()))
 			} else if c.s.cfg.OnCodecFallback != nil {
-				err = c.s.cfg.OnCodecFallback(codec.String(), progressive.gpuSurface() || c.cpuPreprocessor != nil)
+				err = c.s.cfg.OnCodecFallback(codec.String(), progressive.gpuSurface() || c.cpuPreprocessor != nil || (codec.video() && gpuconv.CPUPreprocessingEnabled()))
 			} else {
 				err = fmt.Errorf("capture codec fallback is unavailable")
 			}

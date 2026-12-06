@@ -2,6 +2,8 @@ import { H264Player } from './h264.js';
 import { H265Player } from './h265.js';
 import { AV1Player } from './av1.js';
 import { JPEGPlayer } from './jpeg.js';
+import { RemoteFXPlayer } from './remotefx.js';
+import { VideoDisplay } from './display.js';
 import { TimestampFramePresenter } from './presenter.js';
 import { parseTimedVideo } from './timed-video.js';
 import { supportedAudioFormats, CompressedAudioPlayer } from './audio.js';
@@ -11,11 +13,15 @@ import { normalizeRotation, fitRotatedFrame } from './rotation.js';
 import { ContainerPlayer } from './media.js';
 import { bindFullscreen } from './fullscreen.js';
 
-const MSG_META = 0x00, MSG_JPEG = 0x01, MSG_PCM = 0x02, MSG_ENCODED_AUDIO = 0x06, MSG_H264 = 0x10, MSG_HEVC = 0x11, MSG_AV1 = 0x12;
+const MSG_META = 0x00, MSG_JPEG = 0x01, MSG_PCM = 0x02, MSG_ENCODED_AUDIO = 0x06, MSG_H264 = 0x10, MSG_HEVC = 0x11, MSG_AV1 = 0x12, MSG_REMOTEFX = 0x13;
 
-const canvas = document.getElementById('screen');
+const surface = document.getElementById('screen');
+const canvas = document.getElementById('screen-2d');
 const wrap = document.getElementById('wrap');
-const ctx = canvas.getContext('2d', { alpha: false, desynchronized: false });
+// Alpha-backed Canvas2D avoids stale WebGL snapshots on legacy D3D11 drivers.
+// Video frames still paint the complete canvas with opaque pixels.
+const ctx = canvas.getContext('2d', { alpha: true, desynchronized: false });
+const display = new VideoDisplay(surface, canvas, ctx);
 const stat = document.getElementById('stat');
 const audioBtn = document.getElementById('audioBtn');
 const mediaVideo = document.getElementById('media');
@@ -43,7 +49,7 @@ let videoRotation = 0;
 let mediaWasActive = false;
 const mediaPlayer = new ContainerPlayer(mediaVideo, {
   onChange: () => {
-    canvas.hidden = mediaPlayer.active;
+    surface.hidden = mediaPlayer.active;
     if (mediaWasActive !== mediaPlayer.active) {
       mediaWasActive = mediaPlayer.active;
       videoNotice = '';
@@ -68,6 +74,45 @@ let diagnosticText = '';
 let statusStart = performance.now();
 if (forcedCodec) console.log(`codec preference: ${codecOrder.slice(codecStart).join(' -> ')} (via ?codec=)`);
 
+let remotefx = null, remotefxFailed = false;
+const measureVideo = urlP.get('measure') === 'video';
+const readbackVideo = urlP.get('latency') === 'video';
+const stageVideo = measureVideo && urlP.get('timing') === 'video';
+const copyRemoteFX = urlP.get('rfxDisplay') === 'copy';
+if (measureVideo) window.__anykvmVideo = { frames: [], bytes: 0, errors: [] };
+function measuredFrame(stages=null) {
+  if (!measureVideo) return;
+  const measuredMode=videoMode,measuredSurface=display.kind;
+  if(!readbackVideo){const now=performance.now();if(stages)stages.receiveToDisplayedMs=now-stages.receivedAt;window.__anykvmVideo.frames.push({wallMs:performance.timeOrigin+now,mode:measuredMode,surface:measuredSurface,...(stages?{stages}: {})});return;}
+  // Both paths read the same small visual frame marker. This forces completion
+  // of the canvas draw; measurements include this readback, not monitor scanout.
+  const readbackStart=stageVideo?performance.now():0;
+  const complete=pixels=>{
+    const readbackEnd=stageVideo?performance.now():0;
+    let id=0;
+    for(let bit=0;bit<32;bit++){let sum=0;for(let y=0;y<8;y++)sum+=pixels[(y*64+bit*2+1)*4];if(sum/8>127)id=(id+2**bit)>>>0;}
+    const now=performance.now();if(stages){stages.readbackMs=readbackEnd-readbackStart;stages.markerDecodeMs=now-readbackEnd;stages.receiveToDisplayedMs=now-stages.receivedAt;stages.completedByReadback=true;}
+    window.__anykvmVideo.frames.push({id,wallMs:performance.timeOrigin+now,mode:measuredMode,surface:measuredSurface,...(stages?{stages}: {})});
+  };
+  const failed=error=>window.__anykvmVideo.errors.push(`Measurement readback: ${error.message}`);
+  try{const result=display.readMarker();if(result instanceof Promise)result.then(complete,failed);else complete(result);}catch(error){failed(error);}
+}
+if(selectedTarget && (!forcedCodec || forcedCodec==='remotefx') && typeof WebAssembly!=='undefined') {
+  try {
+    remotefx=await RemoteFXPlayer.create((image,info)=>{
+      jpeg.reset();h264Presenter.reset();resize(image.width,image.height);
+      if(copyRemoteFX){const start=stageVideo?performance.now():0;ctx.drawImage(image,0,0);if(info.timing)info.timing.canvasCopyMs=performance.now()-start;display.show(canvas);}
+      else {display.show(image);if(info.timing)info.timing.canvasCopyMs=0;}
+      frameCount++;videoMode='remotefx';videoNotice='';measuredFrame(info.timing);
+    },error=>{
+      remotefxFailed=true;videoNotice='RemoteFX unavailable; using JPEG';
+      if(measureVideo)window.__anykvmVideo.errors.push(error.message);
+      console.warn('RemoteFX fallback:',error);if(ws?.readyState===1)sendCapabilities();
+    },{schedule:urlP.get('rfxSchedule')==='legacy'?'legacy':'receive',timing:stageVideo,backend:urlP.get('rfxBackend')||'auto',entropy:urlP.get('rfxEntropy')||'auto'});
+    display.attachRenderer(remotefx.gpu);if(measureVideo)window.__anykvmVideo.entropy=remotefx.entropyKind;
+  } catch(error) { remotefxFailed=true;console.info('RemoteFX unavailable:',error.message); }
+}
+window.addEventListener('pagehide',()=>remotefx?.close());
 const hevcSupported = await H265Player.supported();
 const h264Supported = await H264Player.supported();
 const av1Supported = await AV1Player.supported();
@@ -80,15 +125,16 @@ function codecCap() {
   // The URL chooses the first codec to try. Keep lower-ranked codecs in the
   // hello so either endpoint can fall back without jumping straight to JPEG.
   return {
-    h264: codecStart <= 2 && !h264Failed && h264Supported,
-    hevc: codecStart <= 1 && !hevcFailed && hevcSupported,
-    av1: codecStart === 0 && !av1Failed && av1Supported,
+    ...(remotefx&&!remotefxFailed?{remotefx:true}:{}),
+    h264: forcedCodec!=='remotefx' && codecStart <= 2 && !h264Failed && h264Supported,
+    hevc: forcedCodec!=='remotefx' && codecStart <= 1 && !hevcFailed && hevcSupported,
+    av1: forcedCodec!=='remotefx' && codecStart === 0 && !av1Failed && av1Supported,
   };
 }
 
 const h264ok = codecCap().h264;
 const hevcOk = codecCap().hevc;
-if (!h264ok && !hevcOk && !codecCap().av1 && forcedCodec !== 'jpeg') {
+if (!h264ok && !hevcOk && !codecCap().av1 && forcedCodec !== 'jpeg' && !remotefx) {
   videoNotice = 'WebCodecs unavailable; using JPEG — use HTTPS/localhost and a supported browser';
   console.warn('No compatible WebCodecs decoder. Falling back to MJPEG; use HTTPS/localhost and a supported browser/OS.');
 }
@@ -110,6 +156,7 @@ const h264Presenter = new TimestampFramePresenter((frame) => {
   videoNotice = '';
   resize(frame.displayWidth || frame.codedWidth, frame.displayHeight || frame.codedHeight);
   ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
+  display.show(canvas);
   frameCount++;
   videoMode = presenterCodec;
   if (debugVideo) {
@@ -166,25 +213,26 @@ function layoutScreen() {
   const rect = wrap.getBoundingClientRect();
   if (rect.width <= 0 || rect.height <= 0) return;
   const fit = fitRotatedFrame(canvas.width, canvas.height, videoRotation, rect.width, rect.height);
-  canvas.style.width = `${fit.width}px`;
-  canvas.style.height = `${fit.height}px`;
-  canvas.style.maxWidth = 'none';
-  canvas.style.maxHeight = 'none';
-  canvas.style.transform = `rotate(${videoRotation}deg)`;
+  surface.style.width = `${fit.width}px`;
+  surface.style.height = `${fit.height}px`;
+  surface.style.maxWidth = 'none';
+  surface.style.maxHeight = 'none';
+  surface.style.transform = `rotate(${videoRotation}deg)`;
 }
 
 window.addEventListener('resize', layoutScreen);
 if (typeof ResizeObserver === 'function') new ResizeObserver(layoutScreen).observe(wrap);
 layoutScreen();
 
-const jpeg = new JPEGPlayer((bmp) => {
+const jpeg = new JPEGPlayer((bmp,timing) => {
     if (videoNotice.startsWith('JPEG decoder:')) videoNotice = '';
     h264Presenter.reset();
     resize(bmp.width, bmp.height);
-    ctx.drawImage(bmp, 0, 0);
+    const start=stageVideo?performance.now():0;ctx.drawImage(bmp, 0, 0);if(timing)timing.canvasCopyMs=performance.now()-start;
+    display.show(canvas);
     frameCount++;
-    videoMode = 'mjpeg';
-}, undefined, error => { videoNotice = `JPEG decoder: ${error?.message || 'invalid JPEG frame'}`; });
+    videoMode = 'mjpeg'; measuredFrame(timing);
+}, undefined, error => { videoNotice = `JPEG decoder: ${error?.message || 'invalid JPEG frame'}`; },{timing:stageVideo});
 
 // --- audio ---
 const playingAudio = new Set();
@@ -278,19 +326,20 @@ function playAudioBuffer(abuf, gain = 1) {
 }
 
 // --- input ---
-const keyboard = new Keyboard(canvas, send);
-const pointer = new Pointer(canvas, send, size);
+const keyboard = new Keyboard(surface, send);
+const pointer = new Pointer(surface, send, size);
 
-canvas.addEventListener('focus', () => { keyboard.grab(); });
-canvas.addEventListener('blur', () => { keyboard.release(); });
+surface.addEventListener('pointerdown', () => surface.focus({preventScroll:true}));
+surface.addEventListener('focus', () => { keyboard.grab(); });
+surface.addEventListener('blur', () => { keyboard.release(); });
 bindFullscreen(document.getElementById('fullscreenBtn'), document.getElementById('fullscreenNotice'), (pageFullscreen, anyFullscreen) => {
   keyboard.releaseAll();
   pointer.releaseAll();
   layoutScreen();
-  if (!mediaPlayer.active && (pageFullscreen || !anyFullscreen)) canvas.focus();
+  if (!mediaPlayer.active && (pageFullscreen || !anyFullscreen)) surface.focus();
 });
-{ let done = false; document.addEventListener('click', () => { if (!done) { done = true; canvas.focus(); } }, { once: true }); }
-{ let done = false; document.addEventListener('touchstart', () => { if (!done) { done = true; canvas.focus(); } }, { once: true }); }
+{ let done = false; document.addEventListener('click', () => { if (!done) { done = true; surface.focus(); } }, { once: true }); }
+{ let done = false; document.addEventListener('touchstart', () => { if (!done) { done = true; surface.focus(); } }, { once: true }); }
 
 // --- status ---
 setInterval(() => {
@@ -310,7 +359,7 @@ setInterval(() => {
   statusStart = now;
   if (debugVideo && now - diagnosticStart >= 5000) {
     const seconds = (now - diagnosticStart) / 1000;
-    const decoder = videoMode === 'h264' || forcedCodec === 'h264' ? h264.takeDiagnostics() : h265.takeDiagnostics();
+    const decoder = videoMode==='remotefx'?remotefx.takeDiagnostics():videoMode === 'h264' || forcedCodec === 'h264' ? h264.takeDiagnostics() : h265.takeDiagnostics();
     const rate = count => Math.round(count / seconds * 10) / 10;
     const report = {
       receivedFps: rate(receivedFrames), decodedFps: rate(decoder.output), drawnFps: rate(drawnFrames),
@@ -355,14 +404,15 @@ function connect() {
     stat.textContent = 'connected';
     sendCapabilities();
   };
-  ws.onclose = () => { mediaPlayer.stop(); audioAvailable = false; updateAudioButton(); resetAudio(); h264Presenter.reset(); jpeg.reset(); h264.reset(); h265.reset(); av1.reset(); stat.textContent = 'disconnected — retrying…'; keyboard.releaseAll(); pointer.releaseAll(); setTimeout(connect, 1000); };
+  ws.onclose = () => { mediaPlayer.stop(); audioAvailable = false; updateAudioButton(); resetAudio(); h264Presenter.reset(); jpeg.reset(); remotefx?.reset(); h264.reset(); h265.reset(); av1.reset(); stat.textContent = 'disconnected — retrying…'; keyboard.releaseAll(); pointer.releaseAll(); setTimeout(connect, 1000); };
   ws.onerror = () => ws.close();
 
   ws.onmessage = (ev) => {
     const buf = new Uint8Array(ev.data);
     const type = buf[0];
     const payload = buf.subarray(1);
-    if (mediaPlayer.active && type !== MSG_META) return;
+    if (measureVideo && [MSG_JPEG,MSG_REMOTEFX].includes(type)) window.__anykvmVideo.bytes+=buf.byteLength;
+    if (mediaPlayer.active && type !== MSG_META && type!==MSG_REMOTEFX) return;
     switch (type) {
       case MSG_META:
         try {
@@ -390,7 +440,9 @@ function connect() {
         } catch (e) {}
         break;
       case MSG_JPEG:
-        receivedVideo = true; jpeg.push(payload); break;
+        receivedVideo = true; receivedFrames++; receivedVideoBytes+=payload.byteLength; if(remotefx&&!remotefx.closed&&(remotefx.epoch!==null||remotefx.queue.length))remotefx.reset(); jpeg.push(payload); break;
+      case MSG_REMOTEFX:
+        receivedVideo=true; receivedFrames++; receivedVideoBytes+=payload.byteLength; remotefx?.push(payload); break;
       case MSG_PCM: receivedAudio(); compressedAudio.reset(); playPCM(payload); break;
       case MSG_ENCODED_AUDIO: receivedAudio(); compressedAudio.push(payload); break;
       case MSG_H264: {

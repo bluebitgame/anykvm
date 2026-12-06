@@ -3,17 +3,24 @@ package wsmedia
 import "strings"
 
 const virtualDisplayReuseSetting = `<label class="check"><input data-path="ReuseVirtualDisplay" type="checkbox"> Reuse virtual display</label>`
-const screenTransparencySetting = `<label class="check" title="Enable macOS Reduce transparency while a screen target is captured. Restore the previous setting when capture stops."><input data-path="ReduceTransparency" type="checkbox"> Reduce transparency while screen is in use</label>`
+const reduceVisualEffectsSetting = `<label class="check" title="Reduce macOS transparency or Windows transparency, system animations and supported shadows during screen capture. Restore previous system settings when capture closes. On Windows, reconnect to apply."><input data-path="ReduceVisualEffects" type="checkbox"> Reduce visual effects</label>`
 const reduceExtrapolateRemoteFXSetting = `<label class="check" title="Requires GPU RemoteFX Progressive. Applies to both GPU compute encoders. Reconnect to apply."><input data-path="GPUProgressiveReduceExtrapolate" type="checkbox"> RemoteFX Reduce-Extrapolate</label>`
 const lowLatencySetting = `<label class="check"><input data-path="LowLatencyEncoding" type="checkbox"> Low latency</label>`
+const windowsDesktopEffectsSetting = `<label class="check" title="Use standard grayscale font smoothing during Windows screen capture. Restore the previous setting when capture closes. Reconnect to apply."><input data-path="DisableClearType" type="checkbox"> Disable ClearType</label>`
 
 // SettingsPageForPlatform uses the server platform, not the browser platform.
 func SettingsPageForPlatform(platform string) string {
-	if platform == "darwin" {
-		return SettingsPage
+	page := SettingsPage
+	if platform != "windows" {
+		page = strings.Replace(page, windowsDesktopEffectsSetting, "", 1)
 	}
-	page := strings.Replace(SettingsPage, virtualDisplayReuseSetting, "", 1)
-	page = strings.Replace(page, screenTransparencySetting, "", 1)
+	if platform == "darwin" {
+		return page
+	}
+	page = strings.Replace(page, virtualDisplayReuseSetting, "", 1)
+	if platform != "windows" {
+		page = strings.Replace(page, reduceVisualEffectsSetting, "", 1)
+	}
 	return page
 }
 
@@ -105,6 +112,9 @@ input,select,textarea{
 input:not([type=checkbox]):not([type=radio]),select{
   height:2.65rem
 }
+select[data-default-target]{
+  width:min(100%,18rem)
+}
 input:focus,select:focus,textarea:focus{
   outline:2px solid #4d8df7;
   outline-offset:1px
@@ -160,6 +170,10 @@ button:disabled{
 }
 .serviceHead .check,.sectionHead .check{
   margin-left:auto
+}
+.serviceHead button{
+  margin-top:0;
+  padding:.3rem .65rem
 }
 .webdavPermissions{
   display:flex;
@@ -271,7 +285,8 @@ input[type=range]::-moz-range-thumb{
 }
 .radioOptions{
   display:grid;
-  grid-template-columns:6.5em 6.5em;
+  grid-auto-flow:column;
+  grid-auto-columns:max-content;
   align-items:center;
   gap:.5rem
 }
@@ -404,21 +419,20 @@ textarea{
 
 </style></head><body>
 <h1>AnyKVM settings</h1>
-<p>Use the panels below to edit your setup. The YAML file is kept compact: disabled services and default values are omitted. Save results identify changes that need a restart.</p>
 <nav class="nav" aria-label="Settings sections"><button class="active" data-panel-button="general" type="button">General</button><button data-panel-button="services" type="button">Services</button><button data-panel-button="targets" type="button">Targets</button><button data-panel-button="advanced" type="button">YAML</button></nav>
 
 <section data-panel="general"><div class="grid">
  <section class="card"><h2>Security</h2><div class="fields"><label>Admin password<input data-path="AdminPassword" data-secret type="password" autocomplete="new-password" placeholder="Unchanged"></label><label class="check"><input data-path="ForceTLS13" type="checkbox"> Require TLS 1.3</label></div><p class="hint">Network connections only. Enabled by default. When disabled, TLS 1.2 or later is required. Restart to apply.</p></section>
  <section class="card"><h2>TLS Certificate</h2><p class="hint">Used by HTTPS, VNC TLS, and RDP when those services are enabled.</p><div class="fields"><label>Certificate path<input data-path="TLSCert"></label><label>Private-key path<input data-path="TLSKey"></label></div></section>
- <section class="card"><h2>Behaviour</h2><div class="fields"><label>Target-switch modifier<select data-path="HotkeyMod"><option value="ctrl+alt">Ctrl + Alt</option><option value="alt+shift">Alt + Shift</option><option value="ctrl+shift">Ctrl + Shift</option><option value="ctrl+alt+shift">Ctrl + Alt + Shift</option></select></label>` + screenTransparencySetting + virtualDisplayReuseSetting + `</div></section>
+ <section class="card"><h2>Preferences</h2><div class="fields"><label title="Shared by services that advertise a display name. Restart after applying.">Display name<input data-path="Name" placeholder="AnyKVM"></label><label>Modifier keys<select data-path="HotkeyMod"><option value="ctrl+alt">Ctrl + Alt</option><option value="alt+shift">Alt + Shift</option><option value="ctrl+shift">Ctrl + Shift</option><option value="ctrl+alt+shift">Ctrl + Alt + Shift</option></select></label><label class="check" title="Enable each service's automatic shortcut mapping for the client and host platforms."><input data-path="AutoShortcutMapping" type="checkbox"> Auto shortcut mapping</label>` + reduceVisualEffectsSetting + virtualDisplayReuseSetting + windowsDesktopEffectsSetting + `</div></section>
  <section class="card"><h2>Encoder</h2><p class="hint">Select GPU encoding or GPU preprocessing. Reconnect to apply encoder changes.</p><div class="fields">` + lowLatencySetting + `<label class="check"><input data-path="YUV444" type="checkbox"> YUV444</label><label class="check"><input data-path="CPUGPUPreprocessing" type="checkbox"> GPU preprocessing</label><label class="check"><input data-path="GPUJPEGEncoding" type="checkbox"> GPU JPEG</label><label class="check"><input data-path="GPUProgressiveEncoding" type="checkbox"> GPU RemoteFX Progressive</label>` + reduceExtrapolateRemoteFXSetting + `</div></section>
 </div></section>
 
 <section data-panel="services" hidden><div class="targetLayout"><aside><div id="serviceList" class="targetList"></div></aside><div id="serviceDetail">
- <section class="card" data-service="Web"><div class="serviceHead"><h2>Web</h2><label class="check"><input data-service-toggle="Web" type="checkbox"> Enabled</label></div><div class="serviceBody"><div class="grid fields"><label>HTTP<input data-path="Web.HTTP"></label><label>HTTPS<input data-path="Web.HTTPS"></label><label>Username<input data-path="Web.Username" autocomplete="username"></label><label>Password<input data-path="Web.Password" data-secret type="password" autocomplete="new-password" placeholder="Unchanged"></label><h3>Codecs</h3><div class="codecOptions"><label class="check"><input data-path="Web.Codecs.H264" type="checkbox"> H.264</label><label class="check"><input data-path="Web.Codecs.HEVC" type="checkbox"> HEVC</label><label class="check"><input data-path="Web.Codecs.AV1" type="checkbox"> AV1</label></div><label>JPEG quality<select id="webJPEGQuality"><option value="auto">Auto</option><option value="0">0</option><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option><option value="6">6</option><option value="7">7</option><option value="8">8</option><option value="9">9</option><option value="custom" disabled hidden>Custom (edit YAML)</option></select></label><label data-visible-when="Web.Codecs.H264 Web.Codecs.HEVC Web.Codecs.AV1">Video bitrate (kbps, 0 = Default)<input data-path="Web.Bitrate" type="number" min="0" max="1000000"></label><label data-visible-when="Web.Codecs.H264 Web.Codecs.HEVC Web.Codecs.AV1">Buffer frames<select id="webBufferFrames"><option value="0">Auto</option><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option><option value="6">6</option><option value="7">7</option><option value="8">8</option></select></label></div></div></section>
- <section class="card" data-service="VNC"><div class="serviceHead"><h2>VNC</h2><label class="check"><input data-service-toggle="VNC" type="checkbox"> Enabled</label></div><div class="serviceBody"><div class="grid fields"><label>Listen address<input data-path="VNC.Addr" placeholder=":5900"></label><label>Password<input data-path="VNC.Password" data-secret type="password" autocomplete="new-password" placeholder="Unchanged"></label><label class="check"><input data-path="VNC.TLS" type="checkbox"> Enable TLS</label><label class="check"><input data-path="VNC.ForceCont" type="checkbox"> Force continuous</label><h3>Codecs</h3><div class="codecOptions"><label class="check"><input data-path="VNC.Codecs.JPEG" type="checkbox">JPEG</label><label class="check"><input data-path="VNC.Codecs.Tight" type="checkbox">Tight</label><label class="check"><input data-path="VNC.Codecs.H264" type="checkbox">H.264</label><label class="check"><input data-path="VNC.Codecs.ZRLE" type="checkbox">ZRLE</label></div><label data-visible-when="VNC.Codecs.JPEG VNC.Codecs.Tight">JPEG quality<select id="vncJPEGQuality"><option value="auto">Auto</option><option value="0">0</option><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option><option value="6">6</option><option value="7">7</option><option value="8">8</option><option value="9">9</option><option value="custom" disabled hidden>Custom (edit YAML)</option></select></label><label data-visible-when="VNC.Codecs.H264">H.264 bitrate (kbps, 0 = Default)<input data-path="VNC.Bitrate" type="number" min="0" max="1000000"></label></div></div></section>
- <section class="card" data-service="RDP"><div class="serviceHead"><h2>RDP</h2><label class="check"><input data-service-toggle="RDP" type="checkbox"> Enabled</label></div><div class="serviceBody"><div class="grid fields"><label>Listen address<input data-path="RDP.Addr" placeholder=":3389"></label><label>Username<input data-path="RDP.Username"></label><label>Password<input data-path="RDP.Password" data-secret type="password" autocomplete="new-password" placeholder="Unchanged"></label><label class="check" title="Use optional Planar and ClearCodec residual run-length encoding."><input data-path="RDP.RLE" type="checkbox"> RLE</label><h3>Codecs</h3><div class="codecOptions"><label class="check"><input data-path="RDP.Codecs.ClearCodec" type="checkbox">ClearCodec</label><label class="check"><input data-path="RDP.Codecs.Planar" type="checkbox">Planar</label><label class="check"><input data-path="RDP.Codecs.Progressive" type="checkbox">Progressive</label><label class="check"><input data-path="RDP.Codecs.AVC" type="checkbox">AVC</label><label class="check"><input data-path="RDP.Codecs.HEVC" type="checkbox">HEVC</label></div><label data-visible-when="RDP.Codecs.Progressive" title="Simple sends complete quality in one update. Balanced refines quality progressively. Reconnect to apply.">RemoteFX Profile<select data-path="RDP.RemoteFXProfile"><option value="simple">Simple</option><option value="balanced">Balanced</option></select></label><label data-visible-when="RDP.Codecs.AVC RDP.Codecs.HEVC">Bitrate (kbps, 0 = Auto)<input data-path="RDP.Bitrate" type="number" min="0"></label><div class="sectionHead"><h3>Clipboard</h3><label class="check"><input data-path="RDP.Clipboard" type="checkbox">Enabled</label></div><table data-visible-when="RDP.Clipboard" class="clipboardPermissions" aria-label="Clipboard permissions"><thead><tr><th scope="col">Type</th><th scope="col">Client → Server</th><th scope="col">Server → Client</th></tr></thead><tbody><tr><th scope="row">Text</th><td><input data-path="RDP.ClipboardOptions.Text" data-bit="1" type="checkbox" aria-label="Text: Client → Server"></td><td><input data-path="RDP.ClipboardOptions.Text" data-bit="2" type="checkbox" aria-label="Text: Server → Client"></td></tr><tr><th scope="row">Rich text</th><td><input data-path="RDP.ClipboardOptions.RichText" data-bit="1" type="checkbox" aria-label="Rich text: Client → Server"></td><td><input data-path="RDP.ClipboardOptions.RichText" data-bit="2" type="checkbox" aria-label="Rich text: Server → Client"></td></tr><tr><th scope="row">Images</th><td><input data-path="RDP.ClipboardOptions.Images" data-bit="1" type="checkbox" aria-label="Images: Client → Server"></td><td><input data-path="RDP.ClipboardOptions.Images" data-bit="2" type="checkbox" aria-label="Images: Server → Client"></td></tr><tr><th scope="row">Files</th><td><input data-path="RDP.ClipboardOptions.Files" data-bit="1" type="checkbox" aria-label="Files: Client → Server"></td><td><input data-path="RDP.ClipboardOptions.Files" data-bit="2" type="checkbox" aria-label="Files: Server → Client"></td></tr></tbody></table><div class="sectionHead"><h3>Shared folders</h3><label class="check" title="Share client drives through local WebDAV using an automatic loopback port, without a password."><input data-path="RDP.Drive.Permissions" data-enable-mask="3" type="checkbox">Enabled</label></div><div data-visible-when="RDP.Drive.Permissions" class="webdavPermissions"><label class="check" title="Mount on connect and unmount on disconnect. Linux requires rclone and FUSE; headless sessions mount under /mnt."><input data-path="RDP.Drive.AutoMount" type="checkbox">Auto mount</label><label class="check" title="Allow the server to read client files."><input data-path="RDP.Drive.Permissions" data-bit="1" type="checkbox">Read</label><label class="check" title="Allow the server to create, modify, and delete client files."><input data-path="RDP.Drive.Permissions" data-bit="2" type="checkbox">Write</label></div></div></div></section>
- <section class="card" data-service="GameStream"><div class="serviceHead"><h2>GameStream</h2><label class="check"><input data-service-toggle="GameStream" type="checkbox"> Enabled</label></div><div class="serviceBody"><div class="grid fields"><label>Listen address<input data-path="GameStream.Addr" placeholder=":47989"></label><label>State file<input data-path="GameStream.State" placeholder="state.json beside executable"></label><label title="Mbps. Limits UDP sending bursts, including FEC and headers. 0 = Default: twice the negotiated video bitrate.">Bandwidth<input data-path="GameStream.PacingMbps" type="number" min="0" max="10000" step="1"></label><h3>Codecs</h3><div class="codecOptions"><label class="check"><input data-path="GameStream.Codecs.HEVC" type="checkbox"> HEVC</label><label class="check"><input data-path="GameStream.Codecs.AV1" type="checkbox"> AV1</label></div><label>H.264 profile<select data-path="GameStream.Profile"><option value="constrained_baseline">Constrained baseline</option><option value="baseline">Baseline</option><option value="main">Main</option><option value="high">High</option></select></label><label class="check"><input data-path="GameStream.LowDelay" type="checkbox"> Low latency</label></div></div></section>
+ <section class="card" data-service="Web"><div class="serviceHead"><h2>Web</h2><label class="check"><input data-service-toggle="Web" type="checkbox"> Enabled</label></div><div class="serviceBody"><div class="grid fields"><label>HTTP listen address<input data-path="Web.HTTP" placeholder="Disabled"></label><label>HTTPS listen address<input data-path="Web.HTTPS" placeholder=":8443"></label><label>Allowed subnets<input data-path="Web.AllowedSubnets" data-cidr-list></label><label>Username<input data-path="Web.Username" autocomplete="username"></label><label>Password<input data-path="Web.Password" data-secret type="password" autocomplete="new-password" placeholder="Unchanged"></label><h3>Codecs</h3><div class="codecOptions"><label class="check"><input data-path="Web.Codecs.H264" type="checkbox"> H.264</label><label class="check"><input data-path="Web.Codecs.HEVC" type="checkbox"> HEVC</label><label class="check"><input data-path="Web.Codecs.AV1" type="checkbox"> AV1</label></div><label>JPEG quality<select id="webJPEGQuality"><option value="auto">Auto</option><option value="0">0</option><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option><option value="6">6</option><option value="7">7</option><option value="8">8</option><option value="9">9</option><option value="custom" disabled hidden>Custom (edit YAML)</option></select></label><label data-visible-when="Web.Codecs.H264 Web.Codecs.HEVC Web.Codecs.AV1">Video bitrate (kbps, 0 = Default)<input data-path="Web.Bitrate" type="number" min="0" max="1000000"></label><label data-visible-when="Web.Codecs.H264 Web.Codecs.HEVC Web.Codecs.AV1">Buffer frames<select id="webBufferFrames"><option value="0">Auto</option><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option><option value="6">6</option><option value="7">7</option><option value="8">8</option></select></label></div></div></section>
+ <section class="card" data-service="VNC"><div class="serviceHead"><h2>VNC</h2><label class="check"><input data-service-toggle="VNC" type="checkbox"> Enabled</label></div><div class="serviceBody"><div class="grid fields"><label>Listen address<input data-path="VNC.Addr" placeholder=":5900"></label><label>Allowed subnets<input data-path="VNC.AllowedSubnets" data-cidr-list></label><label>Password<input data-path="VNC.Password" data-secret type="password" autocomplete="new-password" placeholder="Unchanged"></label><label class="check"><input data-path="VNC.TLS" type="checkbox"> Enable TLS</label><label class="check"><input data-path="VNC.ForceCont" type="checkbox"> Force continuous</label><h3>Codecs</h3><div class="codecOptions"><label class="check"><input data-path="VNC.Codecs.JPEG" type="checkbox">JPEG</label><label class="check"><input data-path="VNC.Codecs.Tight" type="checkbox">Tight</label><label class="check"><input data-path="VNC.Codecs.H264" type="checkbox">H.264</label><label class="check"><input data-path="VNC.Codecs.ZRLE" type="checkbox">ZRLE</label></div><label data-visible-when="VNC.Codecs.JPEG VNC.Codecs.Tight">JPEG quality<select id="vncJPEGQuality"><option value="auto">Auto</option><option value="0">0</option><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option><option value="6">6</option><option value="7">7</option><option value="8">8</option><option value="9">9</option><option value="custom" disabled hidden>Custom (edit YAML)</option></select></label><label data-visible-when="VNC.Codecs.H264">H.264 bitrate (kbps, 0 = Default)<input data-path="VNC.Bitrate" type="number" min="0" max="1000000"></label></div><div class="fields"><label title="Applies to the next connection after saving and applying.">Default Target<select data-default-target data-numeric="true" data-path="VNC.DefaultTarget"><option value="0">Current</option></select></label></div></div></section>
+ <section class="card" data-service="RDP"><div class="serviceHead"><h2>RDP</h2><label class="check"><input data-service-toggle="RDP" type="checkbox"> Enabled</label></div><div class="serviceBody"><div class="grid fields"><label>Listen address<input data-path="RDP.Addr" placeholder=":3389"></label><label>Allowed subnets<input data-path="RDP.AllowedSubnets" data-cidr-list></label><label>Username<input data-path="RDP.Username"></label><label>Password<input data-path="RDP.Password" data-secret type="password" autocomplete="new-password" placeholder="Unchanged"></label><label class="check" title="Prefer US-keyboard scancodes for ASCII and controls. Explicit iOS/iPadOS clients also map Option number-row symbols to F1-F12. Other characters use Unicode. Save and apply, then reconnect."><input data-path="RDP.ForceUnicodeScancodes" type="checkbox"> Force Scancode</label><h3>Codecs</h3><div class="codecOptions"><label class="check" title="Use optional Planar and ClearCodec residual run-length encoding."><input data-path="RDP.RLE" type="checkbox"> RLE</label><label class="check"><input data-path="RDP.Codecs.ClearCodec" type="checkbox">ClearCodec</label><label class="check"><input data-path="RDP.Codecs.Planar" type="checkbox">Planar</label><label class="check"><input data-path="RDP.Codecs.Progressive" type="checkbox">Progressive</label><label class="check"><input data-path="RDP.Codecs.AVC" type="checkbox">AVC</label><label class="check"><input data-path="RDP.Codecs.HEVC" type="checkbox">HEVC</label></div><label data-visible-when="RDP.Codecs.Progressive" title="Simple sends complete quality in one update. Balanced refines 50% to 75% to 100%. MaxCompression refines 25% to 50% to 75% to 100%. Reconnect to apply.">RemoteFX Profile<select data-path="RDP.RemoteFXProfile"><option value="simple">Simple</option><option value="balanced">Balanced</option><option value="max-compression">MaxCompression</option></select></label><label data-visible-when="RDP.Codecs.AVC RDP.Codecs.HEVC">Bitrate (kbps, 0 = Auto)<input data-path="RDP.Bitrate" type="number" min="0"></label><div class="sectionHead"><h3>Clipboard</h3><label class="check"><input data-path="RDP.Clipboard" type="checkbox">Enabled</label></div><table data-visible-when="RDP.Clipboard" class="clipboardPermissions" aria-label="Clipboard permissions"><thead><tr><th scope="col">Type</th><th scope="col">Client → Server</th><th scope="col">Server → Client</th></tr></thead><tbody><tr><th scope="row">Text</th><td><input data-path="RDP.ClipboardOptions.Text" data-bit="1" type="checkbox" aria-label="Text: Client → Server"></td><td><input data-path="RDP.ClipboardOptions.Text" data-bit="2" type="checkbox" aria-label="Text: Server → Client"></td></tr><tr><th scope="row">Rich text</th><td><input data-path="RDP.ClipboardOptions.RichText" data-bit="1" type="checkbox" aria-label="Rich text: Client → Server"></td><td><input data-path="RDP.ClipboardOptions.RichText" data-bit="2" type="checkbox" aria-label="Rich text: Server → Client"></td></tr><tr><th scope="row">Images</th><td><input data-path="RDP.ClipboardOptions.Images" data-bit="1" type="checkbox" aria-label="Images: Client → Server"></td><td><input data-path="RDP.ClipboardOptions.Images" data-bit="2" type="checkbox" aria-label="Images: Server → Client"></td></tr><tr><th scope="row">Files</th><td><input data-path="RDP.ClipboardOptions.Files" data-bit="1" type="checkbox" aria-label="Files: Client → Server"></td><td><input data-path="RDP.ClipboardOptions.Files" data-bit="2" type="checkbox" aria-label="Files: Server → Client"></td></tr></tbody></table><div class="sectionHead"><h3>Shared folders</h3><label class="check" title="Share client drives through local WebDAV using an automatic loopback port, without a password."><input data-path="RDP.Drive.Permissions" data-enable-mask="3" type="checkbox">Enabled</label></div><div data-visible-when="RDP.Drive.Permissions" class="webdavPermissions"><label class="check" title="Mount on connect and unmount on disconnect. Linux requires rclone and FUSE; headless sessions mount under /mnt."><input data-path="RDP.Drive.AutoMount" type="checkbox">Auto mount</label><label class="check" title="Allow the server to read client files."><input data-path="RDP.Drive.Permissions" data-bit="1" type="checkbox">Read</label><label class="check" title="Allow the server to create, modify, and delete client files."><input data-path="RDP.Drive.Permissions" data-bit="2" type="checkbox">Write</label></div></div><div class="fields"><label title="Applies to the next connection after saving and applying.">Default Target<select data-default-target data-numeric="true" data-path="RDP.DefaultTarget"><option value="0">Current</option></select></label></div></div></section>
+ <section class="card" data-service="GameStream"><div class="serviceHead"><h2>GameStream</h2><button id="pairMoonlight" type="button">PIN</button><label class="check"><input data-service-toggle="GameStream" type="checkbox"> Enabled</label></div><div class="serviceBody"><div class="grid fields"><label>Listen address<input data-path="GameStream.Addr" placeholder=":47989"></label><label title="Singleport shares one TCP and UDP port. Apply and restart after changing.">Mode<select data-path="GameStream.Mode"><option value="multiport">Multiport</option><option value="singleport">Singleport</option></select></label><label>State file<input data-path="GameStream.State" placeholder="state.json beside executable"></label><label title="Mbps. Limits UDP sending bursts, including FEC and headers. 0 = Default: twice the negotiated video bitrate.">Bandwidth<input data-path="GameStream.PacingMbps" type="number" min="0" max="10000" step="1"></label><h3>Codecs</h3><div class="codecOptions"><label class="check"><input data-path="GameStream.Codecs.HEVC" type="checkbox"> HEVC</label><label class="check"><input data-path="GameStream.Codecs.AV1" type="checkbox"> AV1</label></div><label>H.264 profile<select data-path="GameStream.Profile"><option value="constrained_baseline">Constrained baseline</option><option value="baseline">Baseline</option><option value="main">Main</option><option value="high">High</option></select></label><label class="check"><input data-path="GameStream.LowDelay" type="checkbox"> Low latency</label></div></div></section>
 </div></div></section>
 
 <section data-panel="targets" hidden><p class="hint">Choose a target to edit its capture and input devices. Add as many targets as you need; each appears on the AnyKVM home page.</p><div class="targetLayout"><aside><div id="targetList" class="targetList"></div><button id="addTarget" class="secondary" type="button">Add</button></aside><section id="targetDetail" class="card targetDetail"></section></div></section>
@@ -469,6 +483,8 @@ function renderConditionalFields() {
   })
 }
 function inputValue(input) {
+	if (input.dataset.cidrList !== undefined)
+	  return input.value.split(',').map(value => value.trim()).filter(Boolean);
   if (input.type === 'checkbox')
     return input.checked;
   if (input.type === 'number' || input.dataset.numeric === 'true')
@@ -493,8 +509,10 @@ function fillFields() {
       input.value = value ? secretMask : '';
       input.dataset.secretOriginal = value || '';
       input.dataset.masked = value ? 'true' : ''
-    } else
-      input.value = value ?? ''
+    } else if (input.dataset.cidrList !== undefined)
+      input.value = (value || []).join(', ');
+    else
+      input.value = input.dataset.path === 'GameStream.Mode' ? (value || 'multiport') : (value ?? '')
   });
   const quality = Number(cfg.VNC.JPEGQuality) || 0;
   vncQuality.value = quality === 0 ? 'auto' : vncLevelForQuality(quality);
@@ -546,6 +564,8 @@ function renderServices() {
     card.hidden = service !== selectedService;
     card.querySelector("[data-service-toggle]").checked = enabled;
     card.querySelector(".serviceBody").hidden = !enabled;
+    if (service === 'GameStream')
+      document.getElementById('pairMoonlight').hidden = !enabled;
     const button = document.createElement("button");
     button.type = "button";
     button.className = "targetCard" + (service === selectedService ? " active" : "");
@@ -555,6 +575,19 @@ function renderServices() {
       renderServices()
     };
     list.append(button)
+  })
+}
+function renderDefaultTargets() {
+  document.querySelectorAll('[data-default-target]').forEach(select => {
+    const choices = [[0, 'Current'], ...cfg.Targets.map((target, index) =>
+      [index + 1, target.Name || 'Target-' + (index + 1)])];
+    select.replaceChildren(...choices.map(([value, name]) => {
+      const option = document.createElement('option');
+      option.value = String(value);
+      option.textContent = name;
+      return option
+    }));
+    select.value = String(get(cfg, select.dataset.path) || 0)
   })
 }
 function targetInput(target, path, label, type = 'text', deviceKind = '', placeholder = '') {
@@ -587,10 +620,35 @@ function targetInput(target, path, label, type = 'text', deviceKind = '', placeh
                                return option
                              }))
   }
-  input.value = get(target, path) ?? '';
-  input.addEventListener('input', () => set(target, path, inputValue(input)));
+  const original = get(target, path) ?? '';
+  if (type === 'password') {
+    input.autocomplete = 'new-password';
+    input.placeholder = 'Unchanged';
+    input.value = original ? secretMask : '';
+    let masked = !!original;
+    input.onfocus = () => {
+      if (masked) {
+        input.value = '';
+        masked = false
+      }
+    }
+  } else {
+    input.value = original;
+    if (path.endsWith('.Username')) input.autocomplete = 'username'
+  }
+  const environmentPath = type === 'password' ? path.replace(/Password$/, 'PasswordEnv') : '';
+  const originalEnvironment = environmentPath ? get(target, environmentPath) : undefined;
+  const update = () => {
+    set(target, path, type === 'password' && !input.value ? original : inputValue(input));
+    if (originalEnvironment !== undefined)
+      set(target, environmentPath, input.value ? '' : originalEnvironment)
+  };
+  input.addEventListener('input', () => {
+    update();
+    if (path === 'Name') renderDefaultTargets()
+  });
   input.addEventListener('change', () => {
-    set(target, path, inputValue(input));
+    update();
     if (path === 'Video.Source')
       renderTargets()
   });
@@ -680,7 +738,7 @@ function targetChoiceMatrix(target) {
   wrap.className = 'targetChoices';
   for (const [path, title, options, fallback] of [
            [
-             'HID.MouseMode', 'Mode', [['absolute', 'Absolute'], ['relative', 'Relative']],
+             'HID.MouseMode', 'Mode', [['auto', 'Auto'], ['absolute', 'Absolute'], ['relative', 'Relative']],
              'absolute'
            ],
            [
@@ -801,6 +859,7 @@ function targetModeEditor(target) {
   return wrap;
 }
 function renderTargets() {
+  renderDefaultTargets();
   const list = document.getElementById('targetList'),
         detail = document.getElementById('targetDetail');
   if (selectedTarget >= cfg.Targets.length)
@@ -833,22 +892,30 @@ function renderTargets() {
   fields.className = 'fields';
   fields.append(targetInput(target, 'Name', 'Name'));
   detail.append(fields);
+  const sourceType = sourceURLScheme(get(target, 'Video.Source') || '');
+  const rdpTarget = sourceType === 'rdp';
+  const videoControls = [targetInput(target, 'Video.Source', 'Source', 'text', 'video'),
+                         targetModeEditor(target)];
+  const credentials = {rdp: 'RDP', vnc: 'VNC', rtsp: 'RTSP', rtsps: 'RTSP', ard: 'ARD', spice: 'SPICE'}[sourceType];
+  if (credentials) {
+    if (credentials !== 'VNC' && credentials !== 'SPICE')
+      videoControls.push(targetInput(target, credentials + '.Username', 'Username'));
+    videoControls.push(targetInput(target, credentials + '.Password', 'Password', 'password'))
+  }
   detail.append(
-      targetGroup(
-          'Video', targetInput(target, 'Video.Source', 'Source', 'text', 'video'),
-          targetModeEditor(target)),
+      targetGroup('Video', ...videoControls),
       targetGroup('Audio', targetInput(target, 'Audio.Source', 'Source', 'text', 'audio')),
       targetGroup(
           'HID', targetInput(target, 'HID.Device', 'Device', 'text', 'hid'),
           targetMouseGroup(target)));
-  if (/^rdp:/i.test(get(target, 'Video.Source') || '')) {
+  if (rdpTarget) {
     const skipVerify = targetCheck(
         target, 'RDP.InsecureSkipVerify', 'Skip upstream certificate verification');
     skipVerify.title =
         'Disable certificate identity verification for this upstream RDP server. Enable only for a server you trust.';
     detail.append(targetGroup('RDP connection', skipVerify))
   }
-  if (sourceURLScheme(get(target, 'Video.Source') || '') === 'vnc') {
+  if (sourceType === 'vnc') {
     const mac = targetInput(target, 'WoL.MAC', 'MAC');
     mac.title = 'Leave empty to disable Wake-on-LAN.';
     const broadcast = targetInput(target, 'WoL.Broadcast', 'IP', 'text', '', '255.255.255.255');
@@ -984,6 +1051,7 @@ document.querySelectorAll('[data-service-toggle]').forEach(toggle => toggle.onch
 });
 document.querySelectorAll('[data-panel-button]')
     .forEach(button => button.onclick = () => showPanel(button.dataset.panelButton));
+document.getElementById('pairMoonlight').onclick = () => location.assign('/settings/gamestream/');
 document.getElementById('addTarget').onclick = () => {
   cfg.Targets.push({
     Name: 'New target',

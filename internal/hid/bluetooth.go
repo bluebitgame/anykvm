@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"os"
-	"time"
 
 	"github.com/godbus/dbus/v5"
 )
@@ -132,12 +131,4 @@ func (b *bleHID) MouseButton(button int, down bool) error {
 
 func (b *bleHID) MouseWheel(delta int) error {
 	return nil // wheel support depends on report descriptor
-}
-
-// keepalive prevents BlueZ from disconnecting the HID service
-func (b *bleHID) keepalive() {
-	for {
-		time.Sleep(5 * time.Second)
-		b.conn.Object("org.bluez", "/").Call("org.freedesktop.DBus.Peer.Ping", 0)
-	}
 }

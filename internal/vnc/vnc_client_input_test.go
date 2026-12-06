@@ -9,7 +9,7 @@ import (
 )
 
 func TestVNCInputWithoutConnection(t *testing.T) {
-	c, err := NewVNCClient("vnc://localhost")
+	c, err := NewVNCClient("vnc://localhost", SourceOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}

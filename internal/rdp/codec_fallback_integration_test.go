@@ -59,7 +59,7 @@ func (*fallbackScreen) SetDecodeImage(bool)          {}
 func (*fallbackScreen) SetJPEGQuality(int)           {}
 
 func TestNativeCaptureFailureFallsBackOnTheWire(t *testing.T) {
-	t.Setenv("ANYKVM_RDP_PROGRESSIVE_BACKEND", "go")
+	t.Setenv("ANYKVM_RDP_PROGRESSIVE_BACKEND", "native-scalar")
 	for _, tc := range []struct {
 		name    string
 		allowed CodecOptions

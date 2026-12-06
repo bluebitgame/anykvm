@@ -12,13 +12,13 @@ static HRESULT check_dirty_flags(bk_jpeg_gpu *e,int expected) {
     HRESULT hr;
     ID3D11Buffer *readback=NULL;
     D3D11_BUFFER_DESC desc={0};
-    desc.ByteWidth=e->dirty_tiles.bytes;desc.Usage=D3D11_USAGE_STAGING;desc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+    desc.ByteWidth=e->analyzer.flags.bytes;desc.Usage=D3D11_USAGE_STAGING;desc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
     TRY(ID3D11Device_CreateBuffer(e->device,&desc,NULL,&readback));
-    ID3D11DeviceContext_CopyResource(e->context,(ID3D11Resource *)readback,(ID3D11Resource *)e->dirty_tiles.buffer);
+    ID3D11DeviceContext_CopyResource(e->context,(ID3D11Resource *)readback,(ID3D11Resource *)e->analyzer.flags.buffer);
     D3D11_MAPPED_SUBRESOURCE map={0};
     TRY(ID3D11DeviceContext_Map(e->context,(ID3D11Resource *)readback,0,D3D11_MAP_READ,0,&map));
     hr=S_OK;
-    UINT tiles=((e->cached_parameters.output_width+63)/64)*((e->cached_parameters.output_height+63)/64);
+    UINT tiles=((e->analyzer.width+63)/64)*((e->analyzer.height+63)/64);
     for(UINT i=0;i<tiles;i++) {
         UINT want=expected==-1||expected==(int)i;
         if(((UINT *)map.pData)[i]!=want) hr=E_FAIL;
@@ -27,6 +27,38 @@ static HRESULT check_dirty_flags(bk_jpeg_gpu *e,int expected) {
 done:
     if(readback)ID3D11Buffer_Release(readback);
     return hr;
+}
+
+// Read the actual submitted constants; the encoder no longer owns a duplicate
+// cached_parameters structure. This readback exists only in the test fixture.
+static HRESULT read_parameters(bk_jpeg_gpu *e,bk_jpeg_parameters *parameters) {
+    HRESULT hr;
+    ID3D11Buffer *readback=NULL;
+    D3D11_BUFFER_DESC desc={0};
+    desc.ByteWidth=sizeof(*parameters);desc.Usage=D3D11_USAGE_STAGING;desc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+    TRY(ID3D11Device_CreateBuffer(e->device,&desc,NULL,&readback));
+    ID3D11DeviceContext_CopyResource(e->context,(ID3D11Resource *)readback,(ID3D11Resource *)e->parameters);
+    D3D11_MAPPED_SUBRESOURCE map={0};
+    TRY(ID3D11DeviceContext_Map(e->context,(ID3D11Resource *)readback,0,D3D11_MAP_READ,0,&map));
+    memcpy(parameters,map.pData,sizeof(*parameters));
+    ID3D11DeviceContext_Unmap(e->context,(ID3D11Resource *)readback,0);
+done:
+    if(readback)ID3D11Buffer_Release(readback);
+    return hr;
+}
+
+// Current compact records have a 12-byte header and optional entropy bytes.
+// A solid DC descriptor has no entropy payload, including the high Cr DC bit.
+static int next_region(const uint8_t *packet,size_t bytes,size_t *pos,uint32_t *index) {
+    if(*pos>bytes || bytes-*pos<BK_JPEG_REGION_HEADER_BYTES)return 0;
+    uint32_t tag;
+    memcpy(index,packet+*pos,4);memcpy(&tag,packet+*pos+4,4);
+    uint32_t length=(tag&BK_JPEG_SOLID_MCU_TAG)?0:tag;
+    if(!(tag&BK_JPEG_SOLID_MCU_TAG) && (!length||length>BK_JPEG_SEGMENT_CAPACITY))return 0;
+    size_t size=BK_JPEG_REGION_HEADER_BYTES+((length+3)&~3u);
+    if(size>bytes-*pos)return 0;
+    *pos+=size;
+    return 1;
 }
 
 int main(int argc, char **argv) {
@@ -143,7 +175,7 @@ int main(int argc, char **argv) {
                 for(size_t i=3;i<(size_t)sw*sh*4;i+=4)pixels[i]^=255;
             }
             if(phase==1) pixels[((size_t)sh*sw-1)*4]^=31;
-            if(phase==2) encoder->cache_valid=0; // Recovery must force initialization.
+            if(phase==2) bk_frame_analyzer_invalidate(&encoder->analyzer); // Recovery must force initialization.
             if(phase==3) { // Quantizer changes invalidate otherwise static pixels.
                 quantization[0]=quantization[0]==255?254:quantization[0]+1;
                 for(uint32_t i=0;i+5<header_bytes;i++)if(header[i]==255&&header[i+1]==0xdb) {header[i+5]=(uint8_t)quantization[0];break;}
@@ -175,11 +207,9 @@ int main(int argc, char **argv) {
             if(packet_count!=expected_count || (phase==1 && packet_bytes!=4)) {free(packet);goto cleanup;}
             size_t pos=4;uint32_t records=0;uint8_t seen[65536]={0};
             while(pos<packet_bytes) {
-                uint32_t index=0,length=0;
-                if(packet_bytes-pos<8) {free(packet);goto cleanup;}
-                memcpy(&index,packet+pos,4);memcpy(&length,packet+pos+4,4);
-                if(index>=expected_count || seen[index] || length<1 || length>BK_JPEG_SEGMENT_CAPACITY) {free(packet);goto cleanup;}
-                seen[index]=1;pos+=8+((length+3)&~3u);records++;
+                uint32_t index=0;
+                if(!next_region(packet,packet_bytes,&pos,&index) || index>=expected_count || seen[index]) {free(packet);goto cleanup;}
+                seen[index]=1;records++;
             }
             if(pos!=packet_bytes || (phase==0 && records!=expected_count)) {free(packet);goto cleanup;}
             free(packet);
@@ -199,20 +229,21 @@ int main(int argc, char **argv) {
         for(int phase=0;phase<4;phase++) {
             if(phase==1) damage.count=0; // Valid empty hint skips comparison.
             if(phase==2) {last_tile=tile_columns*tile_rows;damage.count=1;} // Invalid hint falls back.
-            if(phase==3) {damage.count=0;encoder->cache_valid=0;} // Initialization overrides hints.
+            if(phase==3) {damage.count=0;bk_frame_analyzer_invalidate(&encoder->analyzer);} // Initialization overrides hints.
             uint8_t *packet=NULL;size_t packet_bytes=0;
             if(!bk_jpeg_gpu_encode_damage(encoder,(uintptr_t)handle,geometry[2],w,h,quantization,huffman,header,header_bytes,1,&damage,&packet,&packet_bytes,message,sizeof(message))) {free(packet);goto cleanup;}
-            if(((encoder->cached_parameters.tile_state[3]&2)!=0)!=(phase<2)) {free(packet);goto cleanup;}
+            bk_jpeg_parameters submitted={0};
+            hr=read_parameters(encoder,&submitted);
+            if(FAILED(hr) || ((submitted.tile_state[3]&2)!=0)!=(phase<2)) {free(packet);goto cleanup;}
             if(phase==1 && packet_bytes!=4) {free(packet);goto cleanup;}
             size_t pos=4;uint32_t records=0,columns=(w+15)/16;
             while(pos<packet_bytes) {
-                uint32_t index=0,length=0;
-                if(packet_bytes-pos<8) {free(packet);goto cleanup;}
-                memcpy(&index,packet+pos,4);memcpy(&length,packet+pos+4,4);
+                uint32_t index=0;
+                if(!next_region(packet,packet_bytes,&pos,&index) || index>=((w+15)/16)*((h+15)/16)) {free(packet);goto cleanup;}
                 uint32_t tile=(index/columns/4)*tile_columns+(index%columns/4);
                 if(phase==0 && tile!=tile_columns*tile_rows-1) {free(packet);goto cleanup;}
                 if(phase==2 && tile!=0) {free(packet);goto cleanup;}
-                pos+=8+((length+3)&~3u);records++;
+                records++;
             }
             if(pos!=packet_bytes || ((phase==0||phase==2) && !records) || (phase==3 && records!=((w+15)/16)*((h+15)/16))) {free(packet);goto cleanup;}
             free(packet);

@@ -19,7 +19,7 @@ const launchAgentLabel = "com.anykvm.server"
 func launchAgentDefinition(cfg Config, logs string) ([]byte, error) {
 	return plist.Marshal(map[string]any{
 		"Label":                  launchAgentLabel,
-		"ProgramArguments":       []string{cfg.Executable, "-config", cfg.Config},
+		"ProgramArguments":       []string{cfg.Executable, "-config", cfg.Config, "-tray=false"},
 		"WorkingDirectory":       cfg.WorkingDirectory,
 		"EnvironmentVariables":   cfg.Environment,
 		"LimitLoadToSessionType": "Aqua",

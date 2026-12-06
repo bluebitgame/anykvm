@@ -2,6 +2,7 @@
 
 #define BK_VENDOR_IMPLEMENTATION
 #include "third_party/nvenc/nvEncodeAPI.h"
+#include "nvenc_gop.h"
 #include "vendor_windows.h"
 
 typedef struct {
@@ -175,7 +176,7 @@ static void *bk_nvenc_open(const bk_vendor_options *o, char *error, size_t capac
                                                tuning, &preset));
     NV_ENC_CONFIG config = preset.presetCfg;
     config.version = NV_ENC_CONFIG_VER;
-    config.gopLength = (uint32_t)(((uint64_t)o->num * 2 + o->den - 1) / o->den);
+    config.gopLength = bk_nvenc_gop_length(o->num, o->den, o->low_latency);
     config.frameIntervalP = 1;
     config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
     config.rcParams.averageBitRate = config.rcParams.maxBitRate = (uint32_t)o->bitrate * 1000;

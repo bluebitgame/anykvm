@@ -3,6 +3,7 @@ package rdp
 import (
 	"anykvm/internal/framebuf"
 	"anykvm/internal/gpuconv"
+	"anykvm/internal/jpegcodec"
 	"encoding/binary"
 	"fmt"
 	"sync"
@@ -12,12 +13,14 @@ import (
 // cache belong to the CPU. One FIFO protects FIRST/UPGRADE dependencies while
 // publishing ready batches independently of the ordered network sender.
 type cpuPreparedCompute struct {
+	damageState        jpegcodec.DesktopDamageState
 	stream             progressiveCPUStream
 	streamMode         int
 	streamAdmission    <-chan struct{}
 	streamFormat       progressivePixelFormat
 	analyzer           *gpuconv.FramePreprocessor
 	nativePreprocessor progressiveNativeGPUStream
+	nativeGPUInput     bool // The current CPU coefficient baseline came from this GPU planner.
 	cpuAnalyzer        gpuconv.CPUFrameAnalyzer
 	cpuFormat          gpuconv.PixelFormat
 	surface            bool
@@ -115,7 +118,7 @@ type cpuPreparedFrameResult struct {
 	ready   chan struct{}
 	done    chan struct{}
 	output  gpuconv.ProgressiveFrameOutput
-	results [3][]progressiveTileResult
+	results [4][]progressiveTileResult
 	planErr error
 	err     error
 }
@@ -182,7 +185,7 @@ func (c *cpuPreparedCompute) SubmitSurfaceFrame(s *gpuconv.Surface, w, h int, fo
 		if c.analyzer == nil {
 			return nil, gpuconv.ErrUnavailable
 		}
-		source, err := c.analyzer.Submit(s, w, h, force, moves, gpuconv.FramePreparationOptions{FirstQuality: o.FirstQuality, RefinementBudget: o.RefinementBudget})
+		source, err := c.analyzer.Submit(s, w, h, force, moves, gpuconv.FramePreparationOptions{TrustedCopies: o.TrustedCopies, DirtyRectangles: o.DirtyRectangles, FilterRectangles: o.FilterRectangles, FirstQuality: o.FirstQuality, RefinementBudget: o.RefinementBudget})
 		if err != nil {
 			return nil, err
 		}
@@ -190,7 +193,7 @@ func (c *cpuPreparedCompute) SubmitSurfaceFrame(s *gpuconv.Surface, w, h int, fo
 		return c.submitPrepared(func() (gpuconv.PreparedFrame, error) { return source.Wait() }, w, h), nil
 	}
 	return c.submitPrepared(func() (gpuconv.PreparedFrame, error) {
-		return c.cpuAnalyzer.Analyze(nil, w, h, c.cpuAnalyzerFormat(), force, moves, gpuconv.FramePreparationOptions{FirstQuality: o.FirstQuality, RefinementBudget: o.RefinementBudget})
+		return c.cpuAnalyzer.Analyze(nil, w, h, c.cpuAnalyzerFormat(), force, moves, gpuconv.FramePreparationOptions{TrustedCopies: o.TrustedCopies, DirtyRectangles: o.DirtyRectangles, FilterRectangles: o.FilterRectangles, FirstQuality: o.FirstQuality, RefinementBudget: o.RefinementBudget})
 	}, w, h), nil
 }
 func (c *cpuPreparedCompute) cpuAnalyzerFormat() gpuconv.PixelFormat { return c.cpuFormat }
@@ -213,7 +216,7 @@ func (c *cpuPreparedCompute) SubmitPixelFrameOwned(pixels []byte, owner *framebu
 	c.surface = false
 	return c.submitPreparedInput(func() (gpuconv.PreparedFrame, error) {
 		c.cpuFormat = gpuconv.PixelFormat(format)
-		return c.cpuAnalyzer.AnalyzeOwned(input, inputOwner, w, h, c.cpuFormat, force, hints, gpuconv.FramePreparationOptions{FirstQuality: o.FirstQuality, RefinementBudget: o.RefinementBudget, MetadataOnly: c.frameTiles})
+		return c.cpuAnalyzer.AnalyzeOwned(input, inputOwner, w, h, c.cpuFormat, force, hints, gpuconv.FramePreparationOptions{TrustedCopies: o.TrustedCopies, DirtyRectangles: o.DirtyRectangles, FilterRectangles: o.FilterRectangles, FirstQuality: o.FirstQuality, RefinementBudget: o.RefinementBudget, MetadataOnly: c.frameTiles})
 	}, w, h, &cpuPreparedSource{pixels: input, owner: inputOwner}), nil
 }
 func (c *cpuPreparedCompute) submitPrepared(prepare func() (gpuconv.PreparedFrame, error), w, h int) *cpuPreparedFrameResult {
@@ -240,6 +243,7 @@ func (c *cpuPreparedCompute) submitPreparedInput(prepare func() (gpuconv.Prepare
 			return
 		}
 		defer f.Release()
+		r.output.Comparison = f.Comparison
 		n := ((w + 63) / 64) * ((h + 63) / 64)
 		if c.width != w || c.height != h {
 			c.coefficients = nil

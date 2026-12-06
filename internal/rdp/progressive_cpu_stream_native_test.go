@@ -50,7 +50,7 @@ func TestCPUStreamRawAndPreparedMatchLegacy(t *testing.T) {
 	gpuconv.SetCPUPreprocessingEnabled(false)
 	t.Cleanup(func() { gpuconv.SetCPUPreprocessingEnabled(old) })
 	for _, format := range []progressivePixelFormat{progressiveBGRA, progressiveNV12} {
-		for _, quality := range []int{50, 100} {
+		for _, quality := range []int{25, 50, 100} {
 			for _, prepared := range []bool{false, true} {
 				t.Run(fmt.Sprintf("format%d/quality%d/prepared%t", format, quality, prepared), func(t *testing.T) {
 					stream := streamTestBackend(t)

@@ -38,6 +38,10 @@ try {
     $BuildArgs += @("-o", (Join-Path $Output "anykvm.exe"), "./cmd/anykvm")
     & go @BuildArgs
     if ($LASTEXITCODE -ne 0) { throw "Windows build failed" }
+    & go build -trimpath -ldflags "-s -w -H=windowsgui" -o (Join-Path $Output "launcher.exe") ./cmd/launcher
+    if ($LASTEXITCODE -ne 0) { throw "Windows launcher build failed" }
+    Copy-Item -LiteralPath (Join-Path $Root "tools/install-service.bat") -Destination (Join-Path $Output "install-service.bat") -Force
+    Copy-Item -LiteralPath (Join-Path $Root "tools/install_windows_display.ps1") -Destination (Join-Path $Output "install-windows-display.ps1") -Force
     & python @SourceArgs --stage-notices $Output
     if ($LASTEXITCODE -ne 0) { throw "License packaging failed" }
     if ($FFmpegBin) {

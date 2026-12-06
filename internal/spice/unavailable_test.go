@@ -1,4 +1,4 @@
-//go:build !linux || !cgo || !spice
+//go:build (!linux || !spice)
 
 package spice
 

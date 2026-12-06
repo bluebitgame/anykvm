@@ -45,9 +45,15 @@ func (a *audioDevice) Capture() (*capture.AudioFrame, error) {
 	if s == nil {
 		return nil, nil
 	}
+	audioError := func() error { s.mu.Lock(); defer s.mu.Unlock(); return s.audioErr }
+	if err := audioError(); err != nil {
+		return nil, err
+	}
 	t := time.NewTimer(100 * time.Millisecond)
 	defer t.Stop()
 	select {
+	case <-s.audioFailed:
+		return nil, audioError()
 	case f := <-s.audio:
 		return f, nil
 	case <-s.done:

@@ -22,6 +22,11 @@ namespace Microsoft { namespace WRL { namespace Wrappers {
     typedef HandleT<HandleTraits::HANDLENullTraits> Thread;
 }}}
 namespace AnyKVM {
+        struct FrameStatistics {
+            std::atomic<UINT32> vendor{0}, device{0}, software{0};
+            std::atomic<UINT64> renderLuid{0}, frames{0}, pending{0}, acquireTicks{0}, finishTicks{0};
+            std::atomic<UINT64> intervalTicks{0}, intervalMax{0}, lateTicks{0}, lateMax{0};
+        };
         struct Direct3DDevice
         {
             Direct3DDevice(LUID AdapterLuid);
@@ -41,7 +46,7 @@ namespace AnyKVM {
         class SwapChainProcessor
         {
         public:
-            SwapChainProcessor(IDDCX_SWAPCHAIN hSwapChain, std::shared_ptr<Direct3DDevice> Device, HANDLE NewFrameEvent);
+            SwapChainProcessor(IDDCX_SWAPCHAIN hSwapChain, std::shared_ptr<Direct3DDevice> Device, HANDLE NewFrameEvent, std::shared_ptr<FrameStatistics> Stats);
             ~SwapChainProcessor();
 
             bool Started() const { return m_hThread.Get() != nullptr; }
@@ -53,6 +58,7 @@ namespace AnyKVM {
             void RunCore();
 
             IDDCX_SWAPCHAIN m_hSwapChain;
+            std::shared_ptr<FrameStatistics> m_Stats;
             std::shared_ptr<Direct3DDevice> m_Device;
             HANDLE m_hAvailableBufferEvent;
             Microsoft::WRL::Wrappers::Thread m_hThread;

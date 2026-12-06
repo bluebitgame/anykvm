@@ -1,6 +1,9 @@
 package rdp
 
-import "errors"
+import (
+	"anykvm/internal/hid"
+	"errors"
+)
 
 // MS-RDPBCGR General Capability Set platform IDs. These identify the reported
 // client OS, not the client vendor or application version.
@@ -34,11 +37,7 @@ func (i *inputState) macShortcut(code uint8) bool {
 	if !i.macShortcuts || !i.keys[0xe0] || i.keys[0xe4] || i.keys[0xe2] || i.keys[0xe6] || i.keys[0xe3] || i.keys[0xe7] {
 		return false
 	}
-	switch code {
-	case 0x06, 0x1b, 0x19, 0x04, 0x1d, 0x09, 0x1a, 0x2e, 0x2d:
-		return true
-	}
-	return false
+	return hid.IsCommonShortcutKey(code)
 }
 
 // Replace held left Control with Command only while sending a mapped shortcut.

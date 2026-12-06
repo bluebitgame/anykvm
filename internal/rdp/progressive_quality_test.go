@@ -45,9 +45,9 @@ func assertProgressiveQualityWire(t *testing.T, packet []byte, stage int) {
 }
 
 func TestProgressiveOfficialThreeStages(t *testing.T) {
-	for _, backend := range []string{"go", "native-scalar", "native-sse2", "native-ssse3", "native-sse41", "native-sse42", "native-avx2", "native-avx512"} {
+	for _, backend := range []string{"native-scalar", "native-sse2", "native-ssse3", "native-sse41", "native-sse42", "native-avx2", "native-avx512"} {
 		t.Run(backend, func(t *testing.T) {
-			e := &progressiveEncoder{first: true, quantization: 6, refineBits: 2, required: true}
+			e := referenceProgressiveEncoder(progressiveEncoder{first: true, quantization: 6, refineBits: 2, required: true})
 			defer e.close()
 			if backend != "go" {
 				native, err := newNativeProgressive(backend, 6)
@@ -59,7 +59,7 @@ func TestProgressiveOfficialThreeStages(t *testing.T) {
 				}
 				e.native = native
 			}
-			oracle := &progressiveEncoder{first: true, quantization: 6, refineBits: 2}
+			oracle := referenceProgressiveEncoder(progressiveEncoder{first: true, quantization: 6, refineBits: 2})
 			defer oracle.close()
 			rects := []bitmapRect{{0, 0, 64, 64}}
 			pixels := progressivePixels(64, 64, "noise")
@@ -99,9 +99,9 @@ func TestProgressiveOfficialThreeStages(t *testing.T) {
 }
 
 func TestProgressiveDirectCompletion(t *testing.T) {
-	for _, backend := range []string{"go", "native-scalar", "native-sse2", "native-ssse3", "native-sse41", "native-sse42", "native-avx2", "native-avx512"} {
+	for _, backend := range []string{"native-scalar", "native-sse2", "native-ssse3", "native-sse41", "native-sse42", "native-avx2", "native-avx512"} {
 		t.Run(backend, func(t *testing.T) {
-			e := &progressiveEncoder{first: true, quantization: 6, refineBits: 2, required: true}
+			e := referenceProgressiveEncoder(progressiveEncoder{first: true, quantization: 6, refineBits: 2, required: true})
 			defer e.close()
 			if backend != "go" {
 				var err error

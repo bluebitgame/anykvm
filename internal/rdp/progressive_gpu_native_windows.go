@@ -5,6 +5,8 @@ package rdp
 import "anykvm/internal/gpuconv"
 
 func nativeGPUSources() (string, string, [][]byte) {
-	return progressiveShader, progressiveSurfaceShader, nil
+	return gpuconv.ProgressiveD3DSource(progressiveShader), progressiveSurfaceShader, nil
 }
-func nativeGPUSurface(s *gpuconv.Surface) (uintptr, uintptr, error) { return s.SharedTexture, 0, nil }
+func nativeGPUSurface(s *gpuconv.Surface) (uintptr, uintptr, error) {
+	return s.D3DSharedHandle(), 0, nil
+}

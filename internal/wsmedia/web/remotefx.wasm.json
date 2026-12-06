@@ -1,0 +1,11 @@
+{
+  "sources": {
+    "internal/rdp/wasm/remotefx.c": "3b79546fd61e0c5657be90b3cb7281122d17067c5a4cde34772928b7ef4c8154",
+    "internal/rdp/source_remotefx_entropy.h": "884f7b24061ce0546b2dad0f598635b77835d0eedfb9777d178b7260ec435f48"
+  },
+  "sha256": "83af2c684cac74e8be81a1a1d22ee0efb637219060817cf8814b5c7e75e3c192",
+  "compiler": "clang version 23.1.0-rc3 (https://github.com/llvm/llvm-project 895aa2c896ada719451be2e3673c83da8ddf1141)",
+  "simd128": false,
+  "memory_bytes": 2097152,
+  "abi": "single-tile"
+}

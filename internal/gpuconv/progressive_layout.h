@@ -78,24 +78,53 @@ static int bk_progressive_surface_validate(const uint32_t *p) {
 // Optional source hints: bit 0 adds move pairs, bit 1 adds count + sorted
 // comparison Tile IDs. Raw capture rectangles are expanded only in native C.
 static uint32_t bk_progressive_surface_hint_base(const uint32_t *p){return 12+((p[11]&1)?((p[4]+63)/64)*((p[5]+63)/64)*2:0);}
-static uint32_t bk_progressive_surface_comparisons(const uint32_t *p){return p[10]||!(p[11]&2)?((p[4]+63)/64)*((p[5]+63)/64):p[bk_progressive_surface_hint_base(p)];}
+static int bk_progressive_surface_dirty_tile(const uint32_t *p,uint32_t i){
+ if(!(p[11]&32))return 1;
+ uint32_t base=bk_progressive_surface_hint_base(p),cols=(p[4]+63)/64,x=i%cols*64,y=i/cols*64;
+ for(uint32_t r=0;r<p[base];r++){const uint32_t *a=p+base+1+r*4;if(x<a[2]&&y<a[3]&&x+64>a[0]&&y+64>a[1])return 1;}
+ return 0;
+}
+static uint32_t bk_progressive_surface_comparisons(const uint32_t *p){
+ uint32_t n=((p[4]+63)/64)*((p[5]+63)/64);
+ if(p[10])return n;if(p[11]&32){uint32_t count=0;for(uint32_t i=0;i<n;i++)count+=bk_progressive_surface_dirty_tile(p,i);return count;}
+ return (p[11]&2)?p[bk_progressive_surface_hint_base(p)]:n;
+}
 static int bk_progressive_surface_inplace(const uint32_t *p){
- if(!(p[11]&2)||p[10])return 0;
+ if(!(p[11]&(2|32))||p[10]||(p[11]&16))return 0;
  if(p[11]&1)for(uint32_t i=0;i<((p[4]+63)/64)*((p[5]+63)/64);i++)if(p[12+i*2]!=UINT32_MAX)return 0;
  return 1;
 }
+// Explicit second sources are a tail after the existing comparison list. This
+// keeps the shader-visible primary map and sparse-list offsets unchanged.
+static uint32_t bk_progressive_surface_second_base(const uint32_t *p){
+ uint32_t base=bk_progressive_surface_hint_base(p);return base+((p[11]&2)?1+p[base]:0)+((p[11]&32)?1+p[base]*4:0);
+}
 static int bk_progressive_surface_moves_validate(const uint32_t *p,size_t words) {
- if(words<12||!bk_progressive_surface_validate(p)||p[11]>3)return 0;
+ if(words<12||!bk_progressive_surface_validate(p)||p[11]>63||((p[11]&32)&&(p[11]&2))||((p[11]&(4|16))&&!(p[11]&1)))return 0;
  uint32_t cols=(p[4]+63)/64,rows=(p[5]+63)/64,base=bk_progressive_surface_hint_base(p),n=cols*rows;
  if(words<base)return 0;
- if(p[11]&1)for(uint32_t i=0;i<n;i++) {
-  uint32_t x=p[12+2*i],y=p[13+2*i];
-  if(x==UINT32_MAX&&y==UINT32_MAX)continue;
-  if(p[4]<64||p[5]<64||x>p[4]-64||y>p[5]-64||(i%cols)*64>p[4]-64||(i/cols)*64>p[5]-64)return 0;
+ uint32_t end=base;
+ if(p[11]&2) {
+  if(words<=base||p[base]>n)return 0;
+  end=base+1+p[base];if(words<end)return 0;
+  for(uint32_t i=0;i<p[base];i++)if(p[base+1+i]>=n||(i&&p[base+i]>=p[base+1+i]))return 0;
  }
- if(!(p[11]&2))return words==base;
- if(words<=base||p[base]>n||words!=base+1+p[base])return 0;
- for(uint32_t i=0;i<p[base];i++)if(p[base+1+i]>=n||(i&&p[base+i]>=p[base+1+i]))return 0;
+ if(p[11]&32){
+  if(words<=base||p[base]>16384)return 0;end=base+1+p[base]*4;if(words<end)return 0;
+  for(uint32_t r=0;r<p[base];r++){const uint32_t *a=p+base+1+r*4;if(a[0]>=a[2]||a[1]>=a[3]||a[2]>p[4]||a[3]>p[5])return 0;}
+ }
+ if(words!=end+((p[11]&16)?n*2u:0u))return 0;
+ for(uint32_t pass=0;pass<((p[11]&16)?2u:1u);pass++) {
+  if(!pass&&!(p[11]&1))continue;
+  uint32_t at=pass?end:12;
+  for(uint32_t i=0;i<n;i++) {
+   uint32_t x=p[at+2*i],y=p[at+2*i+1];
+   if(x==UINT32_MAX&&y==UINT32_MAX)continue;
+   if(!pass&&(p[11]&4))x&=0x7fffffffu;
+   if(p[4]<64||p[5]<64||x>p[4]-64||y>p[5]-64||(i%cols)*64>p[4]-64||(i/cols)*64>p[5]-64)return 0;
+  }
+ }
  return 1;
 }
+
 #endif

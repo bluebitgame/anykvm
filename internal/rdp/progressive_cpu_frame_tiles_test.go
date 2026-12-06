@@ -16,12 +16,12 @@ func TestCPUFrameTilesMatchCompactStreamsAndCache(t *testing.T) {
 	old := gpuconv.CPUPreprocessingEnabled()
 	gpuconv.SetCPUPreprocessingEnabled(false)
 	t.Cleanup(func() { gpuconv.SetCPUPreprocessingEnabled(old) })
-	for _, mode := range []string{"go", "native-scalar", "native-avx2", "native-sse42"} {
+	for _, mode := range []string{"native-scalar", "native-avx2", "native-sse42"} {
 		for _, format := range []progressivePixelFormat{progressiveBGRA, progressiveNV12} {
 			t.Run(fmt.Sprintf("%s/format%d", mode, format), func(t *testing.T) {
 				for _, quality := range []gpuconv.ProgressiveQuality{50, 100} {
 					create := func() (*gpuProgressiveCodec, *cpuPreparedCompute) {
-						var codec nativeProgressiveCodec = &goProgressiveTileCodec{quantization: 6}
+						var codec nativeProgressiveCodec = newScalarProgressiveCodec(6).(*cProgressive)
 						if mode != "go" {
 							var err error
 							codec, err = newNativeProgressive(mode, 6)
@@ -93,7 +93,7 @@ func TestCPUFrameTilesRetainSourceUntilWorkersFinish(t *testing.T) {
 	t.Cleanup(func() { gpuconv.SetCPUPreprocessingEnabled(old) })
 	for _, fail := range []bool{false, true} {
 		t.Run(fmt.Sprint(fail), func(t *testing.T) {
-			codec := &gatedPreparedCodec{goProgressiveTileCodec: &goProgressiveTileCodec{quantization: 6}, gate: make(chan struct{}), entered: make(chan struct{})}
+			codec := &gatedPreparedCodec{cProgressive: newScalarProgressiveCodec(6).(*cProgressive), gate: make(chan struct{}), entered: make(chan struct{})}
 			if fail {
 				codec.failure = errors.New("injected frame failure")
 			}
@@ -134,7 +134,7 @@ func TestCPUFrameTilesRetainSourceUntilWorkersFinish(t *testing.T) {
 }
 
 type originalFrameViewCodec struct {
-	*goProgressiveTileCodec
+	*cProgressive
 	pixels               []byte
 	width, height, calls int
 	sawEdge              bool
@@ -149,7 +149,7 @@ func (c *originalFrameViewCodec) encodeTiles(p []byte, w, h int, r []bitmapRect,
 	}
 	c.calls++
 	c.sawEdge = c.sawEdge || r[0].w < 64 || r[0].h < 64
-	return c.goProgressiveTileCodec.encodeTiles(p, w, h, r, f, bits, upgrade, cache)
+	return c.cProgressive.encodeTiles(p, w, h, r, f, bits, upgrade, cache)
 }
 func TestCPUFrameTilesBorrowOriginalView(t *testing.T) {
 	old := gpuconv.CPUPreprocessingEnabled()
@@ -159,7 +159,7 @@ func TestCPUFrameTilesBorrowOriginalView(t *testing.T) {
 	storage := make([]byte, w*h*4+16)
 	pixels := storage[8 : len(storage)-8]
 	copy(pixels, progressivePixels(w, h, "noise"))
-	codec := &originalFrameViewCodec{goProgressiveTileCodec: &goProgressiveTileCodec{quantization: 6}, pixels: pixels, width: w, height: h}
+	codec := &originalFrameViewCodec{cProgressive: newScalarProgressiveCodec(6).(*cProgressive), pixels: pixels, width: w, height: h}
 	p, err := newCPUPreparedProgressive(codec, 6)
 	if err != nil {
 		t.Fatal(err)

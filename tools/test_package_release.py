@@ -11,8 +11,9 @@ import package_release
 
 
 class ReleasePackagingTests(unittest.TestCase):
-    def test_archives_preserve_runtime_licenses_and_exclude_docs(self):
-        for target in package_release.TARGETS:
+    @patch("package_macos_app.shutil.which", return_value=None)
+    def test_archives_preserve_runtime_licenses_and_exclude_docs(self, _which):
+        for target in (target for target in package_release.TARGETS if target != "macOS"):
             with self.subTest(target=target), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 source = root / "binary"
@@ -20,6 +21,8 @@ class ReleasePackagingTests(unittest.TestCase):
                 windows = target.startswith("windows/")
                 executable = "anykvm.exe" if windows else "anykvm"
                 (source / executable).write_bytes(b"executable")
+                (source / "AnyKVM.app").mkdir()
+                (source / "AnyKVM.app/stale").write_bytes(b"old app")
                 for relative in ("lib/opus.dll", "licenses/dependency/LICENSE"):
                     path = source / relative
                     path.parent.mkdir(parents=True, exist_ok=True)
@@ -48,6 +51,21 @@ class ReleasePackagingTests(unittest.TestCase):
                 self.assertEqual(archive.with_name(archive.name + ".sha256").read_text(),
                                  f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n")
                 self.assertEqual((source / "README.md").read_text(), "old readme")
+
+    def test_macos_archive_contains_only_universal_app(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "macOS"
+            executable = source / "AnyKVM.app/Contents/MacOS/anykvm"
+            executable.parent.mkdir(parents=True)
+            executable.write_bytes(b"universal")
+            (source / "anykvm").write_bytes(b"unwanted CLI")
+            archive = package_release.package("macOS", source, root / "dist", root)
+            with tarfile.open(archive) as bundle:
+                self.assertEqual([m.name for m in bundle.getmembers() if m.isfile()],
+                                 ["anykvm-macOS/AnyKVM.app/Contents/MacOS/anykvm"])
+                self.assertEqual(bundle.getmember(
+                    "anykvm-macOS/AnyKVM.app/Contents/MacOS/anykvm").mode, 0o755)
 
     def test_unix_archive_permissions_do_not_depend_on_host(self):
         original_gettarinfo = tarfile.TarFile.gettarinfo

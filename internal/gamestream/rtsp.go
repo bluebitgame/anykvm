@@ -1,6 +1,7 @@
 package gamestream
 
 import (
+	"anykvm/internal/hid"
 	"anykvm/internal/logging"
 	"anykvm/internal/netstats"
 	"bufio"
@@ -190,7 +191,21 @@ func (x *streamSession) handleRTSP(r rtspRequest) []byte {
 		extra["Public"] = "OPTIONS, DESCRIBE, SETUP, ANNOUNCE, PLAY, TEARDOWN"
 	case "DESCRIBE":
 		extra["Content-Type"] = "application/sdp"
-		body = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=AnyKVM\r\nt=0 0\r\na=x-ss-general.featureFlags:0\r\na=x-ss-general.encryptionSupported:7\r\na=x-ss-general.encryptionRequested:1\r\na=fmtp:97 surround-params=21101\r\na=fmtp:97 surround-params=21101\r\n"
+		body = fmt.Sprintf("v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=%s\r\nt=0 0\r\na=x-ss-general.featureFlags:0\r\na=x-ss-general.encryptionSupported:7\r\na=x-ss-general.encryptionRequested:1\r\na=fmtp:97 surround-params=21101\r\na=fmtp:97 surround-params=21101\r\n", x.server.cfg.Name)
+		caps := uint32(0)
+		if capability := x.server.cfg.InputCapabilities; capability != nil {
+			caps = capability(x.machine)
+		} else if sender, ok := x.server.cfg.HID.(hid.ExtendedInputSender); ok {
+			caps = sender.ExtendedInputCapabilities()
+		}
+		flags := 0
+		if caps&hid.CapPointer == hid.CapPointer {
+			flags |= 1
+		}
+		if caps&hid.CapControllerTouch != 0 {
+			flags |= 2
+		}
+		body = strings.Replace(body, "featureFlags:0", "featureFlags:"+strconv.Itoa(flags), 1)
 		if x.server.supportsHEVC(x.machine) || x.server.supports444(x.machine, "hevc") {
 			// GameStream detects HEVC from this legacy GameStream SDP marker.
 			// Real VPS/SPS/PPS are supplied with each recovery frame over video UDP.
@@ -226,6 +241,9 @@ func (x *streamSession) handleRTSP(r rtspRequest) []byte {
 			extra["X-SS-Connect-Data"] = strconv.FormatUint(uint64(x.connectData), 10)
 		} else {
 			extra["X-SS-Ping-Payload"] = x.ping
+			if kind == "audio" && x.server.cfg.SinglePort {
+				extra["X-SS-Ping-Payload"] = x.audioPing
+			}
 		}
 	case "ANNOUNCE":
 		if err := x.announce(r.body); err != nil {
@@ -303,6 +321,9 @@ func (x *streamSession) announce(data []byte) error {
 		return errors.New("select Stereo audio in the GameStream client")
 	}
 	o := streamOptions{Chroma444: chroma == 1, Codec: codec, Width: a["x-nv-video[0].clientViewportWd"], Height: a["x-nv-video[0].clientViewportHt"], FPS: a["x-nv-video[0].maxFPS"], Bitrate: get("x-nv-vqos[0].bw.maximumBitrateKbps", 10000), PacketSize: get("x-nv-video[0].packetSize", 1024), MinFEC: get("x-nv-vqos[0].fec.minRequiredFecPackets", 2), AudioDuration: get("x-nv-aqos.packetDuration", 5), Encryption: get("x-ss-general.encryptionEnabled", 0), Features: get("x-ml-general.featureFlags", 0)}
+	if x.server != nil && x.server.cfg.SinglePort && (o.Features < 0 || o.Features&2 == 0) {
+		return errors.New("single port requires client session-ID pings; use gamestream.mode: multiport for this client")
+	}
 	if get("x-nv-general.featureFlags", 0)&0x20 != 0 {
 		o.Encryption |= 4
 	}

@@ -72,6 +72,8 @@ static int native_vk_device(native_vk *p, bk_vk_image *image, char *error,
                                    cap))
     return -1;
   if (p->config.preprocessing) {
+    if(bk_vk_progressive_frame_init(p->gpu,10,s[112].data,s[112].bytes,error,cap))return -1;
+    for(unsigned i=0;i<3;i++)if(bk_vk_progressive_frame_init(p->gpu,11+i,s[113+i].data,s[113+i].bytes,error,cap))return -1;
     if (bk_vk_progressive_frame_init(p->gpu, 3, s[13].data, s[13].bytes, error,
                                      cap))
       return -1;
@@ -122,7 +124,7 @@ static int native_vk_submit(bk_gpu_backend *b, const bk_gpu_stream_input *in,
   f->image = image;
   int status = bk_vk_frame_submit(
       p->gpu, image, in->parameters, in->words, b->quant, budget,
-      quality | (in->nv12 ? 1u << 16 : 0), &f->gpu, error, cap);
+      quality | (in->nv12 ? 1u << 16 : (b->preprocessing&3)==2 ? 4u<<16 : 0), &f->gpu, error, cap);
   if (status) {
     if (image)
       bk_vk_image_free(image);

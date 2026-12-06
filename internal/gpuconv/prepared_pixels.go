@@ -38,7 +38,7 @@ func (f PreparedFrame) Apply(previous []byte, moves []SurfaceMove) ([]byte, erro
 		for _, d := range f.Decisions {
 			empty = empty && d.Action == TileNone
 		}
-		if empty {
+		if empty && len(moves) == 0 {
 			return previous, nil
 		}
 	}
@@ -62,8 +62,25 @@ func (f PreparedFrame) Apply(previous []byte, moves []SurfaceMove) ([]byte, erro
 			byID[id] = p.Pixels[j*f.Format.TileBytes() : (j+1)*f.Format.TileBytes()]
 		}
 	}
+	// Apply the one rectangle before residual operations, reading immutable pixels.
+	if valid && f.Format == PixelBGRA {
+		for _, m := range moves {
+			if m.Width < 1 || m.Height < 1 || m.SourceX < 0 || m.SourceY < 0 || m.DestinationX < 0 || m.DestinationY < 0 || m.SourceX+m.Width > f.Width || m.DestinationX+m.Width > f.Width || m.SourceY+m.Height > f.Height || m.DestinationY+m.Height > f.Height {
+				return nil, fmt.Errorf("invalid prepared Copy rectangle")
+			}
+			for y := 0; y < m.Height; y++ {
+				src := ((m.SourceY+y)*f.Width + m.SourceX) * 4
+				dst := ((m.DestinationY+y)*f.Width + m.DestinationX) * 4
+				copy(out[dst:dst+m.Width*4], previous[src:src+m.Width*4])
+			}
+		}
+	}
+	moveTiles, err := SurfaceCopyTiles(moves, f.Width, f.Height)
+	if err != nil {
+		return nil, err
+	}
 	sources := make(map[int]SurfaceMove)
-	for _, m := range moves {
+	for _, m := range moveTiles {
 		if m.Width != 64 || m.Height != 64 || m.DestinationX < 0 || m.DestinationY < 0 || m.DestinationX%64 != 0 || m.DestinationY%64 != 0 || m.DestinationX+64 > f.Width || m.DestinationY+64 > f.Height || m.SourceX < 0 || m.SourceY < 0 || m.SourceX+64 > f.Width || m.SourceY+64 > f.Height {
 			return nil, fmt.Errorf("invalid prepared copy")
 		}

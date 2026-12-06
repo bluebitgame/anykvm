@@ -82,31 +82,6 @@ func dirtyProgressiveRectsFormat(pixels, previous []byte, w, h int, format progr
 
 // Preserve the existing NV12 -> BGRA -> ICT integer rounding and clipping,
 // but consume Y/UV directly without allocating an intermediate RGB picture.
-func progressiveICT(planes *[3][4096]int32, pixels []byte, w, h, x, y int, format progressivePixelFormat) {
-	uvStride := 2 * ((w + 1) / 2)
-	for yy := 0; yy < 64; yy++ {
-		row := min(y+yy, h-1)
-		for xx := 0; xx < 64; xx++ {
-			column := min(x+xx, w-1)
-			var b, g, r int32
-			if format == progressiveNV12 {
-				i := w*h + (row/2)*uvStride + (column/2)*2
-				yv := 298 * (int32(pixels[row*w+column]) - 16)
-				u, v := int32(pixels[i])-128, int32(pixels[i+1])-128
-				b = min(255, max(0, (yv+541*u+128)>>8))
-				g = min(255, max(0, (yv-55*u-136*v+128)>>8))
-				r = min(255, max(0, (yv+459*v+128)>>8))
-			} else {
-				i := (row*w + column) * 4
-				b, g, r = int32(pixels[i]), int32(pixels[i+1]), int32(pixels[i+2])
-			}
-			i := yy*64 + xx
-			planes[0][i] = ((9798*r + 19235*g + 3735*b) >> 10) - 4096
-			planes[1][i] = (-5535*r - 10868*g + 16403*b) >> 10
-			planes[2][i] = (16377*r - 13714*g - 2663*b) >> 10
-		}
-	}
-}
 
 // Capture candidates omit pixel comparisons, never pending coefficient work.
 // A missing baseline ignores hints and emits the complete initial picture.

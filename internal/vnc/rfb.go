@@ -3,7 +3,6 @@ package vnc
 import (
 	"encoding/binary"
 	"fmt"
-	"io"
 )
 
 // secTypeName returns a readable name for a security type byte.
@@ -149,26 +148,6 @@ type rect struct {
 	width, height uint16
 	encoding      int32
 	data          []byte
-}
-
-func readU8(buf []byte, off int) (uint8, int) {
-	return buf[off], off + 1
-}
-
-func readU16(buf []byte, off int) (uint16, int) {
-	return binary.BigEndian.Uint16(buf[off:]), off + 2
-}
-
-func readU32(buf []byte, off int) (uint32, int) {
-	return binary.BigEndian.Uint32(buf[off:]), off + 4
-}
-
-// writeCompactLen writes a compact length (1-3 bytes) to an io.Writer.
-func writeCompactLen(w io.Writer, length int) error {
-	var buf [3]byte
-	n := encodeCompactLen(buf[:], length)
-	_, err := w.Write(buf[:n])
-	return err
 }
 
 // encodeCompactLen encodes a length in compact 1-3 byte format, returns bytes used.

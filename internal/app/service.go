@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 
 	"anykvm/internal/service"
 )
@@ -17,7 +18,9 @@ func prepareLoginService(opts *serverOptions) (service.Config, error) {
 	if err != nil {
 		return service.Config{}, err
 	}
-	return resolveLoginService(opts.configPath, executable, wd)
+	cfg, err := resolveLoginService(opts.configPath, executable, wd)
+	cfg.Info = opts.info
+	return cfg, err
 }
 
 func resolveLoginService(config, executable, wd string) (service.Config, error) {
@@ -38,7 +41,13 @@ func resolveLoginService(config, executable, wd string) (service.Config, error) 
 			environment[key] = value
 		}
 	}
-	return service.Config{executable, path, wd, environment}, nil
+	if runtime.GOOS == "linux" {
+		// Keep user storage stable when the systemd manager has a different environment.
+		for _, key := range []string{"HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"} {
+			environment[key] = os.Getenv(key)
+		}
+	}
+	return service.Config{Executable: executable, Config: path, WorkingDirectory: wd, Environment: environment}, nil
 }
 
 func manageServerService(opts *serverOptions) error {
@@ -46,8 +55,13 @@ func manageServerService(opts *serverOptions) error {
 }
 
 func runManagedServer(opts *serverOptions) (bool, error) {
-	runtime := &service.Options{}
+	runtime := &service.Options{Host: windowsProtocolHost(opts)}
 	handled, err := service.Run(runtime)
 	opts.serviceStop, opts.serviceDone = runtime.Stop, runtime.Done
+	if !handled && err == nil {
+		if worker, workerErr := runDesktopWorker(opts); worker {
+			return true, workerErr
+		}
+	}
 	return handled, err
 }

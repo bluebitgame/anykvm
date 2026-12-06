@@ -3,6 +3,7 @@
 package service
 
 import (
+	"anykvm/internal/processpriority"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -94,6 +95,7 @@ func Manage(opts *Options) (resultErr error) {
 			}
 		}
 		definition := mgr.Config{
+			ServiceType: windows.SERVICE_WIN32_OWN_PROCESS,
 			DisplayName: "AnyKVM server", Description: "AnyKVM console-session capture and remote input",
 			StartType: mgr.StartAutomatic, ServiceStartName: "LocalSystem",
 			BinaryPathName: windows.ComposeCommandLine([]string{cfg.Executable, "-config", cfg.Config}),
@@ -224,5 +226,7 @@ func Run(opts *Options) (bool, error) {
 	defer file.Close()
 	log.SetOutput(file)
 	defer log.SetOutput(os.Stderr)
-	return true, svc.Run(windowsServiceName, &windowsServiceSupervisor{cfg: cfg, logFile: file})
+	// Record the supervisor's priority after switching to the service log.
+	processpriority.Configure()
+	return true, svc.Run(windowsServiceName, &windowsServiceSupervisor{cfg: cfg, logFile: file, host: opts.Host})
 }

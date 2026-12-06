@@ -1,7 +1,9 @@
+#include "binary_stdio.h"
 // Exercise the native entropy functions independently of color conversion/DWT.
 #include "../progressive_native.c"
 
 int main(void) {
+    if (!binary_stdio()) return 90;
     char message[256];
     rfx_encoder *e = bk_rfx_open(message, sizeof(message));
     if (!e) return 1;

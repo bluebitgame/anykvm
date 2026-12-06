@@ -8,6 +8,7 @@
 #include <mutex>
 #include <thread>
 #include <vector>
+#include "binary_stdio.h"
 using uint = uint32_t;
 using std::min; using std::max; using std::clamp; using std::floor;
 struct uint2 {
@@ -72,6 +73,7 @@ template<class F> void group(F run) {
     for (auto &thread:threads) thread.join();
 }
 int main() {
+    if (!binaryStdio()) return 1;
     try {
         for (;;) {
             uint sizes[2];

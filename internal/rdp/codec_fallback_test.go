@@ -72,13 +72,13 @@ func TestSessionStartupCodecFallback(t *testing.T) {
 		want     []string
 		selected displayCodec
 	}{
-		{"h264 available", []displayCodec{codecAVC420, codecProgressive, codecPlanar, codecClear}, nil, "go", []string{"h264"}, codecAVC420},
-		{"next progressive", []displayCodec{codecAVC420, codecProgressive, codecPlanar, codecClear}, map[string]bool{"h264": true}, "go", []string{"h264", "progressive"}, codecProgressive},
-		{"next planar", []displayCodec{codecAVC420, codecProgressive, codecPlanar, codecClear}, map[string]bool{"h264": true, "progressive": true}, "go", []string{"h264", "progressive", "planar"}, codecPlanar},
+		{"h264 available", []displayCodec{codecAVC420, codecProgressive, codecPlanar, codecClear}, nil, "native-scalar", []string{"h264"}, codecAVC420},
+		{"next progressive", []displayCodec{codecAVC420, codecProgressive, codecPlanar, codecClear}, map[string]bool{"h264": true}, "native-scalar", []string{"h264", "progressive"}, codecProgressive},
+		{"next planar", []displayCodec{codecAVC420, codecProgressive, codecPlanar, codecClear}, map[string]bool{"h264": true, "progressive": true}, "native-scalar", []string{"h264", "progressive", "planar"}, codecPlanar},
 		{"progressive backend unavailable", []displayCodec{codecAVC420, codecProgressive, codecPlanar, codecClear}, map[string]bool{"h264": true}, "unknown", []string{"h264", "planar"}, codecPlanar},
 		{"skip uninitialized progressive", []displayCodec{codecProgressive, codecPlanar}, nil, "unknown", []string{"planar"}, codecPlanar},
-		{"all unavailable", []displayCodec{codecAVC420, codecProgressive, codecPlanar, codecClear}, map[string]bool{"h264": true, "progressive": true, "planar": true, "clearcodec": true}, "go", []string{"h264", "progressive", "planar", "clearcodec"}, 0},
-		{"only h264", []displayCodec{codecAVC420}, map[string]bool{"h264": true}, "go", []string{"h264"}, 0},
+		{"all unavailable", []displayCodec{codecAVC420, codecProgressive, codecPlanar, codecClear}, map[string]bool{"h264": true, "progressive": true, "planar": true, "clearcodec": true}, "native-scalar", []string{"h264", "progressive", "planar", "clearcodec"}, 0},
+		{"only h264", []displayCodec{codecAVC420}, map[string]bool{"h264": true}, "native-scalar", []string{"h264"}, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("ANYKVM_RDP_PROGRESSIVE_BACKEND", tc.backend)
@@ -126,7 +126,7 @@ func TestSessionStartupCodecFallback(t *testing.T) {
 }
 
 func TestFrameEncoderInitializationFallsBackToBitmap(t *testing.T) {
-	t.Setenv("ANYKVM_RDP_PROGRESSIVE_BACKEND", "go")
+	t.Setenv("ANYKVM_RDP_PROGRESSIVE_BACKEND", "native-scalar")
 	c := channelTestClient()
 	wireCodec := make(chan displayCodec, 2)
 	conn := &surfaceTestConn{frames: make(chan struct{}, 2), onGraphics: func(kind uint16, body []byte) {
@@ -205,7 +205,7 @@ func TestHEVCEncoderFailureRecreatesSurface(t *testing.T) {
 }
 
 func testVideoEncoderFailureRecreatesSurface(t *testing.T, codec displayCodec) {
-	t.Setenv("ANYKVM_RDP_PROGRESSIVE_BACKEND", "go")
+	t.Setenv("ANYKVM_RDP_PROGRESSIVE_BACKEND", "native-scalar")
 	c := channelTestClient()
 	wireCodec := make(chan displayCodec, 2)
 	deleted := false

@@ -1,4 +1,4 @@
-"""Precompile D3D11 JPEG and RemoteFX shaders with Windows SDK FXC."""
+"""Precompile D3D11 JPEG, RemoteFX and full-range NV12 shaders with Windows SDK FXC."""
 
 import argparse
 import hashlib
@@ -33,7 +33,12 @@ def shader_jobs():
         ("RemoteFX Progressive", build_shaders.PROGRESSIVE_SOURCE, gpuconv / "progressive_dxbc.h",
          ("main", "encodeTiles", "indexSegments", "packSegments", "mainResident", "encodeIndependent", "encodeIndependentSparse", "prepareUpgrade", "encodeUpgrade", "encodeUpgradeSparse") + tuple(key for source,entry,key,macros in build_shaders.progressive_variants() if source == build_shaders.PROGRESSIVE_SOURCE), "bk_progressive"),
         ("RemoteFX surface", build_shaders.PROGRESSIVE_SURFACE_SOURCE, gpuconv / "progressive_surface_dxbc.h",
-         ("main", "framePlan", "idlePlan", "selectTiles", "exportTiles", "exportPlanarTiles") + tuple(key for source,entry,key,macros in build_shaders.progressive_variants() if source == build_shaders.PROGRESSIVE_SURFACE_SOURCE), "bk_progressive_surface"),
+         ("main", "framePlan", "idlePlan", "selectTiles", "exportTiles", "exportPlanarTiles", "exportICT8Tiles") + tuple(key for source,entry,key,macros in build_shaders.progressive_variants() if source == build_shaders.PROGRESSIVE_SURFACE_SOURCE), "bk_progressive_surface"),
+        ("RemoteFX composition", gpuconv / "shaders/remotefx_compose.hlsl", gpuconv / "remotefx_compose_dxbc.h",
+         ("vertex", "yuv", "cursorAlpha", "cursorPremult", "cursorROP", "copyPixels", "solidPixels", "tileVertex"), "bk_rfx_compose"),
+        ("Full-range NV12", build_shaders.ROOT / "internal/videoenc/shaders/full_range_nv12.hlsl",
+         build_shaders.ROOT / "internal/videoenc/full_range_nv12_dxbc.h",
+         ("vertex", "luma", "chroma"), "bk_video_nv12"),
     )
 
 
@@ -73,7 +78,7 @@ def find_fxc():
 
 def settings(source, entries=ENTRIES, prefix="bk_jpeg"):
     return {"version": VERSION, "source_sha256": hashlib.sha256(source).hexdigest(),
-            "profile": PROFILE, "flags": list(FLAGS), "entries": list(entries), "prefix": prefix}
+            "profile": ({entry: "vs_4_0" if entry in ("vertex", "tileVertex") else "ps_4_0" for entry in entries} if prefix in ("bk_rfx_compose", "bk_video_nv12") else PROFILE), "flags": list(FLAGS), "entries": list(entries), "prefix": prefix}
 
 
 def current(source, output=None, entries=ENTRIES, prefix="bk_jpeg"):
@@ -132,7 +137,8 @@ def prepare_shader(label, source_path, output_path, entries, prefix, compiler=No
             output = directory / f"{entry}.dxbc"
             print(f"  FXC {label} [{index}/{len(entries)}] {entry}: compile started", flush=True)
             started = time.monotonic()
-            subprocess.run([str(compiler), "/nologo", "/T", PROFILE, "/E", actual_entry, *FLAGS, *definitions,
+            profile = ("vs_4_0" if entry in ("vertex", "tileVertex") else "ps_4_0") if prefix in ("bk_rfx_compose", "bk_video_nv12") else PROFILE
+            subprocess.run([str(compiler), "/nologo", "/T", profile, "/E", actual_entry, *FLAGS, *definitions,
                             "/Fo", str(output), str(hlsl)], check=True)
             code = output.read_bytes()
             if len(code) < 32 or code[:4] != b"DXBC":

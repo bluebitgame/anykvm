@@ -264,6 +264,31 @@ func TestPasswordEnvironmentIsResolvedOnEachOpen(t *testing.T) {
 		t.Fatalf("password refresh: %v", got)
 	}
 }
+
+func TestLivePasswordIsUsedOnSubsequentOpen(t *testing.T) {
+	session := &fakeSession{}
+	d := &Device{raw: "spice://localhost:5900"}
+	t.Cleanup(func() { d.Close() })
+	var passwords []string
+	d.openSession = func(_, password, _ string) (nativeSession, error) {
+		passwords = append(passwords, password)
+		return session, nil
+	}
+	for _, password := range []string{"first-live-password", "second-live-password"} {
+		d.UpdateSourceCredentials(capture.SourceCredentials{Password: password})
+		if err := d.Open(); err != nil {
+			t.Fatal(err)
+		}
+		d.UpdateSourceCredentials(capture.SourceCredentials{Password: "future-password"})
+		if d.session != session {
+			t.Fatal("live password update replaced an active SPICE session")
+		}
+		d.Close()
+	}
+	if strings.Join(passwords, ",") != "first-live-password,second-live-password" {
+		t.Fatal("SPICE open did not snapshot the current password")
+	}
+}
 func TestLocalSocketValidation(t *testing.T) {
 	for _, raw := range []string{"spice:/tmp/vm.sock", "SPICE:/tmp/vm.sock"} {
 		if err := ValidateSource(raw, Options{}); err != nil {
@@ -285,6 +310,19 @@ func TestLocalSocketValidation(t *testing.T) {
 	for _, raw := range []string{"vnc://host:5900", "spice+unix:/tmp/vm.sock", "spice+unix:///tmp/vm.sock"} {
 		if dev, ok := NewCapture(raw, Options{}); dev != nil || ok {
 			t.Fatalf("claimed unsupported source: %s", raw)
+		}
+	}
+}
+
+func TestUnixRenderNodeValidation(t *testing.T) {
+	for _, node := range []string{"", "/dev/dri/renderD128", "/dev/dri/renderD129"} {
+		if err := ValidateSource("spice:/tmp/vm.sock", Options{RenderNode: node}); err != nil {
+			t.Fatalf("Unix render node %q rejected: %v", node, err)
+		}
+	}
+	for _, node := range []string{"dev/dri/renderD128", "/dev/dri/renderD128/../renderD129", "/dev/dri/renderD128/", "/dev/dri/renderD128//x", `C:\dev\dri\renderD128`} {
+		if err := ValidateSource("spice:/tmp/vm.sock", Options{RenderNode: node}); err == nil {
+			t.Fatalf("noncanonical render node %q accepted", node)
 		}
 	}
 }

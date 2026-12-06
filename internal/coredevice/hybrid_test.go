@@ -26,6 +26,30 @@ type hybridVideoFixture struct {
 	fail                    error
 }
 
+type hybridAudioFixture struct{ capture.AudioDevice }
+type hybridAudioVideoFixture struct {
+	hybridVideoFixture
+	audio capture.AudioDevice
+}
+
+func (v *hybridAudioVideoFixture) AudioDevice() capture.AudioDevice { return v.audio }
+
+func TestHybridPreservesAudioProvider(t *testing.T) {
+	audio := &hybridAudioFixture{}
+	video := &hybridAudioVideoFixture{audio: audio}
+	hybrid := NewHybrid(video, &hybridInputFixture{})
+	if hybrid.AudioDevice() != audio {
+		t.Fatal("hybrid replaced or dropped source audio")
+	}
+	video.audio = nil
+	if hybrid.AudioDevice() != nil {
+		t.Fatal("hybrid invented an unavailable audio source")
+	}
+	if NewHybrid(&hybridVideoFixture{}, &hybridInputFixture{}).AudioDevice() != nil {
+		t.Fatal("video-only backend acquired an audio source")
+	}
+}
+
 func (v *hybridVideoFixture) OpenWithFormat(w, h, fps int) error { v.opens++; return v.fail }
 func (v *hybridVideoFixture) Close() error                       { v.closes++; return nil }
 func (v *hybridVideoFixture) Capture() (*capture.Frame, error) {

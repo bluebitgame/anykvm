@@ -440,9 +440,7 @@ func TestClipboardFileSnapshotSafetyAndCleanup(t *testing.T) {
 		}
 	}
 	link := filepath.Join(t.TempDir(), "link")
-	if err := os.Symlink(path, link); err != nil {
-		t.Fatal(err)
-	}
+	createDirectoryLink(t, filepath.Dir(path), link)
 	for _, paths := range [][]string{{link}, {path, path}, {"relative"}} {
 		if files, err := snapshotClipboardFiles(paths); err == nil {
 			files.close()

@@ -17,6 +17,7 @@ package capture
 // extern int   capture_sample_copy(void *sample, int tag, unsigned char *dest, unsigned long size);
 // extern void  frame_buf_destroy(void);
 // extern int   frame_buf_count(void);
+// extern int   frame_buf_wait_count(int base, int wait_ms);
 // extern int   avfoundation_probe(const char *deviceName, int want_w, int want_h, int want_fps,
 //                                 int *out_w, int *out_h, int *out_fps, int *out_mjpeg);
 // extern int   avfoundation_resolve_ios_wait(const char *selector, char *out, int outlen, int wait_ms);
@@ -39,6 +40,7 @@ import (
 const iosResolveWaitMS = 8000
 
 type darwinDevice struct {
+	ready        nativeReady
 	mode         Mode
 	sourceFPS    float64
 	sourceFormat uint32
@@ -190,12 +192,14 @@ func (d *darwinDevice) OpenWithFormat(width, height, fps int) error {
 		d.statsFrames = int(C.frame_buf_count())
 
 		if waitFrameCount(before, 2500*time.Millisecond) {
+			d.ready.attachFrame()
 			return nil
 		}
 		if attempt >= 1 {
 			// Keep the session: frames may start later (e.g. the mirrored
 			// device is locked); the bridge tolerates an idle stream.
 			logging.Infof("capture: session running but no frames yet (device locked or idle?)")
+			d.ready.attachFrame()
 			return nil
 		}
 		logging.Infof("capture: no frames within 2.5s; restarting AVFoundation session")
@@ -205,17 +209,15 @@ func (d *darwinDevice) OpenWithFormat(width, height, fps int) error {
 	}
 }
 
-// waitFrameCount polls the native frame counter until it exceeds base,
-// bounded by timeout. Returns whether a new frame arrived.
+// waitFrameCount waits for a delegate callback without consuming its sample.
 func waitFrameCount(base int, timeout time.Duration) bool {
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if int(C.frame_buf_count()) > base {
-			return true
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	return false
+	return C.frame_buf_wait_count(C.int(base), C.int(timeout/time.Millisecond)) != 0
+}
+
+func (d *darwinDevice) CaptureReady() <-chan struct{} {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.ready.channel
 }
 
 func (d *darwinDevice) Capture() (*Frame, error)       { return d.capture(false) }
@@ -357,6 +359,7 @@ func (b *darwinFrameBuffer) Release() {
 func (d *darwinDevice) Close() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.ready.detachFrame()
 	if d.session != nil {
 		C.avfoundation_stop(d.session)
 		d.session = nil

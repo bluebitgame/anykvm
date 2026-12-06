@@ -126,6 +126,52 @@ func TestWebConfigJSONRedactsAndRetainsSecrets(t *testing.T) {
 	}
 }
 
+func TestWebConfigAutoShortcutMappingRoundTrip(t *testing.T) {
+	for _, enabled := range []bool{true, false} {
+		cfg := DefaultConfig()
+		if !cfg.AutoShortcutMapping {
+			t.Fatal("shared shortcut mapping must default to enabled")
+		}
+		cfg.RDP.Addr = ":3390"
+		cfg.GameStream.Addr = ":47989"
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		handler := newWebConfigHandler(path, cfg)
+		cfg.AutoShortcutMapping = enabled
+		body, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result := httptest.NewRecorder()
+		handler.ServeHTTP(result, httptest.NewRequest(http.MethodPut, "/api/config.json?apply=1", bytes.NewReader(body)))
+		if result.Code != http.StatusOK {
+			t.Fatalf("PUT status = %d: %s", result.Code, result.Body.String())
+		}
+		var save configSaveResult
+		if err := json.Unmarshal(result.Body.Bytes(), &save); err != nil {
+			t.Fatal(err)
+		}
+		if !enabled && (!save.RestartRequired || !reflect.DeepEqual(save.RestartReasons, []string{"Automatic shortcut mapping"})) {
+			t.Fatalf("shared shortcut change lost restart notice: %+v", save)
+		}
+		loaded, err := LoadConfig(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result = httptest.NewRecorder()
+		handler.ServeHTTP(result, httptest.NewRequest(http.MethodGet, "/api/config.json", nil))
+		var exported Config
+		if result.Code != http.StatusOK || json.Unmarshal(result.Body.Bytes(), &exported) != nil {
+			t.Fatalf("invalid settings response: %s", result.Body.String())
+		}
+		if strings.Count(result.Body.String(), "AutoShortcutMapping") != 1 {
+			t.Fatal("settings API must expose only one shared shortcut switch")
+		}
+		if loaded.AutoShortcutMapping != enabled || exported.AutoShortcutMapping != enabled {
+			t.Fatal("shared shortcut setting changed on save/readback")
+		}
+	}
+}
+
 func TestWebConfigRDPSourceCertificateVerificationRoundTrip(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.Web.HTTP = ":8080"
@@ -165,6 +211,88 @@ func TestWebConfigRDPSourceCertificateVerificationRoundTrip(t *testing.T) {
 		if saved.Targets[1].RDP.InsecureSkipVerify || !reflect.DeepEqual(saved.RDP, cfg.RDP) {
 			t.Fatal("source setting changed another target or the RDP listener")
 		}
+	}
+}
+
+func TestWebConfigRDPSourceCredentialsRoundTrip(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Web.HTTP = ":8080"
+	cfg.RDP.Addr = ":3390"
+	cfg.RDP.Password = "listener-secret"
+	cfg.Targets = []TargetConfig{
+		{Name: "Remote", Video: VideoConfig{Source: "rdp://198.51.100.10:3389"}, RDP: rdp.SourceOptions{Username: "user", Password: "source-secret"}},
+		{Name: "Other", Video: VideoConfig{Source: "rdp://other"}, RDP: rdp.SourceOptions{Username: "other-user", Password: "other-secret"}},
+	}
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := SaveConfig(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg = loaded
+	handler := newWebConfigHandler(path, cfg)
+	for _, tc := range []struct{ username, password, savedPassword string }{
+		{`DOMAIN\work-user`, retainedSecret, "source-secret"},
+		{"replacement-user", "replacement-secret", "replacement-secret"},
+		{"last-user", retainedSecret, "replacement-secret"},
+	} {
+		get := httptest.NewRecorder()
+		handler.ServeHTTP(get, httptest.NewRequest(http.MethodGet, "/api/config.json", nil))
+		for _, secret := range []string{"source-secret", "replacement-secret", "other-secret", "listener-secret"} {
+			if strings.Contains(get.Body.String(), secret) {
+				t.Fatal("source settings disclosed a password")
+			}
+		}
+		var candidate Config
+		if err := json.Unmarshal(get.Body.Bytes(), &candidate); err != nil {
+			t.Fatal(err)
+		}
+		if candidate.Targets[0].RDP.Password != retainedSecret {
+			t.Fatal("stored source password was not redacted")
+		}
+		candidate.Targets[0].RDP.Username = tc.username
+		candidate.Targets[0].RDP.Password = tc.password
+		body, err := json.Marshal(candidate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		put := httptest.NewRecorder()
+		handler.ServeHTTP(put, httptest.NewRequest(http.MethodPut, "/api/config.json", bytes.NewReader(body)))
+		if put.Code != http.StatusOK {
+			t.Fatalf("save failed: %s", put.Body.String())
+		}
+		saved, err := LoadConfig(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if saved.Targets[0].RDP.Username != tc.username || saved.Targets[0].RDP.Password != tc.savedPassword {
+			t.Fatal("source credential edit or retained password did not persist")
+		}
+		if !reflect.DeepEqual(saved.Targets[1], cfg.Targets[1]) || !reflect.DeepEqual(saved.RDP, cfg.RDP) {
+			t.Fatal("source credentials changed another target or the RDP listener")
+		}
+	}
+	beforeRejectedSave, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	invalid := cfg
+	invalid.Targets = append([]TargetConfig(nil), cfg.Targets...)
+	invalid.Targets[0].Video.Source = "rdp://user:rejected-url-secret@localhost"
+	body, err := json.Marshal(invalid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	put := httptest.NewRecorder()
+	handler.ServeHTTP(put, httptest.NewRequest(http.MethodPut, "/api/config.json", bytes.NewReader(body)))
+	if put.Code != http.StatusBadRequest || !strings.Contains(put.Body.String(), "rdp.username and rdp.password") || strings.Contains(put.Body.String(), "rejected-url-secret") {
+		t.Fatal("settings did not reject URL credentials with a safe, actionable error")
+	}
+	afterRejectedSave, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(beforeRejectedSave, afterRejectedSave) {
+		t.Fatal("invalid URL credentials changed the saved configuration")
 	}
 }
 
@@ -232,6 +360,7 @@ func TestWebConfigRDPPoliciesRoundTrip(t *testing.T) {
 	handler := newWebConfigHandler(path, cfg)
 	candidate := cfg
 	candidate.RDP.Codecs.AVC = false
+	candidate.RDP.ForceUnicodeScancodes = true
 	candidate.RDP.ClipboardOptions.Text = 1
 	candidate.RDP.ClipboardOptions.RichText = 2
 	candidate.RDP.ClipboardOptions.Images = 0
@@ -250,7 +379,7 @@ func TestWebConfigRDPPoliciesRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if saved.RDP.Codecs != candidate.RDP.Codecs || saved.RDP.ClipboardOptions != candidate.RDP.ClipboardOptions || saved.RDP.Drive != candidate.RDP.Drive {
+	if saved.RDP.ForceUnicodeScancodes != candidate.RDP.ForceUnicodeScancodes || saved.RDP.Codecs != candidate.RDP.Codecs || saved.RDP.ClipboardOptions != candidate.RDP.ClipboardOptions || saved.RDP.Drive != candidate.RDP.Drive {
 		t.Fatal("RDP policies changed after saving")
 	}
 	var result configSaveResult

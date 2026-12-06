@@ -104,7 +104,7 @@ pixel dimensions. Requests below 1080 rows use 1x. Output uses backing pixels.
 
 Physical screens go dark during the remote session. Disconnect and target
 switch restore their saved layout, then release the virtual display by default.
-On macOS, enable **Behaviour → Reuse virtual display** or top-level
+On macOS, enable **Preferences → Reuse virtual display** or top-level
 `reuse_virtual_display: true` to retain it for reconnect or another screen-sharing
 viewer. The default is `false`. Save and apply without restarting; disabling the
 setting releases an idle virtual display immediately, or releases it when the
@@ -120,6 +120,10 @@ return. Forced termination may rely on OS display recovery.
 encoding requires a compatible GPU and driver. Desktop JPEG can use D3D11 with
 CPU fallback; `ANYKVM_WINDOWS_GPU_JPEG=0` disables that path. Local input uses
 Windows input injection. Windows Graphics Capture is unsupported.
+
+For physical-console access including the Windows login desktop, install the
+[Windows service](service.md#windows). Its SYSTEM worker follows the active
+physical console session and restarts on input-desktop transitions.
 
 On Intel HD Graphics 2000/3000-class hardware, H.264 requires a matching Intel
 driver and a D3D11-compatible Media SDK 1.x runtime. Use the installed driver

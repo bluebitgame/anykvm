@@ -247,12 +247,16 @@ static CGError restore_enabled(bk_virtual_desktop *d, CGDisplayConfigRef config,
     int closed = clamshell_closed();
     for (uint32_t i = 0; i < d->count; i++) {
         bk_saved_display *s = &d->displays[i];
-        if (!s->disabled_by_us || s->enable_committed) continue;
+        if (!s->disabled_by_us) continue;
         CGDirectDisplayID id = restore_id(s, closed);
         if (!id) {
             if (s->builtin) return kCGErrorCannotComplete;
             continue; // An unplugged external display has no live override to undo.
         }
+        // WindowServer can accept an enable transaction without publishing
+        // an active output. Retry the enable when the panel is still dark.
+        if (s->enable_committed && ((closed && s->builtin) ||
+            CGDisplayIsActive(id) || CGDisplayMirrorsDisplay(id))) continue;
         // Active is a scan-out property, not the inverse of our software
         // disable. Submit the inverse explicitly even when a lid hides it.
         CGError status = configure_enabled(config, id, true);
@@ -327,7 +331,7 @@ static int wait_for_restored(bk_virtual_desktop *d, int layout) {
 
 // Caller holds desktop_mutex. Try one transaction for unchanged modes, then
 // enable outputs before restoring layout if setters, commit or publication fail.
-static int restore_desktop(bk_virtual_desktop *d, char *error, int error_size) {
+static int restore_desktop_once(bk_virtual_desktop *d, char *error, int error_size) {
     if (!d->changed) return d->wake_pending && clamshell_closed() ? 2 : 1;
     CGDisplayConfigRef config = NULL;
     CGError status = kCGErrorSuccess, fast_status = kCGErrorSuccess;
@@ -423,6 +427,24 @@ failed:
             phase, status, fast_status, pending_builtin, clamshell_closed());
     }
     return 0;
+}
+
+// Recover from an app-only override that survives both explicit transactions.
+// Reapply and verify the session snapshot after WindowServer restores its
+// permanent configuration, since the saved user layout may differ from it.
+static int restore_desktop(bk_virtual_desktop *d, char *error, int error_size) {
+    int result = restore_desktop_once(d, error, error_size);
+    if (result || desktop_owner != d || clamshell_closed()) return result;
+    for (uint32_t i = 0; i < d->count; i++) {
+        bk_saved_display *s = &d->displays[i];
+        if (!s->disabled_by_us || !s->enabled) continue;
+        CGDirectDisplayID id = saved_id(s->uuid, s->id);
+        if (!id || CGDisplayIsActive(id) || CGDisplayMirrorsDisplay(id)) continue;
+        CGRestorePermanentDisplayConfiguration();
+        for (uint32_t j = 0; j < d->count; j++) d->displays[j].enable_committed = 0;
+        return restore_desktop_once(d, error, error_size);
+    }
+    return result;
 }
 
 int bk_virtual_desktop_activate(void *snapshot, uint32_t display, char *error, int error_size) {

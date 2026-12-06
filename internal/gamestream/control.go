@@ -1,11 +1,14 @@
 package gamestream
 
 import (
+	"anykvm/internal/hid"
 	"anykvm/internal/threadqos"
 	"crypto/aes"
 	"crypto/cipher"
 	"encoding/binary"
 	"errors"
+	"net"
+	"strconv"
 	"time"
 
 	"anykvm/internal/gamestream/native"
@@ -102,17 +105,59 @@ func (s *Server) controlLoop() {
 	var replay replayWindow
 	var inputs *inputQueue
 	var statsAt time.Time
+	var outgoing uint32
 	for {
 		if current != nil && current.ctx.Err() != nil {
 			// Allow ENet to flush the encrypted termination before resetting peer.
-			_ = s.control.Send(peer, sealControl(a, v2, 0, 0x0109, []byte{0x80, 0x03, 0x00, 0x23}))
+			outgoing++
+			_ = s.control.Send(peer, sealControl(a, v2, outgoing, 0x0109, []byte{0x80, 0x03, 0x00, 0x23}))
 			s.control.Reset(peer)
 			current = nil
 		}
 		if s.ctx.Err() != nil {
 			return
 		}
-		e, err := s.control.Poll(5)
+		// Incoming packets wake the socket immediately; bound idle waits so
+		// shutdown and session cancellation are checked at least every 150ms.
+		wait := 150
+		if current != nil {
+			for _, e := range current.extendedFeedback.drain() {
+				if !v2 {
+					continue
+				}
+				if outgoing == ^uint32(0)-1 {
+					current.stop("control feedback sequence exhausted")
+					break
+				}
+				outgoing++
+				kind := uint16(0x5500) + uint16(e.Kind-hid.FeedbackTriggerRumble)
+				if err := s.control.Send(peer, sealControl(a, v2, outgoing, kind, e.Data)); err != nil {
+					current.stop("extended feedback send failed")
+					break
+				}
+			}
+			for _, v := range current.gamepadFeedback.drain() {
+				// Legacy control has only one nonce byte. Keep its single
+				// host-direction nonce for termination, not recurring feedback.
+				if !v2 {
+					continue
+				}
+				if outgoing == ^uint32(0)-1 {
+					current.stop("control feedback sequence exhausted")
+					break
+				}
+				outgoing++
+				if err := s.control.Send(peer, sealControl(a, v2, outgoing, 0x010b, gamepadRumble(v))); err != nil {
+					current.stop("control feedback send failed")
+					break
+				}
+				logging.Debugf("gamestream: controller rumble sent slot=%d left=%d right=%d", v.Index, v.Left, v.Right)
+			}
+			if current.input.gamepadConnected.Load() {
+				wait = 16
+			}
+		}
+		e, err := s.control.Poll(wait)
 		if err != nil {
 			if x := s.currentSession(); x != nil {
 				x.stop("ENet error")
@@ -121,7 +166,19 @@ func (s *Server) controlLoop() {
 			return
 		}
 		switch e.Type {
+		case native.MediaProbe:
+			if addr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(e.Address, strconv.Itoa(e.Port))); err == nil {
+				s.mediaPing(e.Data, addr, true)
+			}
 		case native.Connect:
+			// Cancellation can happen during Poll, after the check above.
+			// Retire that peer before deciding whether a new session is busy.
+			if current != nil && current.ctx.Err() != nil {
+				outgoing++
+				_ = s.control.Send(peer, sealControl(a, v2, outgoing, 0x0109, []byte{0x80, 0x03, 0x00, 0x23}))
+				s.control.Reset(peer)
+				current = nil
+			}
 			x := s.currentSession()
 			if x == nil || x.ctx.Err() != nil || !sameIP(e.Address, x.ip) || current != nil {
 				s.control.Reset(e.Peer)
@@ -142,10 +199,11 @@ func (s *Server) controlLoop() {
 				continue
 			}
 			current, peer, replay = x, e.Peer, replayWindow{}
+			outgoing = 0
 			inputs = newInputQueue(x.ctx, &x.input)
 			statsAt = time.Now()
 			x.lastControl.Store(time.Now().UnixNano())
-			logging.Infof("gamestream: ENet control connected from %s", e.Address)
+			logging.Infof("gamestream: ENet control connected from %s encryption_v2=%t", e.Address, v2)
 		case native.Disconnect:
 			if current != nil && e.Peer == peer {
 				current.stop("GameStream client disconnected")
@@ -190,7 +248,7 @@ func (s *Server) controlLoop() {
 			case 0x0109:
 				current.stop("client termination")
 				// Start, ping, loss reports, FEC status and optional device events
-				// don't require responses. Unsupported gamepad/text events are ignored.
+				// don't require responses. Unsupported text events are ignored.
 			}
 		}
 	}

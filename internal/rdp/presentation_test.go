@@ -49,7 +49,7 @@ func (c *presentationConn) Write(p []byte) (int, error) {
 }
 
 func TestPresentationPTSOnRDPCodecWires(t *testing.T) {
-	t.Setenv("ANYKVM_RDP_PROGRESSIVE_BACKEND", "go")
+	t.Setenv("ANYKVM_RDP_PROGRESSIVE_BACKEND", "native-scalar")
 	origin := time.Date(2026, 10, 27, 12, 0, 0, 0, time.UTC)
 	for _, codec := range []displayCodec{codecHEVC420, codecAVC420, codecProgressive, codecPlanar, codecClear} {
 		t.Run(codec.String(), func(t *testing.T) {
@@ -112,7 +112,7 @@ func TestPresentationPTSOnRDPCodecWires(t *testing.T) {
 }
 
 func TestProgressiveUpgradeTimestampRelativeToFIRST(t *testing.T) {
-	t.Setenv("ANYKVM_RDP_PROGRESSIVE_BACKEND", "go")
+	t.Setenv("ANYKVM_RDP_PROGRESSIVE_BACKEND", "native-scalar")
 	first := time.Date(2026, 10, 27, 23, 59, 59, 980000000, time.UTC)
 	started := time.Unix(100, 0)
 	var clock graphicsRefinementClock
@@ -134,7 +134,7 @@ func TestProgressiveUpgradeTimestampRelativeToFIRST(t *testing.T) {
 
 	// Check an actual UPGRADE wire packet. Host time and source UTC deliberately
 	// have unrelated epochs; UTC must come from FIRST plus monotonic elapsed.
-	e := &progressiveEncoder{first: true, quantization: 6, refineBits: 2}
+	e := referenceProgressiveEncoder(progressiveEncoder{first: true, quantization: 6, refineBits: 2})
 	defer e.close()
 	pixels := progressivePixels(64, 64, "gradient")
 	if _, err := e.encode(pixels, 64, 64, []bitmapRect{{0, 0, 64, 64}}, 1); err != nil {

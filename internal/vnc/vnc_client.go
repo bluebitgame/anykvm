@@ -27,6 +27,7 @@ const (
 )
 
 type VNCClient struct {
+	capture.SourceCredentialsStore
 	wakeOnLAN wol.Options
 	host      string
 	port      int
@@ -65,7 +66,7 @@ type VNCClient struct {
 	audioStarted    bool // owned by recvLoop
 }
 
-func NewVNCClient(deviceID string) (*VNCClient, error) {
+func NewVNCClient(deviceID string, options SourceOptions) (*VNCClient, error) {
 	// Direct callers can also supply a bare host or host:port.
 	if !strings.Contains(deviceID, "://") {
 		deviceID = "vnc://" + deviceID
@@ -75,7 +76,7 @@ func NewVNCClient(deviceID string) (*VNCClient, error) {
 		return nil, err
 	}
 	return &VNCClient{
-		host: endpoint.Host, port: endpoint.Port, password: endpoint.Password,
+		host: endpoint.Host, port: endpoint.Port, password: options.Password,
 		frameCh: make(chan *capture.Frame, 2),
 		closed:  make(chan struct{}),
 	}, nil
@@ -116,7 +117,8 @@ func (c *VNCClient) OpenWithFormat(width, height, fps int) error {
 	c.reader = c.conn
 	c.conn.SetDeadline(time.Now().Add(10 * time.Second))
 
-	if err := c.handshake(); err != nil {
+	password := c.SourceCredentials(capture.SourceCredentials{Password: c.password}).Password
+	if err := c.handshake(password); err != nil {
 		c.conn.Close()
 		return err
 	}
@@ -146,7 +148,7 @@ func (c *VNCClient) OpenWithFormat(width, height, fps int) error {
 	return nil
 }
 
-func (c *VNCClient) handshake() error {
+func (c *VNCClient) handshake(password string) error {
 	buf := make([]byte, 24)
 	if _, err := io.ReadFull(c.reader, buf[:12]); err != nil {
 		return fmt.Errorf("vnc: read server version: %w", err)
@@ -177,13 +179,13 @@ func (c *VNCClient) handshake() error {
 		return fmt.Errorf("vnc: server rejected connection: %s", reason)
 	}
 
-	chosen := c.selectAuth(secTypes)
+	chosen := c.selectAuth(secTypes, password)
 	buf[0] = chosen
 	if _, err := c.conn.Write(buf[:1]); err != nil {
 		return fmt.Errorf("vnc: write chosen auth: %w", err)
 	}
 
-	if err := c.doAuth(chosen); err != nil {
+	if err := c.doAuth(chosen, password); err != nil {
 		return err
 	}
 
@@ -220,7 +222,7 @@ func (c *VNCClient) handshake() error {
 	return nil
 }
 
-func (c *VNCClient) selectAuth(types []byte) byte {
+func (c *VNCClient) selectAuth(types []byte, password string) byte {
 	hasTLS := false
 	hasVNC := false
 	hasNone := false
@@ -237,7 +239,7 @@ func (c *VNCClient) selectAuth(types []byte) byte {
 	if hasTLS {
 		return secTypeVeNCrypt
 	}
-	if c.password != "" && hasVNC {
+	if password != "" && hasVNC {
 		return secTypeVNC
 	}
 	if hasNone {
@@ -246,14 +248,14 @@ func (c *VNCClient) selectAuth(types []byte) byte {
 	return types[0]
 }
 
-func (c *VNCClient) doAuth(t byte) error {
+func (c *VNCClient) doAuth(t byte, password string) error {
 	switch t {
 	case secTypeNone:
 		return c.authNone()
 	case secTypeVNC:
-		return c.authVNC()
+		return c.authVNC(password)
 	case secTypeVeNCrypt:
-		return c.authVeNCrypt()
+		return c.authVeNCrypt(password)
 	default:
 		return fmt.Errorf("vnc: unsupported auth type %d", t)
 	}
@@ -270,12 +272,12 @@ func (c *VNCClient) authNone() error {
 	return nil
 }
 
-func (c *VNCClient) authVNC() error {
+func (c *VNCClient) authVNC(password string) error {
 	challenge := make([]byte, 16)
 	if _, err := io.ReadFull(c.reader, challenge); err != nil {
 		return fmt.Errorf("vnc: read challenge: %w", err)
 	}
-	response, err := vncEncrypt(challenge, c.password)
+	response, err := vncEncrypt(challenge, password)
 	if err != nil {
 		return fmt.Errorf("vnc: encrypt challenge: %w", err)
 	}
@@ -292,7 +294,7 @@ func (c *VNCClient) authVNC() error {
 	return nil
 }
 
-func (c *VNCClient) authVeNCrypt() error {
+func (c *VNCClient) authVeNCrypt(password string) error {
 	buf := make([]byte, 4)
 	if _, err := io.ReadFull(c.reader, buf[:2]); err != nil {
 		return fmt.Errorf("vnc: read vencrypt version: %w", err)
@@ -353,7 +355,7 @@ func (c *VNCClient) authVeNCrypt() error {
 	logging.Infof("vnc client: VeNCrypt TLS established")
 
 	if chosen == vencryptX509Vnc {
-		return c.authVNC()
+		return c.authVNC(password)
 	}
 	return c.authNone()
 }

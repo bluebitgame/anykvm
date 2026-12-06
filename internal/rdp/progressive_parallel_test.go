@@ -219,7 +219,7 @@ func TestProgressiveParallelLayeredLifecycle(t *testing.T) {
 			}
 			actual := &progressiveEncoder{native: native, required: true, first: true, quantization: 6, refineBits: 2}
 			defer actual.close()
-			want := &progressiveEncoder{first: true, quantization: 6, refineBits: 2}
+			want := referenceProgressiveEncoder(progressiveEncoder{first: true, quantization: 6, refineBits: 2})
 			for _, format := range []progressivePixelFormat{progressiveBGRA, progressiveNV12} {
 				for _, size := range [][2]int{{513, 257}, {129, 131}, {513, 257}} {
 					w, h := size[0], size[1]
@@ -440,20 +440,29 @@ func TestProgressiveParallelWindowFallback(t *testing.T) {
 	first, _ := create()
 	e := &progressiveEncoder{native: newParallelProgressive(first, 6, 4, create), first: true, quantization: 6, refineBits: 2}
 	defer e.close()
-	reference := &progressiveEncoder{first: true, quantization: 6, refineBits: 2}
 	pixels := progressivePixels(4096, 64, "gradient")
 	rects := dirtyProgressiveRects(pixels, nil, 4096, 64)
 	actual, err := e.encodeWindow(pixels, 4096, 64, rects, 13, progressiveBGRA)
-	want, referenceErr := reference.encodeWindow(pixels, 4096, 64, rects, 13, progressiveBGRA)
-	if err != nil || referenceErr != nil || !reflect.DeepEqual(actual, want) || !reflect.DeepEqual(e.coefficients, reference.coefficients) || !reflect.DeepEqual(e.pending, reference.pending) {
-		t.Fatal("failed native FIRST window was not fully recomputed", err, referenceErr)
+	// Native failures must reach the caller; a Go reference codec exists only
+	// in tests and must never silently replace the selected runtime backend.
+	if !errors.Is(err, failure) || actual != nil || !e.first {
+		t.Fatal("failed native FIRST window published output or committed FIRST", err)
 	}
-	if e.native != nil || active.Load() != 0 {
-		t.Fatal("fallback retained native workers")
+	if len(e.pending) != 64 || len(e.stages) != 64 {
+		t.Fatal("fixture did not allocate the full refinement window")
 	}
+	for i := range e.pending {
+		if e.pending[i] || e.stages[i] != 0 {
+			t.Fatal("failed window committed refinement state", i)
+		}
+	}
+	if e.native == nil || active.Load() != 0 || len(codecs) < 2 {
+		t.Fatal("native failure replaced the backend or returned before workers joined")
+	}
+	e.close()
 	for _, c := range codecs {
 		if !c.closed.Load() {
-			t.Fatal("fallback did not close worker")
+			t.Fatal("failed window cleanup did not close worker")
 		}
 	}
 }

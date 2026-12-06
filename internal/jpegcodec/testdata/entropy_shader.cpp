@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <iostream>
 #include <vector>
+#include "binary_stdio.h"
 #define _Static_assert static_assert
 #include "../../gpuconv/jpeg_layout.h"
 #undef _Static_assert
@@ -80,6 +81,7 @@ int testBitWriter() {
 }
 
 int main(int argc,char **argv) {
+    if (!binaryStdio()) return 1;
     if(argc==2&&std::string(argv[1])=="writer")return testBitWriter();
     try {
         for (;;) {

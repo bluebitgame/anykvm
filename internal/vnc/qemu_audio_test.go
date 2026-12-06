@@ -127,7 +127,7 @@ func TestVNCClientAudioNegotiation(t *testing.T) {
 					return nil
 				}()
 			}()
-			c, err := NewVNCClient("vnc://" + ln.Addr().String())
+			c, err := NewVNCClient("vnc://"+ln.Addr().String(), SourceOptions{})
 			if err != nil {
 				t.Fatal(err)
 			}

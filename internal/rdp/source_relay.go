@@ -7,13 +7,36 @@ import (
 
 	"anykvm/internal/capture"
 	"anykvm/internal/framebuf"
+	"anykvm/internal/logging"
 )
 
 type sourceGraphicsCapability struct{ version, flags uint32 }
 
 func (s *sourceSession) sourceGraphicsCapabilities() []sourceGraphicsCapability {
+	if s.webRemoteFX || s.cursor != nil && s.cursor.webRemoteFX {
+		return []sourceGraphicsCapability{{0x80105, 2}}
+	}
+	if s.gameStreamHEVC {
+		// Keep AVC444 disabled: GameStream consumes one standard HEVC picture.
+		flags := uint32(2 | 0x20 | gfxCapsScaledMapDisable | 0x400)
+		if s.gameStream444 {
+			return []sourceGraphicsCapability{{0xb0500, flags | 0x2000}}
+		}
+		return []sourceGraphicsCapability{{0xb0300, flags}, {0xb0200, flags}}
+	}
+	if s.gameStreamAVC && s.graphicsOptions == nil {
+		if s.avcFallback {
+			return []sourceGraphicsCapability{{0x80105, 2}}
+		}
+		// Skip 10.3: the observed Windows peer selects AVC444v2 there.
+		// 10.7 disables scaled mappings; 10.4 retains the same surface geometry.
+		return []sourceGraphicsCapability{{0xa0701, 0x82}, {0xa0400, 2}, {0xa0002, 2}, {0x80105, 0x12}}
+	}
 	if s.graphicsOptions == nil {
-		return []sourceGraphicsCapability{{0x80105, 0x13}}
+		if s.avcUnavailable {
+			return []sourceGraphicsCapability{{0x80105, 2}}
+		}
+		return []sourceGraphicsCapability{{0x80105, 0x12}}
 	}
 	codecs := s.graphicsOptions.Codecs
 	flags := uint32(2) // SMALL_CACHE; no persistent cache is imported.
@@ -94,20 +117,33 @@ func sourceRectFits(p []byte, surface *sourceSurface) bool {
 }
 
 func (s *sourceSession) appendSourceGraphics(p []byte) error {
-	if len(p) > maxMessage-4096-len(s.graphicsPending) {
+	if len(p) > maxMessage-4096-s.graphicsBytes {
 		return fmt.Errorf("upstream RDP graphics frame exceeds the relay size limit")
 	}
-	s.graphicsPending = append(s.graphicsPending, p...)
+	s.graphicsBytes += len(p)
+	if s.transparentGraphics() && s.graphicsOptions.CommandParts {
+		s.graphicsParts = append(s.graphicsParts, p)
+	} else {
+		s.graphicsPending = append(s.graphicsPending, p...)
+	}
 	return nil
 }
 
 func (s *sourceSession) publishSourceGraphics() error {
-	f := &capture.Frame{Format: capture.FormatRDPGFX, RDPStreamID: s.streamID, Data: s.graphicsPending,
+	f := &capture.Frame{Format: capture.FormatRDPGFX, RDPStreamID: s.streamID, Data: s.graphicsPending, RDPGFXParts: s.graphicsParts,
 		Width: s.width, Height: s.height, SourceWidth: s.width, SourceHeight: s.height, CapturedAt: time.Now()}
 	f.Buffer = framebuf.New(f.Data, nil)
+	if s.webRemoteFX {
+		f.Format = capture.FormatWebRemoteFX
+	}
 	s.graphicsPending = nil
+	s.graphicsParts, s.graphicsBytes = nil, 0
 	// Every encoded update and context operation is required by later frames.
 	// Backpressure reaches the upstream before acknowledging END_FRAME.
+	if logging.DebugEnabled() {
+		started := time.Now()
+		defer s.recordGraphicsStage(&s.graphicsStats.publish, &s.graphicsStats.publishMax, started)
+	}
 	select {
 	case s.frames <- f:
 		return nil

@@ -14,14 +14,23 @@ func TestCoreDeviceHybridConfigAndBackend(t *testing.T) {
 		t.Fatal(err)
 	}
 	d, android := newCaptureSession(m)
-	if _, ok := d.(*coredevice.Hybrid); !ok || android != nil {
+	hybrid, ok := d.(*coredevice.Hybrid)
+	if !ok || android != nil {
 		t.Fatal("hybrid not selected")
 	}
 	if _, ok := d.(bridge.HIDSender); !ok {
 		t.Fatal("hybrid missing input")
 	}
-	if p, ok := d.(capture.AudioProvider); !ok || p.AudioDevice() == nil {
-		t.Fatal("hybrid missing USB source audio")
+	p, ok := d.(capture.AudioProvider)
+	if !ok {
+		t.Fatal("hybrid missing audio delegation")
+	}
+	var wantAudio capture.AudioDevice
+	if source, ok := hybrid.Device.(capture.AudioProvider); ok {
+		wantAudio = source.AudioDevice()
+	}
+	if (p.AudioDevice() != nil) != (wantAudio != nil) {
+		t.Fatal("hybrid changed the platform capture backend's audio availability")
 	}
 	for _, bad := range []TargetConfig{
 		{Video: VideoConfig{Source: "camera"}, HID: HIDConfig{Device: "coredevice"}},

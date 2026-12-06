@@ -26,23 +26,23 @@ type Options struct {
 func IsDevice(id string) bool { return strings.HasPrefix(strings.ToLower(id), "ard://") }
 
 func ParseAddress(id string) (string, error) {
-	u, err := url.Parse(id)
-	if err != nil || u == nil || strings.ToLower(u.Scheme) != "ard" || u.Hostname() == "" {
+	sourceURL, err := url.Parse(id)
+	if err != nil || sourceURL == nil || strings.ToLower(sourceURL.Scheme) != "ard" || sourceURL.Hostname() == "" {
 		return "", fmt.Errorf("ard: expected ard://host[:port]")
 	}
 	// Do not include the supplied URI in errors: even malformed URIs can contain secrets.
-	if u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Path != "" {
+	if sourceURL.User != nil || sourceURL.RawQuery != "" || sourceURL.ForceQuery || sourceURL.Fragment != "" || sourceURL.Path != "" {
 		return "", fmt.Errorf("ard: device URI must contain only a host and port; use ard options for credentials")
 	}
-	p := u.Port()
-	if p == "" {
-		p = "5900"
+	port := sourceURL.Port()
+	if port == "" {
+		port = "5900"
 	}
-	n, err := strconv.Atoi(p)
-	if err != nil || n < 1 || n > 65535 {
+	portNumber, err := strconv.Atoi(port)
+	if err != nil || portNumber < 1 || portNumber > 65535 {
 		return "", fmt.Errorf("ard: invalid port")
 	}
-	return net.JoinHostPort(u.Hostname(), p), nil
+	return net.JoinHostPort(sourceURL.Hostname(), port), nil
 }
 
 func (o Options) normalized() Options {

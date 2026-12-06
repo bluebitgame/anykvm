@@ -9,18 +9,18 @@ import (
 
 // PairProfile advertises and waits for a BLE target to bond.
 func PairProfile(pairSpec, mouseMode string) error {
-	slot, devPath, err := ParsePairSpec(pairSpec)
+	slot, devicePath, err := ParsePairSpec(pairSpec)
 	if err != nil {
 		return err
 	}
 
-	d, err := OpenConfigured("ble", devPath, mouseMode, slot)
+	device, err := OpenConfigured("ble", devicePath, mouseMode, slot)
 	if err != nil {
 		return fmt.Errorf("open BLE dongle: %w", err)
 	}
-	defer d.Close()
+	defer device.Close()
 
-	ble, ok := d.BLE()
+	ble, ok := device.BLE()
 	if !ok {
 		return fmt.Errorf("opened device does not support BLE profile management")
 	}
@@ -34,11 +34,11 @@ func PairProfile(pairSpec, mouseMode string) error {
 	logging.Infof("AnyKVM: slot %d is now advertising — pair with \"AnyKVM\" on the target device", slot)
 	logging.Infof("AnyKVM: waiting for bond (USB serial may reconnect after pairing)...")
 
-	var st ProfileStatus
-	d, st, err = WaitBonded(d, devPath, 5*time.Minute)
+	var status ProfileStatus
+	device, status, err = WaitBonded(device, devicePath, 5*time.Minute)
 	if err != nil {
 		return err
 	}
-	logging.Infof("AnyKVM: slot %d paired successfully (mode=%s)", slot, st.MouseMode)
+	logging.Infof("AnyKVM: slot %d paired successfully (mode=%s)", slot, status.MouseMode)
 	return nil
 }

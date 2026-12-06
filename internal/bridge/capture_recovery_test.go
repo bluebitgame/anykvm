@@ -15,6 +15,39 @@ type recoveringCapture struct {
 	openStarted, openRelease chan struct{}
 }
 
+type requestedRecoveryCapture struct{ recoveringCapture }
+
+func (*requestedRecoveryCapture) CanRecoverCapture() bool { return false }
+func (*requestedRecoveryCapture) RecoverCapture(err error) bool {
+	return errors.Is(err, capture.ErrStreamStopped)
+}
+
+func TestCaptureRequestedRecoveryPreservesConsumer(t *testing.T) {
+	dev := &requestedRecoveryCapture{}
+	b := NewBridge([]*MachineSession{{Capture: dev, CapW: 800, CapH: 600, FPS: 25}}, "alt", 30, 0, 0)
+	sink := &nativeResizeSink{frames: make(chan Frame, 8)}
+	b.SetRDP(sink)
+	if err := b.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer b.Stop()
+	b.StartRDPWithSize("planar", 800, 600)
+	select {
+	case <-sink.frames:
+	case <-time.After(4 * time.Second):
+		t.Fatal("requested source recovery did not produce a frame")
+	}
+	b.mu.Lock()
+	active := b.capturing && b.consumers == 1
+	b.mu.Unlock()
+	dev.mu.Lock()
+	opens := dev.opens
+	dev.mu.Unlock()
+	if !active || opens != 2 {
+		t.Fatalf("active=%v opens=%d", active, opens)
+	}
+}
+
 func (*recoveringCapture) CanRecoverCapture() bool             { return true }
 func (d *recoveringCapture) CaptureIdleStatus() (bool, string) { return d.expected, "test idle" }
 func (d *recoveringCapture) OpenWithFormat(w, h, fps int) error {

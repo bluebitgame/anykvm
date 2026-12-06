@@ -21,6 +21,19 @@ The toolbar toggles fullscreen. Ctrl+Alt+Shift+X (Control+Option+Shift+X on macO
 toggles video-only fullscreen. Escape forwarding depends on browser keyboard-lock
 support/permission.
 
+With **Preferences > Auto shortcut mapping** enabled (top-level
+`auto_shortcut_mapping`, default true), Windows/Linux AnyKVM servers recognize
+Apple browser User-Agents and map Command+C/X/V/A/Z/F/W/equals-plus/minus to
+Control shortcuts. Shift is preserved, including Command+Shift+Z. Native
+Control/Option combinations and other Command keys retain their meanings;
+macOS servers do not apply this conversion. Web uses its own per-connection
+mapper, independently of the RDP and GameStream implementations.
+
+Refresh the Web page and reconnect after an upgrade. Disabling the shared
+setting uses the existing restart-required flow. Keyboard forwarding applies
+while the control surface has focus and requires the browser to deliver the
+event; OS/browser-reserved shortcuts remain subject to browser capture.
+
 ## Buffering and diagnostics
 
 For H.264, HEVC and AV1, `web.buffer_frames` accepts 0 (automatic, one frame)

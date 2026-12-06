@@ -2,6 +2,8 @@ package gamestream
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
 	"image"
 	"image/color"
@@ -9,6 +11,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -34,7 +38,7 @@ func TestAppAssetPlatforms(t *testing.T) {
 	platforms := append(append([]string{}, knownPlatforms...), "linux-unknown-distribution", "unknown", "")
 	s := &Server{cfg: Config{MachinePlatforms: platforms[:len(platforms)-1]}}
 	for i := range platforms {
-		s.apps = append(s.apps, app{Title: fmt.Sprintf("machine %d", i), ID: i + 1})
+		s.apps = append(s.apps, app{Title: "Desktop", ID: i + 1})
 	}
 	images := make(map[string][]byte)
 	for i, platform := range platforms {
@@ -48,8 +52,8 @@ func TestAppAssetPlatforms(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if img.Bounds() != image.Rect(0, 0, 628, 888) {
-				t.Fatalf("platform art must preserve Moonlight placeholder dimensions: %v", img.Bounds())
+			if img.Bounds() != image.Rect(0, 0, 600, 800) {
+				t.Fatalf("platform art must avoid Moonlight placeholder dimensions: %v", img.Bounds())
 			}
 			images[platform] = bytes.Clone(res.Body.Bytes())
 		})
@@ -100,6 +104,60 @@ func TestWebTargetCoverIsLandscapeAndCentered(t *testing.T) {
 	}
 }
 
+func TestTargetCoverEmbedsNameWithoutChangingLogo(t *testing.T) {
+	s := &Server{cfg: Config{MachinePlatforms: []string{"windows", "windows", "windows"}}, apps: []app{
+		{Title: "Windows Desktop", ID: 1},
+		{Title: "A very long target name that needs wrapping across several lines without covering the platform logo", ID: 2},
+		{Title: "\u4e2d\u6587\u684c\u9762", ID: 3},
+	}}
+	plain, err := png.Decode(bytes.NewReader(machineBoxArtForPlatform("windows")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var previous []byte
+	for _, app := range s.apps {
+		res := httptest.NewRecorder()
+		s.appAsset(res, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/appasset?appid=%d", app.ID), nil))
+		img, err := png.Decode(bytes.NewReader(res.Body.Bytes()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ink := 0
+		for y := 0; y < coverHeight; y++ {
+			for x := 0; x < coverWidth; x++ {
+				if img.At(x, y) != plain.At(x, y) {
+					if !image.Pt(x, y).In(image.Rect(36, 400, coverWidth-36, coverHeight-48)) {
+						t.Fatalf("title %q changed the logo or escaped its bounds at %d,%d", app.Title, x, y)
+					}
+					ink++
+				}
+			}
+		}
+		if ink == 0 || bytes.Equal(previous, res.Body.Bytes()) {
+			t.Fatalf("missing or incorrectly cached title %q", app.Title)
+		}
+		previous = bytes.Clone(res.Body.Bytes())
+		if output := os.Getenv("ANYKVM_COVER_PREVIEW_DIR"); output != "" {
+			if err := os.MkdirAll(output, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(output, fmt.Sprintf("title-%d.png", app.ID)), res.Body.Bytes(), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
+func TestArtworkVersionRefreshesLegacyAppID(t *testing.T) {
+	s := testServer(t)
+	for _, app := range s.apps {
+		legacy := sha256.Sum256([]byte(app.Title))
+		if app.ID == int(binary.BigEndian.Uint32(legacy[:4])&0x7fffffff) {
+			t.Fatal("new artwork would reuse the iPad's old cached placeholder")
+		}
+	}
+}
+
 func TestAppAssetRequiresPairingAndReturnsPNG(t *testing.T) {
 	s := testServer(t)
 	q := url.Values{"appid": {fmt.Sprint(s.apps[0].ID)}, "AssetType": {"2"}, "AssetIdx": {"0"}}
@@ -123,9 +181,8 @@ func TestAppAssetRequiresPairingAndReturnsPNG(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// These exact dimensions trigger Moonlight desktop's native AppTitle overlay.
-	if img.Bounds().Dx() != 628 || img.Bounds().Dy() != 888 {
-		t.Fatal("box art must use Moonlight placeholder dimensions")
+	if img.Bounds().Dx() != 600 || img.Bounds().Dy() != 800 {
+		t.Fatal("box art must avoid Moonlight placeholder dimensions")
 	}
 	q.Set("appid", "-1")
 	if r := getReply(t, client, secureURL(s), "/appasset", q); r.Code != 404 {
@@ -137,7 +194,7 @@ func TestAppAssetRequiresPairingAndReturnsPNG(t *testing.T) {
 	}
 }
 
-// Keep the native title area clear and preserve bitmap palette colors exactly.
+// Logo-only compositions preserve bitmap palette colors and title space.
 func TestCoverIconRendering(t *testing.T) {
 	for platform := range coverLogos() {
 		t.Run(platform, func(t *testing.T) {
@@ -299,7 +356,7 @@ func TestCoverBlockQuadrants(t *testing.T) {
 }
 
 func TestCoverCacheConcurrent(t *testing.T) {
-	machineBoxArt.Delete("freebsd")
+	machineBoxArt.Delete(machineCoverKey{"freebsd", ""})
 	var wg sync.WaitGroup
 	results := make([][]byte, 16)
 	for i := range results {

@@ -7,8 +7,41 @@ import (
 	"bytes"
 	"os"
 	"os/exec"
+	"strconv"
+	"strings"
 	"testing"
 )
+
+// Supplementary driver capability check. Actual desktop integration is tested
+// through the installed service, not through this synthetic startup picture.
+func TestMediaFoundationDesktopGPUProbe(t *testing.T) {
+	luidText, vendorText := os.Getenv("ANYKVM_TEST_MF_DESKTOP_LUID"), os.Getenv("ANYKVM_TEST_MF_DESKTOP_VENDOR")
+	if luidText == "" || vendorText == "" {
+		t.Skip("set explicit desktop adapter LUID and vendor for the hardware probe")
+	}
+	luid, err := strconv.ParseUint(luidText, 0, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vendor, err := strconv.ParseUint(vendorText, 0, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := Options{Width: 640, Height: 480, FPS: 30, Bitrate: 4000, Codec: "h264",
+		WindowsAdapter: WindowsAdapter{Set: true, LUID: luid, VendorID: uint32(vendor)}}
+	e, err := openMediaFoundation(o, true)
+	if err != nil {
+		t.Fatalf("Media Foundation desktop GPU input unavailable: %v", err)
+	}
+	defer e.Close()
+	if !strings.Contains(e.Name(), "hardware-d3d11") {
+		t.Fatal("probe selected a non-GPU backend", e.Name())
+	}
+	if _, err := e.Encode(make([]byte, o.Width*o.Height*3/2), false); err == nil {
+		t.Fatal("GPU-only Media Foundation accepted CPU pixels")
+	}
+	t.Log("D3D11 hardware MFT accepted a GPU NV12 startup sample:", e.Name())
+}
 
 // The native software path must work without any FFmpeg DLLs. Hardware is a
 // separate opt-in because availability depends on the installed GPU driver.

@@ -17,7 +17,11 @@ func NewH264() (Decoder, error) {
 	if d, err := newSystemVideoDecoder(); err == nil {
 		return d, nil
 	}
-	return avmedia.NewDecoder("h264")
+	d, err := avmedia.NewDecoder("h264")
+	if err != nil {
+		return nil, err
+	}
+	return d, nil
 }
 
 // SplitNALs accepts three-byte and four-byte Annex-B start codes.

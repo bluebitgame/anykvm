@@ -30,7 +30,7 @@ type graphicsLayout struct {
 
 func makeGraphicsLayout(w, h, outputW, outputH int, scaled bool) graphicsLayout {
 	if !scaled {
-		outputW, outputH = w, h
+		return graphicsLayout{w, h, w, h, image.Rect(0, 0, w, h)}
 	}
 	return graphicsLayout{w, h, outputW, outputH, fittedFrameRect(w, h, outputW, outputH, false)}
 }
@@ -63,8 +63,7 @@ func graphicsBlackSurface(id int, rect image.Rectangle) []byte {
 	// Each bar is a one-pixel black surface scaled into its own non-overlapping
 	// output rectangle. No full-sized background bitmap needs to be encoded.
 	return join(graphicsCreateSurface(id, 1, 1),
-		gfxPDU(4, join(u16(id), []byte{0, 0, 0, 255}, u16(1), u16(0), u16(0), u16(1), u16(1))),
-		graphicsMapScaledSurface(id, rect))
+		gfxPDU(4, join(u16(id), []byte{0, 0, 0, 255}, u16(1), u16(0), u16(0), u16(1), u16(1))), graphicsMapScaledSurface(id, rect))
 }
 
 func (g graphicsLayout) bars() []image.Rectangle {
@@ -88,13 +87,20 @@ func (g graphicsLayout) bars() []image.Rectangle {
 
 func (c *client) ensureGraphicsLayout(next graphicsLayout) error {
 	old := c.graphics
-	if old == next {
-		return nil
-	}
+	separate := c.codec == codecAVC420 && c.legacyQSV.Load() && (next.surfaceW%16 != 0 || next.surfaceH%16 != 0)
 	if next.surfaceW < 1 || next.surfaceH < 1 || next.surfaceW > 8192 || next.surfaceH > 8192 || next.outputW < 1 || next.outputH < 1 || next.outputW > 8192 || next.outputH > 8192 {
 		return fmt.Errorf("invalid graphics layout: %+v", next)
 	}
+	if err := c.ensureDesktopSize(next.outputW, next.outputH); err != nil {
+		return err
+	}
+	if old == next && c.avcRender == separate {
+		return nil
+	}
 	var p []byte
+	if c.avcRender {
+		p = append(p, gfxPDU(0xa, u16(avcRenderSurface))...)
+	}
 	// RESET_GRAPHICS retains offscreen surfaces. Delete old IDs explicitly,
 	// including the bars when a new aspect ratio exposes their former pixels.
 	if old.surfaceW != 0 {
@@ -107,6 +113,9 @@ func (c *client) ensureGraphicsLayout(next graphicsLayout) error {
 		p = append(p, graphicsResetOutput(next.outputW, next.outputH)...)
 	}
 	p = append(p, graphicsCreateSurface(1, next.surfaceW, next.surfaceH)...)
+	if separate {
+		p = append(p, graphicsCreateSurface(avcRenderSurface, (next.surfaceW+15)&^15, (next.surfaceH+15)&^15)...)
+	}
 	if next.viewport == image.Rect(0, 0, next.surfaceW, next.surfaceH) {
 		p = append(p, gfxPDU(0xf, join(u16(1), u16(0), u32(0), u32(0)))...)
 	} else {
@@ -122,6 +131,7 @@ func (c *client) ensureGraphicsLayout(next graphicsLayout) error {
 		logging.Infof("rdp: %s: graphics surface=%dx%d output=%dx%d viewport=%v", c.conn.RemoteAddr(), next.surfaceW, next.surfaceH, next.outputW, next.outputH, next.viewport)
 	}
 	c.graphics = next
+	c.avcRender = separate
 	return nil
 }
 

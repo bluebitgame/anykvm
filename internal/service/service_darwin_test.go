@@ -27,7 +27,7 @@ func TestLaunchAgentDefinition(t *testing.T) {
 	if _, err := plist.Unmarshal(data, &got); err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(got.ProgramArguments, []string{cfg.Executable, "-config", cfg.Config}) || got.Label != launchAgentLabel || !got.RunAtLoad || !got.KeepAlive || got.LimitLoadToSessionType != "Aqua" {
+	if !reflect.DeepEqual(got.ProgramArguments, []string{cfg.Executable, "-config", cfg.Config, "-tray=false"}) || got.Label != launchAgentLabel || !got.RunAtLoad || !got.KeepAlive || got.LimitLoadToSessionType != "Aqua" {
 		t.Fatalf("invalid agent: %+v", got)
 	}
 }

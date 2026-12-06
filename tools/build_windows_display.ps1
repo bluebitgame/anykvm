@@ -12,7 +12,7 @@ $msbuild = Get-Command MSBuild.exe -ErrorAction SilentlyContinue
 if (!$msbuild) {
     $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
     if (Test-Path $vswhere) {
-        $found = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -find "MSBuild\**\Bin\MSBuild.exe"
+        $found = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -find "MSBuild\**\Bin\amd64\MSBuild.exe"
         if ($found) { $msbuild = Get-Item ($found | Select-Object -First 1) }
     }
 }

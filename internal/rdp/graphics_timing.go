@@ -107,6 +107,10 @@ func (c *client) acknowledgeFrameAt(frame, queueDepth uint32, now time.Time) err
 		c.suspendAck = false
 		c.graphicsFlow.queueDepth = queueDepth
 	}
+	if c.ackChanged != nil {
+		close(c.ackChanged)
+		c.ackChanged = nil
+	}
 	c.ackMu.Unlock()
 	select {
 	case c.ack <- struct{}{}:

@@ -3,6 +3,7 @@ package coredevice
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"sync"
 	"testing"
@@ -74,19 +75,34 @@ func TestHeldKeysDragAndRelease(t *testing.T) {
 func TestDisplayInvokeCancellationClosesTransport(t *testing.T) {
 	a, b := net.Pipe()
 	defer b.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	// A blocking write must end on cancellation, not leave a worker behind.
-	channel := &xpcChannel{x: &blockedXPC{conn: a}, conn: a, cancel: func() bool { return true }}
-	_, err := channel.invoke(ctx, map[string]interface{}{})
-	if err == nil || ctx.Err() != context.DeadlineExceeded {
-		t.Fatal("blocked exchange escaped deadline", err)
+	wire := &blockedXPC{conn: a, sending: make(chan struct{})}
+	channel := &xpcChannel{x: wire, conn: a}
+	done := make(chan error, 1)
+	go func() {
+		_, err := channel.invoke(ctx, map[string]interface{}{})
+		done <- err
+	}()
+	<-wire.sending
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, net.ErrClosed) && !errors.Is(err, io.ErrClosedPipe) {
+			t.Fatalf("blocked exchange returned %v after cancellation", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancellation did not unblock the exchange")
 	}
 }
 
-type blockedXPC struct{ conn net.Conn }
+type blockedXPC struct {
+	conn    net.Conn
+	sending chan struct{}
+}
 
 func (b *blockedXPC) Send(map[string]interface{}, ...uint32) error {
+	close(b.sending)
 	_, err := b.conn.Write([]byte{1})
 	return err
 }

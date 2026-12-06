@@ -1,6 +1,20 @@
 package capture
 
-import "time"
+import (
+	"anykvm/internal/framerate"
+	"time"
+)
+
+func (d *ffmpegDevice) resetEncodePacing(rate framerate.Rate) {
+	d.encodePacer = framePacer{}
+	d.bypassEncodePacing = d.sourceRateCeiling.Valid() && !nativeCaptureNeedsPacing(d.sourceRateCeiling, rate)
+}
+
+func (d *ffmpegDevice) acceptEncodeCadence(at time.Time, interval time.Duration) {
+	if !d.bypassEncodePacing {
+		d.encodePacer.accepted(at, interval)
+	}
+}
 
 // Pace raw source frames against fixed time slots, rather than restarting a
 // full interval after every encoder submission. Half-slot tolerance chooses

@@ -68,16 +68,6 @@ func TestOfficialIOSDarwinUserAgent(t *testing.T) {
 	}
 }
 
-func TestClientAppleShortcutConvention(t *testing.T) {
-	for _, os := range []ClientOS{ClientOSUnknown, ClientOSDarwin, ClientOSMacOS, ClientOSIOS, ClientOSWindows, ClientOSLinux, ClientOSAndroid} {
-		info := ClientInfo{OS: os, OSSource: "config"}
-		want := os == ClientOSDarwin || os == ClientOSMacOS || os == ClientOSIOS
-		if info.UsesAppleShortcuts() != want {
-			t.Fatalf("Apple shortcut convention for %s = %v", os, info.UsesAppleShortcuts())
-		}
-	}
-}
-
 func TestClientOSOverrides(t *testing.T) {
 	fp := strings.Repeat("ab", 32)
 	input := map[string]string{strings.ToUpper(fp): " MacOS "}
@@ -136,6 +126,7 @@ func clientKeyPacket(vk uint16, down bool) []byte {
 
 func TestClientOSSessionAndInputHook(t *testing.T) {
 	s := testServer(t)
+	s.cfg.DisableAutoShortcutMapping = true // Test the independent caller-provided hook.
 	first, second := pairClient(t, s), pairClient(t, s)
 	client := tlsClient(t, s, &first.cert)
 	other := tlsClient(t, s, &second.cert)

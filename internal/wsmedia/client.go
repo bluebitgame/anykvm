@@ -20,6 +20,7 @@ type wsClient struct {
 	once            sync.Once
 	active          bool            // guarded by Server.mu; capability handshake has started capture.
 	videoRecovery   bool            // guarded by Server.mu; negotiated an inter-frame video codec.
+	remoteFX        bool            // guarded by Server.mu; browser owns incremental RDP surfaces.
 	audioCodecs     map[string]bool // guarded by Server.mu
 	audioFormats    map[string]bool // nil for legacy codec-only capability messages
 	loggedVideoKind byte
@@ -31,7 +32,8 @@ type wsClient struct {
 	jpegReady chan struct{}
 
 	// input state (accessed only from readLoop)
-	pressed              map[uint8]bool    // currently-pressed HID usages
+	pressed              map[uint8]bool // currently-pressed HID usages
+	shortcuts            *browserAppleShortcuts
 	lastButtons          uint8             // last pointer button mask
 	lastX, lastY         int               // last pointer position (framebuffer pixels)
 	positionSet          bool              // the first event must move even at (0, 0)

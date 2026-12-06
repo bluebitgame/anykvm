@@ -5,6 +5,7 @@ package capture
 /*
 #cgo LDFLAGS: -framework Foundation
 #include "mainloop_darwin.h"
+void bk_mainloop_appkit_run(void);
 */
 import "C"
 
@@ -18,6 +19,15 @@ import (
 // thread processes AppKit and display notifications. The caller must pin the
 // main goroutine to that thread during init, before Go's scheduler can move it.
 func RunWithMainLoop(fn func()) {
+	runWithMainLoop(fn, false)
+}
+
+// RunWithAppKitLoop dispatches native menu events for the desktop shell.
+func RunWithAppKitLoop(fn func()) {
+	runWithMainLoop(fn, true)
+}
+
+func runWithMainLoop(fn func(), appkit bool) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	restoreQoS := threadqos.UserInteractive()
@@ -32,6 +42,10 @@ func RunWithMainLoop(fn func()) {
 		defer shutdownDeferredClipboardFiles()
 		fn()
 	}()
-	C.bk_mainloop_run()
+	if appkit {
+		C.bk_mainloop_appkit_run()
+	} else {
+		C.bk_mainloop_run()
+	}
 	<-done
 }

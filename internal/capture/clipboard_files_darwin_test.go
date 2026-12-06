@@ -106,7 +106,20 @@ func TestClipboardTemporaryCleanupRespectsLifetimeLocks(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		fd, err := unix.Open(filepath.Join(directory, ".lock"), unix.O_CREAT|unix.O_RDWR, 0600)
+		lock, err := os.OpenFile(filepath.Join(directory, ".lock"), os.O_CREATE|os.O_RDWR, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		owned, err := openClipboardOwned(directory)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = owned.save(lock); err != nil {
+			t.Fatal(err)
+		}
+		owned.close()
+		fd, err := unix.Dup(int(lock.Fd()))
+		lock.Close()
 		if err != nil {
 			t.Fatal(err)
 		}

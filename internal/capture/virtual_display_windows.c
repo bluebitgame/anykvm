@@ -102,6 +102,17 @@ int bk_win_virtual_available(void) {
     return status == ERROR_SUCCESS;
 }
 
+int bk_win_virtual_stats(bk_win_virtual *d, char *message, size_t capacity) {
+    ANYKVM_DISPLAY_STATS s = {0};
+    DWORD bytes = 0;
+    if (!DeviceIoControl(d->control, ANYKVM_DISPLAY_STATS_QUERY, NULL, 0, &s, sizeof(s), &bytes, NULL) || bytes != sizeof(s) || !s.frequency) return 0;
+    double ms = 1000.0 / s.frequency;
+    snprintf(message, capacity, "render=%016llx vendor=%04x device=%04x software=%u frames=%llu pending=%llu acquire_total_ms=%.3f finish_total_ms=%.3f interval_total_ms=%.3f interval_max_ms=%.3f late_total_ms=%.3f late_max_ms=%.3f",
+        s.render_luid, s.vendor, s.device, s.software, s.frames, s.pending, s.acquire_ticks*ms,
+        s.finish_ticks*ms, s.interval_ticks*ms, s.interval_max*ms, s.late_ticks*ms, s.late_max*ms);
+    return 1;
+}
+
 bk_win_virtual *bk_win_virtual_prepare(char *error, size_t capacity) {
     bk_win_virtual *d = calloc(1, sizeof(*d));
     if (!d) {
@@ -154,6 +165,67 @@ static LONG resolve_source(bk_win_virtual *d) {
     return status;
 }
 
+static int primary_virtual_mode(const display_snapshot *active, bk_win_virtual *d,
+        int width, int height, int fps) {
+    if (active->path_count != 1 || !same_target(&active->paths[0], &d->target)) return 0;
+    const DISPLAYCONFIG_PATH_INFO *path = &active->paths[0];
+    UINT32 index = path->sourceInfo.modeInfoIdx;
+    if (index == DISPLAYCONFIG_PATH_MODE_IDX_INVALID || index >= active->mode_count ||
+            active->modes[index].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) return 0;
+    const DISPLAYCONFIG_SOURCE_MODE *mode = &active->modes[index].sourceMode;
+    return mode->width == (UINT32)width && mode->height == (UINT32)height &&
+        !mode->position.x && !mode->position.y && path->targetInfo.refreshRate.Denominator &&
+        path->targetInfo.refreshRate.Numerator == (UINT64)(UINT32)fps * path->targetInfo.refreshRate.Denominator;
+}
+
+static LONG activate_virtual(bk_win_virtual *d, int width, int height, int fps) {
+    ULONGLONG deadline = GetTickCount64() + 5000, stable_since = 0, next_apply = 0;
+    int stable = 0;
+    d->active = 0;
+    do {
+        display_snapshot active = {0};
+        LONG status = snapshot_query(QDC_ONLY_ACTIVE_PATHS, &active);
+        int correct = status == ERROR_SUCCESS && primary_virtual_mode(&active, d, width, height, fps);
+        snapshot_free(&active);
+        ULONGLONG now = GetTickCount64();
+        if (correct) {
+            if (!stable) {stable_since = now; stable = 1;}
+            // Arrival and restoration can complete asynchronously after
+            // SetDisplayConfig returns. A single matching sample is not a
+            // stable primary-output assignment on rapid reconnect.
+            if (now - stable_since >= 250) {d->active = 1; return ERROR_SUCCESS;}
+        } else {
+            stable = 0;
+            if (now >= next_apply) {
+                status = find_idd(&d->target);
+                if (status != ERROR_SUCCESS) return status;
+                DISPLAYCONFIG_PATH_INFO path = d->target;
+                path.flags = DISPLAYCONFIG_PATH_ACTIVE;
+                DISPLAYCONFIG_MODE_INFO source = {0};
+                source.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
+                source.id = path.sourceInfo.id;
+                source.adapterId = path.sourceInfo.adapterId;
+                source.sourceMode.width = width;
+                source.sourceMode.height = height;
+                source.sourceMode.pixelFormat = DISPLAYCONFIG_PIXELFORMAT_32BPP;
+                path.sourceInfo.modeInfoIdx = 0;
+                path.targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+                path.targetInfo.refreshRate = (DISPLAYCONFIG_RATIONAL){(UINT32)fps, 1};
+                path.targetInfo.rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
+                path.targetInfo.scaling = DISPLAYCONFIG_SCALING_IDENTITY;
+                path.targetInfo.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE;
+                d->changed = 1;
+                status = SetDisplayConfig(1, &path, 1, &source,
+                    SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
+                if (status != ERROR_SUCCESS) return status;
+                next_apply = GetTickCount64() + 100;
+            }
+        }
+        Sleep(25);
+    } while (GetTickCount64() < deadline);
+    return ERROR_RETRY;
+}
+
 int bk_win_virtual_set(bk_win_virtual *d, int width, int height, int fps,
         char *name, size_t name_capacity, int *actual_w, int *actual_h, int *actual_fps,
         char *error, size_t capacity) {
@@ -192,7 +264,7 @@ int bk_win_virtual_set(bk_win_virtual *d, int width, int height, int fps,
         d->mode = mode;
         d->active = 0;
     }
-    if (!d->active) {
+    {
         LONG discovery = ERROR_NOT_FOUND;
         ULONGLONG deadline = GetTickCount64() + 5000;
         do {
@@ -204,30 +276,11 @@ int bk_win_virtual_set(bk_win_virtual *d, int width, int height, int fps,
             snprintf(error, capacity, "AnyKVM monitor publication failed (Win32 %ld)", discovery);
             return 0;
         }
-        DISPLAYCONFIG_PATH_INFO path = d->target;
-        path.flags = DISPLAYCONFIG_PATH_ACTIVE;
-        DISPLAYCONFIG_MODE_INFO source = {0};
-        source.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
-        source.id = path.sourceInfo.id;
-        source.adapterId = path.sourceInfo.adapterId;
-        source.sourceMode.width = width;
-        source.sourceMode.height = height;
-        source.sourceMode.pixelFormat = DISPLAYCONFIG_PIXELFORMAT_32BPP;
-        source.sourceMode.position.x = source.sourceMode.position.y = 0;
-        path.sourceInfo.modeInfoIdx = 0;
-        path.targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
-        path.targetInfo.refreshRate = (DISPLAYCONFIG_RATIONAL){(UINT32)fps, 1};
-        path.targetInfo.rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
-        path.targetInfo.scaling = DISPLAYCONFIG_SCALING_IDENTITY;
-        path.targetInfo.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE;
-        d->changed = 1;
-        LONG status = SetDisplayConfig(1, &path, 1, &source,
-            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
+        LONG status = activate_virtual(d, width, height, fps);
         if (status != ERROR_SUCCESS) {
-            snprintf(error, capacity, "enable virtual output failed (Win32 %ld)", status);
+            snprintf(error, capacity, "stabilize primary virtual output failed (Win32 %ld)", status);
             return 0;
         }
-        d->active = 1;
     }
     // Resolve by target identity on every reopen. A stale GDI name must never
     // capture a physical output after Windows re-enumerates displays.

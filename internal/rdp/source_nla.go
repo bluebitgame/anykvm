@@ -9,9 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"anykvm/internal/tlsconfig"
 )
 
 var errSourceNTLMChallenge = errors.New("receive NTLM challenge")
+var errSourcePublicKeyBinding = errors.New("receive public-key binding after NTLM authentication")
 
 func sourceNTLM(negotiate, challenge []byte, user, domain, password string) ([]byte, *ntlmSecurity, error) {
 	if len(challenge) < 48 || !bytes.Equal(challenge[:8], ntlmSignature) || le.Uint32(challenge[8:]) != 2 {
@@ -231,9 +234,19 @@ func (s *sourceSession) sourceNLA(conn *tls.Conn, password string) error {
 	if err = s.sendTS(tsRequest{NegoTokens: []negoToken{{Token: auth}}, ClientNonce: nonce, PubKeyAuth: security.seal(credSSPBinding(pub, nonce, "Client-To-Server"))}); err != nil {
 		return err
 	}
+	// Some Windows CredSSP peers establish TLS 1.3 but never return the binding.
+	// Bound this compatibility probe only when policy permits a TLS 1.2 retry.
+	if conn.ConnectionState().Version == tls.VersionTLS13 && tlsconfig.MinVersion() <= tls.VersionTLS12 && s.timeout > 0 {
+		deadline := time.Now().Add(min(s.timeout, 3*time.Second))
+		if !s.handshakeDeadline.IsZero() && s.handshakeDeadline.Before(deadline) {
+			deadline = s.handshakeDeadline
+		}
+		_ = conn.SetReadDeadline(deadline)
+	}
 	req, err = readTSRequest(conn)
+	_ = conn.SetReadDeadline(s.handshakeDeadline)
 	if err != nil {
-		return fmt.Errorf("receive public-key binding after NTLM authentication: %w", err)
+		return fmt.Errorf("%w: %w", errSourcePublicKeyBinding, err)
 	}
 	if req.ErrorCode != 0 {
 		return fmt.Errorf("NTLM authentication status 0x%08x: %w", req.ErrorCode, errNLAAuth)

@@ -32,6 +32,14 @@ func ReleaseSharedVirtualDisplay() error {
 
 type nativeIDDDesktop struct{ ptr *C.bk_win_virtual }
 
+func (b *nativeIDDDesktop) stats() string {
+	var message [512]C.char
+	if C.bk_win_virtual_stats(b.ptr, &message[0], C.size_t(len(message))) == 0 {
+		return "unavailable"
+	}
+	return C.GoString(&message[0])
+}
+
 func newNativeIDDDesktop() (iddDesktopBackend, error) {
 	var message [512]C.char
 	ptr := C.bk_win_virtual_prepare(&message[0], C.size_t(len(message)))

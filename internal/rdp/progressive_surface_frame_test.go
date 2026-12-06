@@ -95,7 +95,7 @@ func TestProgressivePlannedSolidBitmapLoop(t *testing.T) {
 		}
 		if kind == 4 {
 			fills++
-			expected := join(u16(1), u32(0xff123456), u16(2), u16(0), u16(0), u16(w), u16(64), u16(0), u16(64), u16(w), u16(h))
+			expected := join(u16(1), u32(0xff123456), u16(1), u16(0), u16(0), u16(w), u16(h))
 			if !bytes.Equal(body, expected) {
 				problem = fmt.Errorf("incorrect color, merged rects or partial edges: %x", body)
 			}
@@ -169,7 +169,7 @@ func TestProgressivePlannedSenderTransitions(t *testing.T) {
 	o = plannedSolid(2)
 	o.Decisions[1].Action = gpuconv.ProgressiveTileCopy
 	submit(o, []gpuconv.SurfaceMove{{SourceX: 0, SourceY: 0, DestinationX: 64, DestinationY: 0, Width: 64, Height: 64}})
-	if !reflect.DeepEqual(kinds, []uint16{0xb, 9, 5, 5, 0xa, 4, 0xc}) || e.hasRefinements() {
+	if !reflect.DeepEqual(kinds, []uint16{0xb, 5, 4, 0xc}) || e.hasRefinements() {
 		t.Fatalf("copy/fill order or stale refinements: %v", kinds)
 	}
 	o = plannedSolid(2)

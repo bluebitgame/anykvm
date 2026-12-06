@@ -14,7 +14,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <stdint.h>
+#include "dxgi_recovery.h"
 #include "native_windows.h"
+#include "wgc_windows.h"
 #define DROP(t, p)                                                                                 \
     do {                                                                                           \
         if (p) {                                                                                   \
@@ -29,6 +32,33 @@
             goto done;                                                                             \
     } while (0)
 #define LIMIT (128u * 1024u * 1024u)
+
+// Avoid creating a WinRT session when the desktop or identity is already
+// known to be unsuitable. This is a preflight, not a promise of WGC support.
+int bk_win_default_desktop(void) {
+    DWORD length = 0;
+    HDESK input = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+    if (!input) return 0;
+    WCHAR input_name[256] = {0}, thread_name[256] = {0};
+    BOOL valid = GetUserObjectInformationW(input, UOI_NAME, input_name, sizeof(input_name), &length) &&
+        GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()), UOI_NAME, thread_name, sizeof(thread_name), &length);
+    CloseDesktop(input);
+    return valid && !_wcsicmp(input_name, L"Default") && !_wcsicmp(thread_name, L"Default");
+}
+int bk_win_wgc_eligible(void) {
+    typedef LONG (WINAPI *version_fn)(OSVERSIONINFOW *);
+    version_fn version = (version_fn)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion");
+    OSVERSIONINFOW os = {0}; os.dwOSVersionInfoSize = sizeof(os);
+    if (!version || version(&os) != 0 || os.dwMajorVersion < 10 || os.dwBuildNumber < 19041) return 0;
+    HANDLE token = NULL;
+    union { TOKEN_USER alignment; BYTE bytes[512]; } user_buffer;
+    DWORD length = 0;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return 0;
+    BOOL valid = GetTokenInformation(token, TokenUser, &user_buffer, sizeof(user_buffer), &length);
+    CloseHandle(token);
+    if (!valid || IsWellKnownSid(user_buffer.alignment.User.Sid, WinLocalSystemSid)) return 0;
+    return bk_win_default_desktop();
+}
 
 // The asynchronous reader keeps capture callbacks independent of Go threads.
 // A bounded audio queue preserves packet order; video retains only the latest sample.
@@ -48,9 +78,23 @@ typedef struct {
 } reader_callback;
 static volatile LONG64 desktop_stream_counter;
 struct bk_win_capture {
+    int use_wgc;
+    bk_wgc *wgc;
+    struct bk_win_capture *cursor_next;
+    int cursor_registered, cursor_separate;
+    int64_t cursor_updated;
     uint64_t stream, sequence;
     LONG collect_damage;
+    HWND copy_window;
+    RECT copy_window_rect;
+    uint64_t copy_window_sequence;
+    struct {
+        uint64_t next, frames, moves, switched, resized, invalid, stationary, clipped, rect_equal, rect_different;
+        int64_t source_age_ticks, max_source_age_ticks;
+    } window_copy_stats;
+    int debug_geometry;
     int audio, screen, width, height, rotation, hide, rate_num, rate_den, kind;
+    int initial_redraw_requested;
     IMFMediaSource *source;
     IMFSourceReader *reader;
     reader_callback *callback;
@@ -67,10 +111,50 @@ struct bk_win_capture {
     DXGI_ADAPTER_DESC1 adapter_desc;
     int64_t last_present;
 };
+// Cursor capture and desktop capture run on different threads in the same
+// desktop worker. Keep per-output state so another monitor cannot hide it.
+static SRWLOCK cursor_lock = SRWLOCK_INIT;
+static bk_win_capture *cursor_outputs;
+static void desktop_cursor_forget(bk_win_capture *c) {
+    AcquireSRWLockExclusive(&cursor_lock);
+    bk_win_capture **entry = &cursor_outputs;
+    while (*entry && *entry != c) entry = &(*entry)->cursor_next;
+    if (*entry) *entry = c->cursor_next;
+    c->cursor_registered = 0;
+    c->cursor_next = NULL;
+    ReleaseSRWLockExclusive(&cursor_lock);
+}
+static void desktop_cursor_update(bk_win_capture *c, const DXGI_OUTDUPL_FRAME_INFO *info) {
+    if (!info->LastMouseUpdateTime.QuadPart) return;
+    AcquireSRWLockExclusive(&cursor_lock);
+    if (!c->cursor_registered) {
+        c->cursor_next = cursor_outputs;
+        cursor_outputs = c;
+        c->cursor_registered = 1;
+    }
+    c->cursor_separate = info->PointerPosition.Visible != 0;
+    c->cursor_updated = info->LastMouseUpdateTime.QuadPart;
+    ReleaseSRWLockExclusive(&cursor_lock);
+}
+int bk_win_cursor_in_desktop(void) {
+    POINT point;
+    if (!GetCursorPos(&point)) return 0;
+    HMONITOR monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONULL);
+    int embedded = 0;
+    int64_t newest = 0;
+    AcquireSRWLockShared(&cursor_lock);
+    for (bk_win_capture *c = cursor_outputs; c; c = c->cursor_next) {
+        if (c->output_desc.Monitor == monitor && c->cursor_updated > newest) {
+            newest = c->cursor_updated;
+            embedded = !c->cursor_separate;
+        }
+    }
+    ReleaseSRWLockShared(&cursor_lock);
+    return embedded;
+}
 struct bk_win_frame {
     bk_win_damage damage;
     bk_win_rect *damage_rects;
-    bk_win_move *damage_moves;
     bk_win_timing timing;
     int width, height, rotation, kind;
     IMFMediaBuffer *borrowed;
@@ -82,6 +166,7 @@ struct bk_win_frame {
     ID3D11Device *device;
     ID3D11DeviceContext *context;
     HANDLE handle;
+    int nt_handle;
 };
 static void error_text(char *out, size_t size, const char *where, HRESULT hr) {
     snprintf(out, size, "%s failed (HRESULT 0x%08lx)", where, (unsigned long)hr);
@@ -650,6 +735,13 @@ static HRESULT desktop_device(bk_win_capture *c, IDXGIAdapter *adapter) {
             &c->device, NULL, &c->context);
     if (SUCCEEDED(hr)) {
         D3D_FEATURE_LEVEL level = ID3D11Device_GetFeatureLevel(c->device);
+        if (c->use_wgc) {
+            ID3D10Multithread *multithread = NULL;
+            hr = ID3D11DeviceContext_QueryInterface(c->context, &IID_ID3D10Multithread, (void **)&multithread);
+            if (FAILED(hr)) return hr;
+            ID3D10Multithread_SetMultithreadProtected(multithread, TRUE);
+            ID3D10Multithread_Release(multithread);
+        }
         fprintf(stderr, "capture: D3D11 feature level %s desktop capture%s\n",
             level >= D3D_FEATURE_LEVEL_11_0 ? "11_0" : "10_1",
             level < D3D_FEATURE_LEVEL_11_0 ? "; legacy D3D11 compatibility" : "");
@@ -680,11 +772,28 @@ static HRESULT open_desktop(bk_win_capture *c, int index, const char *name) {
                 hr = IDXGIOutput_QueryInterface(output, &IID_IDXGIOutput1, (void **)&c->output);
                 if (SUCCEEDED(hr))
                     hr = desktop_device(c, (IDXGIAdapter *)adapter);
-                if (SUCCEEDED(hr))
+                if (SUCCEEDED(hr) && c->use_wgc)
+                    c->wgc = bk_wgc_open(c->device, desc.Monitor, !c->hide, &hr);
+                else if (SUCCEEDED(hr))
                     hr = IDXGIOutput1_DuplicateOutput(c->output, (IUnknown *)c->device,
                                                       &c->duplication);
-                if (SUCCEEDED(hr))
+                if (SUCCEEDED(hr)) {
                     desktop_rate(c);
+                    c->width = desc.DesktopCoordinates.right - desc.DesktopCoordinates.left;
+                    c->height = desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top;
+                    char output_name[128]={0}, monitor_name[256]={0};
+                    DISPLAY_DEVICEW monitor={0}; monitor.cb=sizeof(monitor);
+                    EnumDisplayDevicesW(desc.DeviceName,0,&monitor,0);
+                    WideCharToMultiByte(CP_UTF8,0,desc.DeviceName,-1,output_name,sizeof(output_name),NULL,NULL);
+                    WideCharToMultiByte(CP_UTF8,0,monitor.DeviceString,-1,monitor_name,sizeof(monitor_name),NULL,NULL);
+                    DWORD session=0; ProcessIdToSessionId(GetCurrentProcessId(),&session);
+                    DXGI_OUTDUPL_DESC duplication={0};
+                    if(c->duplication)IDXGIOutputDuplication_GetDesc(c->duplication,&duplication);
+                    fprintf(stderr,"capture: DXGI output pid=%lu session=%lu remote_session=%d requested_index=%d named_output=%d output=%s monitor=%s bounds=%ld,%ld,%ld,%ld rotation=%u system_memory=%d backend=%s\n",
+                        GetCurrentProcessId(),session,GetSystemMetrics(SM_REMOTESESSION),index,name!=NULL,output_name,monitor_name,
+                        desc.DesktopCoordinates.left,desc.DesktopCoordinates.top,desc.DesktopCoordinates.right,desc.DesktopCoordinates.bottom,
+                        (unsigned)desc.Rotation,duplication.DesktopImageInSystemMemory,c->use_wgc?"wgc":"dxgi");
+                }
                 goto done;
             }
             DROP(IDXGIOutput, output);
@@ -708,13 +817,14 @@ int bk_win_adapter(bk_win_capture *c, uint64_t *luid, uint32_t *vendor) {
 
 static bk_win_capture *open_capture(const char *id, int width, int height, double fps,
                                     const char *format, int hide, int audio, int jpeg, char *error,
-                                    size_t capacity, const char *display) {
+                                    size_t capacity, const char *display, int wgc) {
     bk_win_capture *c = calloc(1, sizeof(*c));
     if (!c) {
         error_text(error, capacity, "allocation", E_OUTOFMEMORY);
         return NULL;
     }
     c->audio = audio;
+    c->use_wgc = wgc;
     c->hide = hide;
     c->rate_num = (int)llround(fps);
     c->rate_den = 1;
@@ -734,7 +844,7 @@ static bk_win_capture *open_capture(const char *id, int width, int height, doubl
         CoUninitialize();
     if (FAILED(hr)) {
         error_text(error, capacity,
-                   c->screen ? "DXGI desktop duplication" : "Media Foundation capture", hr);
+                   c->screen ? (wgc ? "Windows Graphics Capture" : "DXGI desktop duplication") : "Media Foundation capture", hr);
         bk_win_close(c);
         return NULL;
     }
@@ -743,15 +853,21 @@ static bk_win_capture *open_capture(const char *id, int width, int height, doubl
 
 bk_win_capture *bk_win_open(const char *id, int width, int height, int fps, int hide, int audio,
                             char *error, size_t capacity) {
-    return open_capture(id, width, height, fps, "", hide, audio, 0, error, capacity, NULL);
+    return open_capture(id, width, height, fps, "", hide, audio, 0, error, capacity, NULL, 0);
 }
 bk_win_capture *bk_win_open_video(const char *id, int width, int height, double fps,
                                   const char *format, int hide, int jpeg, char *error,
                                   size_t capacity) {
-    return open_capture(id, width, height, fps, format, hide, 0, jpeg, error, capacity, NULL);
+    return open_capture(id, width, height, fps, format, hide, 0, jpeg, error, capacity, NULL, 0);
 }
 bk_win_capture *bk_win_open_display(const char *display, double fps, int hide, char *error, size_t capacity) {
-    return open_capture("screen", 0, 0, fps, "", hide, 0, 0, error, capacity, display);
+    return open_capture("screen", 0, 0, fps, "", hide, 0, 0, error, capacity, display, 0);
+}
+bk_win_capture *bk_win_open_wgc(const char *id, double fps, int hide, char *error, size_t capacity) {
+    return open_capture(id, 0, 0, fps, "", hide, 0, 0, error, capacity, NULL, 1);
+}
+bk_win_capture *bk_win_open_wgc_display(const char *display, double fps, int hide, char *error, size_t capacity) {
+    return open_capture("screen", 0, 0, fps, "", hide, 0, 0, error, capacity, display, 1);
 }
 const char *bk_win_input_format(bk_win_capture *c) {
     return c->screen ? "bgra" : c->input_format;
@@ -765,44 +881,98 @@ static int damage_add(bk_win_frame *f, RECT r, UINT width, UINT height) {
     f->damage_rects[f->damage.count++] = (bk_win_rect){r.left,r.top,r.right,r.bottom};
     return 1;
 }
-static void desktop_damage(bk_win_capture *c, bk_win_frame *f, const DXGI_OUTDUPL_FRAME_INFO *info,
-                           UINT width, UINT height) {
-    f->damage.width = width; f->damage.height = height;
-    UINT total = info->TotalMetadataBufferSize, moves = 0, dirties = 0;
-    if (!total || total > 8u*1024*1024) return;
-    uint8_t *metadata = malloc(total);
-    if (!metadata) return;
-    HRESULT hr = IDXGIOutputDuplication_GetFrameMoveRects(c->duplication,total,(DXGI_OUTDUPL_MOVE_RECT *)metadata,&moves);
-    if (FAILED(hr) || moves > total || moves % sizeof(DXGI_OUTDUPL_MOVE_RECT)) goto done;
-    hr = IDXGIOutputDuplication_GetFrameDirtyRects(c->duplication,total-moves,(RECT *)(metadata+moves),&dirties);
-    if (FAILED(hr) || dirties > total-moves || dirties % sizeof(RECT)) goto done;
-    size_t count = 2*(moves/sizeof(DXGI_OUTDUPL_MOVE_RECT)) + dirties/sizeof(RECT);
-    if (!count) goto done;
-    f->damage_rects = malloc(count*sizeof(*f->damage_rects));
-    if (!f->damage_rects) goto done;
-    if (moves) {
-        f->damage_moves = malloc((moves/sizeof(DXGI_OUTDUPL_MOVE_RECT))*sizeof(*f->damage_moves));
-        if (!f->damage_moves) goto done;
+// Window geometry is an advisory source, not presentation-bound move metadata.
+// Acquire can wait or return no image: commit only the sample paired with a
+// successful image acquisition, never a timeout or pointer-only acquisition.
+typedef HANDLE (WINAPI *window_dpi_fn)(HANDLE);
+typedef struct {
+    HWND hwnd; RECT rect, before_rect; int valid, before_valid;
+    window_dpi_fn set_dpi; HANDLE old_dpi;
+} bk_window_copy_sample;
+static bk_window_copy_sample desktop_begin_window_sample(int debug_geometry) {
+    bk_window_copy_sample sample={0};
+    // Establish physical coordinates before the consecutive sampling calls.
+    sample.set_dpi=(window_dpi_fn)GetProcAddress(GetModuleHandleW(L"user32.dll"),"SetThreadDpiAwarenessContext");
+    sample.old_dpi=sample.set_dpi?sample.set_dpi((HANDLE)(intptr_t)-4):NULL;
+    sample.hwnd=GetForegroundWindow();
+    sample.before_valid=debug_geometry&&sample.hwnd&&GetWindowRect(sample.hwnd,&sample.before_rect);
+    return sample;
+}
+static void desktop_finish_window_sample(bk_window_copy_sample *sample) {
+    sample->valid=sample->valid&&IsWindowVisible(sample->hwnd);
+    // Restore on timeout/access loss too; those samples are never committed.
+    if(sample->old_dpi)sample->set_dpi(sample->old_dpi);
+}
+static void desktop_window_copy(bk_win_capture *c,bk_win_frame *f,UINT width,UINT height,
+                                const bk_window_copy_sample *sample) {
+    HWND hwnd=sample->hwnd;RECT current=sample->rect;int valid=sample->valid;
+    if(valid) {
+        f->damage.window_id=(uint64_t)(uintptr_t)hwnd;
+        f->damage.window_rect=(bk_win_rect){
+            current.left-c->output_desc.DesktopCoordinates.left,current.top-c->output_desc.DesktopCoordinates.top,
+            current.right-c->output_desc.DesktopCoordinates.left,current.bottom-c->output_desc.DesktopCoordinates.top};
+        f->damage.window_valid=1;
     }
-    const DXGI_OUTDUPL_MOVE_RECT *move = (const void *)metadata;
-    for (UINT i=0;i<moves/sizeof(*move);i++) {
-        RECT dst=move[i].DestinationRect;
-        if (!damage_add(f,dst,width,height)) goto done;
-        int64_t right=(int64_t)move[i].SourcePoint.x+dst.right-dst.left;
-        int64_t bottom=(int64_t)move[i].SourcePoint.y+dst.bottom-dst.top;
-        if(right>INT_MAX || bottom>INT_MAX || right<INT_MIN || bottom<INT_MIN) goto done;
-        RECT src={move[i].SourcePoint.x,move[i].SourcePoint.y,(LONG)right,(LONG)bottom};
-        if (!damage_add(f,src,width,height)) goto done;
-        f->damage_moves[f->damage.move_count++] = (bk_win_move){
-            {src.left,src.top,src.right,src.bottom}, {dst.left,dst.top,dst.right,dst.bottom}};
+    if (!c->debug_geometry) return;
+    c->window_copy_stats.frames++;
+    int64_t source_age=f->timing.present?f->timing.acquired-f->timing.present:0;
+    c->window_copy_stats.source_age_ticks+=source_age;
+    if(source_age>c->window_copy_stats.max_source_age_ticks)c->window_copy_stats.max_source_age_ticks=source_age;
+    int dx=0,dy=0;
+    int equal=valid&&sample->before_valid&&EqualRect(&current,&sample->before_rect);
+    if(equal)c->window_copy_stats.rect_equal++;else if(sample->before_valid)c->window_copy_stats.rect_different++;
+    if(!valid||c->output_desc.Rotation!=DXGI_MODE_ROTATION_IDENTITY) {
+        c->window_copy_stats.invalid++;
+        c->copy_window=NULL;c->copy_window_sequence=0;
+    } else {
+        RECT old=c->copy_window_rect;
+        int continuous=c->copy_window==hwnd&&c->copy_window_sequence==f->damage.previous&&f->damage.previous!=0;
+        int same_size=(int64_t)old.right-old.left==(int64_t)current.right-current.left&&
+                      (int64_t)old.bottom-old.top==(int64_t)current.bottom-current.top;
+        if(!continuous)c->window_copy_stats.switched++;
+        else if(!same_size)c->window_copy_stats.resized++;
+        else {
+            dx=current.left-old.left;dy=current.top-old.top;
+            if(!dx&&!dy)c->window_copy_stats.stationary++;
+            else c->window_copy_stats.moves++;
+
+        }
+        c->copy_window=hwnd;c->copy_window_rect=current;c->copy_window_sequence=f->damage.sequence;
     }
-    const RECT *dirty=(const void *)(metadata+moves);
-    for (UINT i=0;i<dirties/sizeof(*dirty);i++) if (!damage_add(f,dirty[i],width,height)) goto done;
-    f->damage.moves=f->damage_moves;
-    f->damage.rects=f->damage_rects;
-    f->damage.valid=1;
+    uint64_t now=GetTickCount64();
+    if(now<c->window_copy_stats.next)return;
+    LARGE_INTEGER frequency;QueryPerformanceFrequency(&frequency);
+    double ms=1000.0/frequency.QuadPart;
+    fprintf(stderr,"capture: window Copy geometry pid=%lu stream=%llu sequence=%llu frames=%llu move_rects=%llu stationary=%llu reset=%llu resized=%llu invalid=%llu clipped=%llu backend=%s sample_order=%s comparison=%s trusted_single_sample=%d source_age_ms=%.3f/%.3f(mean/max) rect_equal=%llu rect_different=%llu latest_delta=%d,%d latest_rect=%ld,%ld,%ld,%ld dxgi_moves=disabled source=GetWindowRect\n",
+        GetCurrentProcessId(),(unsigned long long)f->damage.stream,(unsigned long long)f->damage.sequence,
+        (unsigned long long)c->window_copy_stats.frames,(unsigned long long)c->window_copy_stats.moves,
+        (unsigned long long)c->window_copy_stats.stationary,(unsigned long long)c->window_copy_stats.switched,
+        (unsigned long long)c->window_copy_stats.resized,(unsigned long long)c->window_copy_stats.invalid,
+        (unsigned long long)c->window_copy_stats.clipped,
+        c->use_wgc?"wgc":"dxgi",c->use_wgc?"frame_then_foreground_rect":"bracket_acquire_post_first",
+        c->use_wgc?"full-screen":"dirty-regions",c->use_wgc!=0,
+        c->window_copy_stats.source_age_ticks*ms/c->window_copy_stats.frames,c->window_copy_stats.max_source_age_ticks*ms,
+        (unsigned long long)c->window_copy_stats.rect_equal,(unsigned long long)c->window_copy_stats.rect_different,
+        dx,dy,current.left,current.top,current.right,current.bottom);
+    memset(&c->window_copy_stats,0,sizeof(c->window_copy_stats));c->window_copy_stats.next=now+30000;
+}
+static void desktop_damage(bk_win_capture *c,bk_win_frame *f,const DXGI_OUTDUPL_FRAME_INFO *info,
+                           UINT width,UINT height) {
+    f->damage.width=width;f->damage.height=height;
+    UINT total=info->TotalMetadataBufferSize,dirties=0;
+    if(!total||total>8u*1024*1024)return;
+    RECT *metadata=malloc(total);if(!metadata)return;
+    HRESULT hr=IDXGIOutputDuplication_GetFrameDirtyRects(c->duplication,total,metadata,&dirties);
+    // Unrepresented metadata may describe native moves. We do not consume it;
+    // fall back to a full comparison rather than lose changed pixels.
+    if(FAILED(hr)||dirties!=total||dirties%sizeof(RECT))goto done;
+    f->damage_rects=malloc(dirties/sizeof(RECT)*sizeof(*f->damage_rects));
+    if(!f->damage_rects)goto done;
+    for(UINT i=0;i<dirties/sizeof(RECT);i++)if(!damage_add(f,metadata[i],width,height))goto done;
+    f->damage.rects=f->damage_rects;f->damage.updates=f->damage_rects;
+    f->damage.update_count=f->damage.count;f->damage.valid=1;
 done:
-    if (!f->damage.valid) {free(f->damage_rects);f->damage_rects=NULL;f->damage.count=0;free(f->damage_moves);f->damage_moves=NULL;f->damage.move_count=0;}
+    if(!f->damage.valid){free(f->damage_rects);f->damage_rects=NULL;f->damage.count=0;}
     free(metadata);
 }
 
@@ -842,8 +1012,8 @@ bk_win_frame *bk_win_next(bk_win_capture *c, int timeout, char *error, size_t ca
     IDXGIResource *resource = NULL;
     ID3D11Texture2D *texture = NULL;
     IDXGIKeyedMutex *mutex = NULL;
-    DXGI_OUTDUPL_FRAME_INFO info;
-    if (!c->duplication) {
+    DXGI_OUTDUPL_FRAME_INFO info = {0};
+    if (!c->use_wgc && !c->duplication) {
         hr = IDXGIOutput1_DuplicateOutput(c->output, (IUnknown *)c->device, &c->duplication);
         if (FAILED(hr)) {
             error_text(error, capacity, "DXGI duplication recovery", hr);
@@ -851,30 +1021,72 @@ bk_win_frame *bk_win_next(bk_win_capture *c, int timeout, char *error, size_t ca
             return NULL;
         }
     }
+    int window_copy_enabled=InterlockedCompareExchange(&c->collect_damage,0,0);
+    bk_window_copy_sample window_sample={0};
     LARGE_INTEGER clock;
     QueryPerformanceCounter(&clock);
     f->timing.acquire_start = clock.QuadPart;
-    hr = IDXGIOutputDuplication_AcquireNextFrame(c->duplication, timeout, &info, &resource);
+    if(window_copy_enabled&&!c->use_wgc)window_sample=desktop_begin_window_sample(c->debug_geometry);
+    if (c->use_wgc) {
+        bk_wgc_window sample={0};
+        hr = bk_wgc_next(c->wgc, &resource, &info.LastPresentTime.QuadPart,window_copy_enabled?&sample:NULL);
+        window_sample.hwnd=sample.hwnd;window_sample.rect=sample.rect;window_sample.valid=sample.valid;
+        if (hr == S_FALSE) hr = DXGI_ERROR_WAIT_TIMEOUT;
+        if (SUCCEEDED(hr)) info.AccumulatedFrames = 1;
+    } else {
+        hr = IDXGIOutputDuplication_AcquireNextFrame(c->duplication, timeout, &info, &resource);
+    }
+    // Read the same HWND immediately after successful image acquisition, before
+    // clocks, cursor handling, visibility checks or other diagnostic work.
+    if(window_copy_enabled&&!c->use_wgc&&SUCCEEDED(hr)&&(info.LastPresentTime.QuadPart||!c->shared))
+        window_sample.valid=window_sample.hwnd&&GetWindowRect(window_sample.hwnd,&window_sample.rect);
     QueryPerformanceCounter(&clock);
     f->timing.acquired = clock.QuadPart;
+    if(window_copy_enabled)desktop_finish_window_sample(&window_sample);
     if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+        if (!c->use_wgc && !c->shared && !c->initial_redraw_requested) {
+            // An unchanged desktop can leave a fresh duplication waiting for
+            // its first update. Request actual window repaint once per open.
+            c->initial_redraw_requested = 1;
+            BOOL requested = RedrawWindow(GetDesktopWindow(), NULL, NULL,
+                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+            fprintf(stderr, "capture: initial DXGI desktop redraw requested=%d\n", requested);
+        }
         free(f);
         return NULL;
     }
     if (hr == DXGI_ERROR_ACCESS_LOST) {
-        // Reopen through the bridge so display mode and physical refresh rate
-        // are queried together, including when FPS was omitted.
+        desktop_cursor_forget(c);
         DROP(IDXGIOutputDuplication, c->duplication);
-        error_text(error, capacity, "DXGI display mode changed", hr);
+        if (!c->use_wgc) {
+            DXGI_OUTPUT_DESC next;
+            if (SUCCEEDED(IDXGIOutput1_GetDesc(c->output, &next))) {
+                int old_num = c->rate_num, old_den = c->rate_den;
+                desktop_rate(c);
+                if (bk_dxgi_same_output(&c->output_desc, &next, old_num, old_den, c->rate_num, c->rate_den)) {
+                    // Recreate duplication on the next read without rebuilding
+                    // the GPU encoder. Reopening it can itself invalidate DXGI
+                    // on legacy drivers and otherwise creates a recovery loop.
+                    free(f);
+                    return NULL;
+                }
+            }
+        }
+        // Real geometry/rate/output changes still reopen the complete stream.
+        error_text(error, capacity, c->use_wgc ? "WGC display mode changed" : "DXGI display mode changed", hr);
         free(f);
         return NULL;
     }
     if (FAILED(hr)) {
-        error_text(error, capacity, "DXGI AcquireNextFrame", hr);
+        error_text(error, capacity, c->use_wgc ? "WGC next frame" : "DXGI AcquireNextFrame", hr);
+        desktop_cursor_forget(c);
         free(f);
         return NULL;
     }
-    if (!info.LastPresentTime.QuadPart && c->shared) {
+    // Pointer-only frames still carry visibility transitions (including native
+    // window movement); consume them before skipping unchanged desktop pixels.
+    if (!c->use_wgc) desktop_cursor_update(c, &info);
+    if (!c->use_wgc && !info.LastPresentTime.QuadPart && c->shared) {
         IDXGIResource_Release(resource);
         IDXGIOutputDuplication_ReleaseFrame(c->duplication);
         free(f);
@@ -882,6 +1094,7 @@ bk_win_frame *bk_win_next(bk_win_capture *c, int timeout, char *error, size_t ca
     }
     if (!c->stream) c->stream=(uint64_t)InterlockedIncrement64(&desktop_stream_counter);
     f->damage.stream=c->stream;
+    f->damage.dxgi=!c->use_wgc;
     f->damage.previous=c->sequence;
     f->damage.sequence=++c->sequence;
     c->last_present = info.LastPresentTime.QuadPart;
@@ -890,11 +1103,17 @@ bk_win_frame *bk_win_next(bk_win_capture *c, int timeout, char *error, size_t ca
     TRY(IDXGIResource_QueryInterface(resource, &IID_ID3D11Texture2D, (void **)&texture));
     D3D11_TEXTURE2D_DESC desc;
     ID3D11Texture2D_GetDesc(texture, &desc);
-    DXGI_OUTDUPL_DESC dupdesc;
-    IDXGIOutputDuplication_GetDesc(c->duplication, &dupdesc);
-    // Read move/dirty metadata while this duplication frame is still owned.
+    DXGI_OUTDUPL_DESC dupdesc = {0};
+    dupdesc.Rotation = DXGI_MODE_ROTATION_IDENTITY;
+    if (!c->use_wgc) IDXGIOutputDuplication_GetDesc(c->duplication, &dupdesc);
+    // Apply the fixed-HWND, immediate post-acquisition rectangle sample.
     f->damage.width=desc.Width; f->damage.height=desc.Height;
-    if (InterlockedCompareExchange(&c->collect_damage,0,0)) desktop_damage(c,f,&info,desc.Width,desc.Height);
+    if (window_copy_enabled) {
+        desktop_window_copy(c,f,desc.Width,desc.Height,&window_sample);
+        if(!c->use_wgc) {
+            desktop_damage(c,f,&info,desc.Width,desc.Height);
+        }
+    }
     if (c->shared) {
         D3D11_TEXTURE2D_DESC old;
         ID3D11Texture2D_GetDesc(c->shared, &old);
@@ -925,7 +1144,8 @@ bk_win_frame *bk_win_next(bk_win_capture *c, int timeout, char *error, size_t ca
     }
     ID3D11DeviceContext_CopyResource(c->context, (ID3D11Resource *)c->shared,
                                      (ID3D11Resource *)texture);
-    // The client draws the hardware cursor.
+    // Independent cursor capture hides the client pointer when DXGI reports
+    // that the pointer is already composited into these desktop pixels.
     hr = IDXGIKeyedMutex_ReleaseSync(mutex, 0);
     QueryPerformanceCounter(&clock);
     f->timing.copy_submitted = clock.QuadPart;
@@ -951,7 +1171,8 @@ done:
     DROP(IDXGIKeyedMutex, mutex);
     DROP(ID3D11Texture2D, texture);
     DROP(IDXGIResource, resource);
-    IDXGIOutputDuplication_ReleaseFrame(c->duplication);
+    if (c->use_wgc) bk_wgc_release(c->wgc);
+    else IDXGIOutputDuplication_ReleaseFrame(c->duplication);
     if (FAILED(hr)) {
         error_text(error, capacity, "DXGI shared texture", hr);
         bk_win_frame_free(f);
@@ -1161,6 +1382,11 @@ done:
 uintptr_t bk_win_frame_handle(bk_win_frame *f) {
     return (uintptr_t)f->handle;
 }
+int bk_win_frame_nt_handle(bk_win_frame *f) { return f&&f->nt_handle; }
+int bk_win_size(bk_win_capture *c, int *width, int *height) {
+    if (!c || c->width < 2 || c->height < 2) return 0;
+    *width = c->width; *height = c->height; return 1;
+}
 int bk_win_frame_width(bk_win_frame *f) {
     return f->width;
 }
@@ -1172,33 +1398,55 @@ int bk_win_frame_rotation(bk_win_frame *f) {
 }
 // A retained reference to c->shared would still observe the next capture.
 // Copy into a separate shared texture before returning to the capture loop.
-bk_win_frame *bk_win_frame_snapshot(bk_win_frame *f,char *error,size_t capacity) {
+bk_win_frame *bk_win_frame_snapshot(bk_win_frame *f,int nt_handle,char *error,size_t capacity) {
     if (!f||!f->texture||!f->device||!f->context||!f->handle||
         f->width<1||f->height<1||(uint64_t)f->width*f->height>64u*1024*1024/4) {
         snprintf(error,capacity,"invalid GPU capture source"); return NULL;
     }
     bk_win_frame *out=calloc(1,sizeof(*out));
     if (!out) {snprintf(error,capacity,"GPU snapshot allocation failed");return NULL;}
-    HRESULT hr=S_OK;IDXGIKeyedMutex *source_mutex=NULL,*snapshot_mutex=NULL;IDXGIResource *resource=NULL;
+    HRESULT hr=S_OK;IDXGIKeyedMutex *source_mutex=NULL,*snapshot_mutex=NULL;IDXGIResource *resource=NULL;IDXGIResource1 *resource1=NULL;
     int source_locked=0,snapshot_locked=0;
     D3D11_TEXTURE2D_DESC desc;ID3D11Texture2D_GetDesc(f->texture,&desc);
     desc.Usage=D3D11_USAGE_DEFAULT;desc.CPUAccessFlags=0;
-    desc.BindFlags=D3D11_BIND_SHADER_RESOURCE;desc.MiscFlags=D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
-    TRY(ID3D11Device_CreateTexture2D(f->device,&desc,NULL,&out->texture));
-    TRY(ID3D11Texture2D_QueryInterface(out->texture,&IID_IDXGIResource,(void **)&resource));
-    TRY(IDXGIResource_GetSharedHandle(resource,&out->handle));
+    // Preserve video-processor compatibility of the desktop input. Shader-only
+    // snapshots cannot be used as VideoProcessor input on legacy Intel drivers.
+    desc.BindFlags=D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_RENDER_TARGET;
+    hr=E_NOTIMPL;
+    if(nt_handle) {
+        desc.MiscFlags=D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX|D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+        hr=ID3D11Device_CreateTexture2D(f->device,&desc,NULL,&out->texture);
+        if(SUCCEEDED(hr))hr=ID3D11Texture2D_QueryInterface(out->texture,&IID_IDXGIResource1,(void **)&resource1);
+        if(SUCCEEDED(hr))hr=IDXGIResource1_CreateSharedHandle(resource1,NULL,DXGI_SHARED_RESOURCE_READ|DXGI_SHARED_RESOURCE_WRITE,NULL,&out->handle);
+        DROP(IDXGIResource1,resource1);
+        if(SUCCEEDED(hr))out->nt_handle=1;
+    }
+    if(FAILED(hr)) {
+        // Preserve same-session legacy support on older runtimes/drivers.
+        DROP(ID3D11Texture2D,out->texture);
+        desc.MiscFlags=D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+        TRY(ID3D11Device_CreateTexture2D(f->device,&desc,NULL,&out->texture));
+        TRY(ID3D11Texture2D_QueryInterface(out->texture,&IID_IDXGIResource,(void **)&resource));
+        TRY(IDXGIResource_GetSharedHandle(resource,&out->handle));
+    }
     TRY(ID3D11Texture2D_QueryInterface(f->texture,&IID_IDXGIKeyedMutex,(void **)&source_mutex));
     TRY(ID3D11Texture2D_QueryInterface(out->texture,&IID_IDXGIKeyedMutex,(void **)&snapshot_mutex));
     hr=IDXGIKeyedMutex_AcquireSync(source_mutex,0,1000);if(hr!=S_OK){hr=E_FAIL;goto done;}source_locked=1;
     hr=IDXGIKeyedMutex_AcquireSync(snapshot_mutex,0,1000);if(hr!=S_OK){hr=E_FAIL;goto done;}snapshot_locked=1;
     ID3D11DeviceContext_CopyResource(f->context,(ID3D11Resource *)out->texture,(ID3D11Resource *)f->texture);
     out->width=f->width;out->height=f->height;out->rotation=f->rotation;
+    // Stamp the immutable image at copy time; never borrow metadata arrays.
+    out->damage.stream=f->damage.stream;out->damage.sequence=f->damage.sequence;out->damage.previous=f->damage.previous;
+    out->damage.window_id=f->damage.window_id;out->damage.window_rect=f->damage.window_rect;out->damage.window_valid=f->damage.window_valid;
+    out->damage.width=f->damage.width;out->damage.height=f->damage.height;
     out->device=f->device;ID3D11Device_AddRef(out->device);
     out->context=f->context;ID3D11DeviceContext_AddRef(out->context);
 done:
     if(snapshot_locked){HRESULT released=IDXGIKeyedMutex_ReleaseSync(snapshot_mutex,0);if(SUCCEEDED(hr))hr=released;}
     if(source_locked){HRESULT released=IDXGIKeyedMutex_ReleaseSync(source_mutex,0);if(SUCCEEDED(hr))hr=released;}
-    DROP(IDXGIKeyedMutex,source_mutex);DROP(IDXGIKeyedMutex,snapshot_mutex);DROP(IDXGIResource,resource);
+    // Publish the immutable copy to other processes without a CPU readback or wait.
+    if(SUCCEEDED(hr))ID3D11DeviceContext_Flush(f->context);
+    DROP(IDXGIKeyedMutex,source_mutex);DROP(IDXGIKeyedMutex,snapshot_mutex);DROP(IDXGIResource,resource);DROP(IDXGIResource1,resource1);
     if(FAILED(hr)){error_text(error,capacity,"immutable GPU snapshot",hr);bk_win_frame_free(out);return NULL;}
     return out;
 }
@@ -1206,12 +1454,12 @@ done:
 void bk_win_frame_free(bk_win_frame *f) {
     if (!f)
         return;
+    if(f->nt_handle&&f->handle)CloseHandle(f->handle);
     if (f->borrow_lock == 2)
         IMF2DBuffer_Unlock2D(f->borrowed2d);
     if (f->borrow_lock == 1)
         IMFMediaBuffer_Unlock(f->borrowed);
     free(f->damage_rects);
-    free(f->damage_moves);
     DROP(IMF2DBuffer, f->borrowed2d);
     DROP(IMFMediaBuffer, f->borrowed);
     DROP(IMFSample, f->sample);
@@ -1220,11 +1468,14 @@ void bk_win_frame_free(bk_win_frame *f) {
     DROP(ID3D11Device, f->device);
     free(f);
 }
+void bk_win_enable_geometry_stats(bk_win_capture *c) { c->debug_geometry = 1; }
 void bk_win_collect_damage(bk_win_capture *c, int enabled) { if(c) InterlockedExchange(&c->collect_damage, enabled != 0); }
 
 void bk_win_close(bk_win_capture *c) {
     if (!c)
         return;
+    desktop_cursor_forget(c);
+    bk_wgc_close(c->wgc);
     HRESULT com = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     if (c->callback) {
         EnterCriticalSection(&c->callback->lock);
@@ -1365,4 +1616,8 @@ done:
 
 int bk_win_frame_pitch(bk_win_frame *f) {
     return f->stride;
+}
+
+uintptr_t bk_win_notify_event(bk_win_capture *c) {
+    return c && c->wgc ? bk_wgc_notify_event(c->wgc) : 0;
 }

@@ -15,3 +15,10 @@ func nativeCaptureRate(device framerate.Rate, requested int) (framerate.Rate, er
 	}
 	return framerate.Rate{}, fmt.Errorf("native capture device did not report a frame rate; specify FPS in video.mode")
 }
+
+// Compare exact rates once per open. Sources at or below the requested cadence
+// need no wall-clock admission checks; retain pacing if the source is unknown.
+func nativeCaptureNeedsPacing(source, target framerate.Rate) bool {
+	return !source.Valid() || !target.Valid() ||
+		int64(target.Num)*int64(source.Den) < int64(source.Num)*int64(target.Den)
+}

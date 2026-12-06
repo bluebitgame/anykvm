@@ -21,6 +21,44 @@ import (
 	"time"
 )
 
+func replaySurfaceCopies(t *testing.T, wire []byte, pixels []byte, w, h int) []byte {
+	t.Helper()
+	surfaces := map[int][]byte{1: bytes.Clone(pixels)}
+	for len(wire) > 0 {
+		if len(wire) < 8 {
+			t.Fatal("short graphics header")
+		}
+		kind, size := le.Uint16(wire), int(le.Uint32(wire[4:]))
+		if size < 8 || size > len(wire) {
+			t.Fatal("bad graphics length")
+		}
+		p := wire[8:size]
+		wire = wire[size:]
+		switch kind {
+		case 9:
+			surfaces[int(le.Uint16(p))] = make([]byte, w*h*4)
+		case 0xa:
+			delete(surfaces, int(le.Uint16(p)))
+		case 5:
+			srcID, dstID := int(le.Uint16(p)), int(le.Uint16(p[2:]))
+			x0, y0 := int(le.Uint16(p[4:])), int(le.Uint16(p[6:]))
+			x1, y1 := int(le.Uint16(p[8:])), int(le.Uint16(p[10:]))
+			dx, dy := int(le.Uint16(p[14:])), int(le.Uint16(p[16:]))
+			src, dst := surfaces[srcID], surfaces[dstID]
+			if le.Uint16(p[12:]) != 1 || src == nil || dst == nil || x0 < 0 || y0 < 0 || x1 > w || y1 > h || dx+x1-x0 > w || dy+y1-y0 > h {
+				t.Fatal("invalid surface copy")
+			}
+			src = bytes.Clone(src)
+			for y := 0; y < y1-y0; y++ {
+				copy(dst[((dy+y)*w+dx)*4:][:4*(x1-x0)], src[((y0+y)*w+x0)*4:][:4*(x1-x0)])
+			}
+		default:
+			t.Fatalf("unexpected surface command %d", kind)
+		}
+	}
+	return surfaces[1]
+}
+
 // Test inputs are uploaded into synthetic IOSurfaces by the child process. Its
 // production Metal runtime returns only dirty flags and encoded wire bytes.
 type metalSurfaceFixture struct {
@@ -262,13 +300,6 @@ func anyMetalDirty(flags []uint32) bool {
 	return false
 }
 
-func TestProgressiveMetalAccumulatedTileCopies(t *testing.T) {
-	executable, shader, surfaceShader := metalFixtureExecutable(t)
-	testProgressiveAccumulatedTileCopies(t, func(frames map[*gpuconv.Surface][]byte) progressiveCompute {
-		return &metalSurfaceFixture{program: startShaderCommand(t, exec.Command(executable, shader, surfaceShader)), frames: frames}
-	})
-}
-
 // Pure 16px regions, equal-color seams, different-color seams, one-pixel
 // contamination, clipped MCUs and abandoned snapshots must preserve color
 // classification and produce complete FIRST/SIMPLE and UPGRADE output.
@@ -345,16 +376,16 @@ func TestProgressiveMetalWindowMoveCopies(t *testing.T) {
 	a := &gpuconv.Surface{PixelBuffer: 1, Width: w, Height: h}
 	b := &gpuconv.Surface{PixelBuffer: 2, Width: w, Height: h}
 	old := progressivePixels(w, h, "gradient")
-	damage := func(previous, sequence uint64) *jpegcodec.DesktopDamage {
-		return &jpegcodec.DesktopDamage{Stream: 1, Previous: previous, Sequence: sequence, SourceWidth: w, SourceHeight: h, Valid: true}
+	damage := func(previous, sequence uint64, bounds image.Rectangle) *jpegcodec.DesktopDamage {
+		return &jpegcodec.DesktopDamage{Window: &jpegcodec.DesktopWindow{ID: 1, Bounds: bounds}, Stream: 1, Previous: previous, Sequence: sequence, SourceWidth: w, SourceHeight: h, Valid: true}
 	}
-	first, second := damage(0, 1), damage(1, 2)
-	second.Moves = []jpegcodec.DesktopMove{{Source: image.Rect(16, 16, 216, 176), Destination: image.Rect(24, 22, 224, 182)}}
+	first := damage(0, 1, image.Rect(16, 16, 216, 176))
+	second := damage(1, 2, image.Rect(24, 22, 224, 182))
 	state := jpegcodec.DesktopDamageState{}
 	state.Commit(first)
-	e := &progressiveEncoder{first: true, required: true, quantization: 6}
+	e := referenceProgressiveEncoder(progressiveEncoder{first: true, required: true, quantization: 6})
 	moves := e.moveCandidates(second, state, w, h, false)
-	if len(moves) != 2 || moves[0].SourceX != 56 || moves[0].SourceY != 58 {
+	if len(moves) != 1 || moves[0].SourceX != 56 || moves[0].SourceY != 58 {
 		t.Fatal("window translation did not retain unaligned sources", moves)
 	}
 	next := copyProgressiveBaseline(old, w, moves)

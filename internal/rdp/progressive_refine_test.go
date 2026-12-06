@@ -139,7 +139,7 @@ func TestProgressiveLayeredNativeEquivalence(t *testing.T) {
 }
 
 func TestProgressiveRefinementState(t *testing.T) {
-	e := &progressiveEncoder{first: true, quantization: 6}
+	e := referenceProgressiveEncoder(progressiveEncoder{first: true, quantization: 6})
 	defer e.close()
 	if err := e.setRefinement(2); err != nil {
 		t.Fatal(err)
@@ -196,7 +196,7 @@ func (e *failedLayeredCodec) encodePass([]byte, int, int, []bitmapRect, uint32, 
 func TestProgressiveLayeredFailureFallback(t *testing.T) {
 	for _, upgrade := range []bool{false, true} {
 		for _, required := range []bool{false, true} {
-			e := &progressiveEncoder{first: true, quantization: 8}
+			e := referenceProgressiveEncoder(progressiveEncoder{first: true, quantization: 8})
 			defer e.close()
 			if err := e.setRefinement(2); err != nil {
 				t.Fatal(err)
@@ -206,7 +206,6 @@ func TestProgressiveLayeredFailureFallback(t *testing.T) {
 			if _, err := e.encode(pixels, 64, 64, rects, 1); err != nil {
 				t.Fatal(err)
 			}
-			cache := append([]int16(nil), e.coefficients...)
 			broken := &failedLayeredCodec{}
 			e.native = broken
 			e.required = required
@@ -217,26 +216,15 @@ func TestProgressiveLayeredFailureFallback(t *testing.T) {
 			} else {
 				got, err = e.encode(pixels, 64, 64, rects, 2)
 			}
-			if required {
-				if err == nil || broken.closed || !e.pending[0] {
-					t.Fatal("forced native failure lost state")
-				}
-				continue
-			}
-			stage := progressiveFirst50
-			if upgrade {
-				stage = progressiveUpgrade75
-			}
-			want := encodeProgressivePass(pixels, 64, 64, rects, 2, false, 8, progressiveBGRA, stage, upgrade, cache)
-			if err != nil || !bytes.Equal(got, want) || !broken.closed || !e.pending[0] {
-				t.Fatalf("fallback upgrade=%v err=%v", upgrade, err)
+			if err == nil || got != nil || broken.closed || !e.pending[0] {
+				t.Fatalf("native layered failure lost unsent state: required=%t upgrade=%t err=%v", required, upgrade, err)
 			}
 		}
 	}
 }
 
 func TestProgressiveRefinementPriority(t *testing.T) {
-	e := &progressiveEncoder{first: true, quantization: 6, refineBits: 2}
+	e := referenceProgressiveEncoder(progressiveEncoder{first: true, quantization: 6, refineBits: 2})
 	defer e.close()
 	const w, h = 128, 64
 	pixels := progressivePixels(w, h, "gradient")
@@ -260,7 +248,7 @@ func TestProgressiveRefinementPriority(t *testing.T) {
 }
 
 func TestProgressiveRefinementRespectsWindowAndCapturePriority(t *testing.T) {
-	e := &progressiveEncoder{w: 64, h: 64, pending: []bool{true}}
+	e := referenceProgressiveEncoder(progressiveEncoder{w: 64, h: 64, pending: []bool{true}})
 	for _, reason := range []string{"full", "queued", "reset", "closed"} {
 		c := &client{frames: make(chan bridge.Frame, 2), done: make(chan struct{})}
 		switch reason {
@@ -295,7 +283,7 @@ func (e *captureDuringUpgradeCodec) encodePass(pixels []byte, w, h int, rects []
 
 func TestProgressiveRefinementYieldsToNewCapture(t *testing.T) {
 	const w, h = 1024, 64
-	e := &progressiveEncoder{first: true, quantization: 6, refineBits: 2}
+	e := referenceProgressiveEncoder(progressiveEncoder{first: true, quantization: 6, refineBits: 2})
 	defer e.close()
 	pixels := progressivePixels(w, h, "gradient")
 	rects := dirtyProgressiveRects(pixels, nil, w, h)

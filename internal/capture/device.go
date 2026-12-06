@@ -474,6 +474,16 @@ func (s *smartDevice) activeBackend() Device {
 	return s.dev
 }
 
+// Forward only output readiness supplied by the active backend. In particular,
+// an asynchronous encoder must expose its own completion events; forwarding
+// just its input source could delay an encoded result until the next input.
+func (s *smartDevice) CaptureReady() <-chan struct{} {
+	if source, ok := s.activeBackend().(FrameNotifier); ok {
+		return source.CaptureReady()
+	}
+	return nil
+}
+
 func (s *smartDevice) Capture() (*Frame, error) {
 	dev := s.activeBackend()
 	if dev == nil {

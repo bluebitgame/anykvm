@@ -4,17 +4,36 @@ import (
 	"encoding/binary"
 	"errors"
 	"sync"
+	"sync/atomic"
+	"unicode/utf8"
 
 	"anykvm/internal/bridge"
+	"anykvm/internal/hid"
+	"anykvm/internal/logging"
 )
 
 type inputState struct {
 	mu                                 sync.Mutex
 	hid                                bridge.HIDSender
+	pointerPolicy                      bridge.HIDSender
+	pointer                            pointerState
 	active                             bool
+	gamepadMask                        uint16
+	gamepadConnected                   atomic.Bool
+	gamepadFeedbackMask                atomic.Uint32
+	haptics                            bool
+	vibration                          func(hid.GamepadVibration)
 	keys                               [256]bool
-	buttons                            [4]bool
+	shortcuts                          *appleShortcutState
+	buttons                            [6]bool
 	wheel                              int
+	hwheel                             int
+	contacts                           map[uint64]pointerContact
+	contactMouseID                     uint64
+	contactMouseSet                    bool
+	controllerCaps                     [hid.MaxGamepads]atomic.Uint32
+	controllerTypes                    [hid.MaxGamepads]atomic.Uint32
+	controllerActive                   atomic.Uint32
 	geometryMu                         sync.Mutex
 	sourceW, sourceH, outputW, outputH int
 	nativeEncoded                      bool
@@ -24,10 +43,16 @@ func (i *inputState) release() {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	i.active = false
+	i.releaseExtended()
+	i.releaseGamepads()
 	if i.hid != nil {
-		for k, held := range i.keys {
-			if held {
-				_ = i.hid.KeyRelease(uint8(k))
+		if i.shortcuts != nil {
+			i.shortcuts.release(i.hid)
+		} else {
+			for k, held := range i.keys {
+				if held {
+					_ = i.hid.KeyRelease(uint8(k))
+				}
 			}
 		}
 		for b, held := range i.buttons {
@@ -37,7 +62,8 @@ func (i *inputState) release() {
 		}
 	}
 	i.keys = [256]bool{}
-	i.buttons = [4]bool{}
+	i.buttons = [6]bool{}
+	i.pointer = pointerState{}
 }
 func (i *inputState) handle(p []byte) error {
 	if len(p) < 8 || int(binary.BigEndian.Uint32(p)) != len(p)-4 {
@@ -68,6 +94,9 @@ func (i *inputState) handle(p []byte) error {
 			return nil
 		}
 		i.keys[key] = down
+		if i.shortcuts != nil {
+			return i.shortcuts.key(i.hid, &i.keys, key, down)
+		}
 		if down {
 			return i.hid.KeyDown(key)
 		}
@@ -76,7 +105,7 @@ func (i *inputState) handle(p []byte) error {
 		if len(p) != 12 {
 			return errors.New("invalid relative mouse packet")
 		}
-		return i.hid.MouseMoveRel(s16(8), s16(10))
+		return i.relativePointer(s16(8), s16(10))
 	case 5:
 		if len(p) != 18 {
 			return errors.New("invalid absolute mouse packet")
@@ -85,47 +114,81 @@ func (i *inputState) handle(p []byte) error {
 		if w <= 0 || h <= 0 {
 			return errors.New("invalid pointer dimensions")
 		}
-		x, y := float64(s16(8))/float64(w), float64(s16(10))/float64(h)
-		// Remove encoder letterboxing before converting to the HID 0..32767 range.
-		i.geometryMu.Lock()
-		if i.nativeEncoded && i.outputW > 0 && i.outputH > 0 {
-			// Moonlight's pointer region uses the requested stream aspect,
-			// while native passthrough can display a different encoded aspect.
-			x, y = removePointerPadding(x, y, float64(i.outputW)/float64(i.outputH), float64(w)/float64(h))
-		}
-		if i.sourceW > 0 && i.sourceH > 0 && i.outputW > 0 && i.outputH > 0 {
-			src := float64(i.sourceW) / float64(i.sourceH)
-			out := float64(i.outputW) / float64(i.outputH)
-			x, y = removePointerPadding(x, y, src, out)
-		}
-		i.geometryMu.Unlock()
-		return i.hid.MouseMove(int(max(0, min(1, x))*32767), int(max(0, min(1, y))*32767))
+		return i.absolutePointer(s16(8), s16(10), w, h)
 	case 8, 9:
 		if len(p) != 9 {
 			return errors.New("invalid mouse button packet")
 		}
 		// GameStream: left=1, middle=2, right=3. AnyKVM: left=1, right=2, middle=3.
 		b := int(p[8])
-		if b < 1 || b > 3 {
+		if b < 1 || b > 5 {
 			return nil
 		}
-		b = []int{0, 1, 3, 2}[b]
+		b = []int{0, 1, 3, 2, 4, 5}[b]
 		down := kind == 8
 		if i.buttons[b] == down {
 			return nil
 		}
 		i.buttons[b] = down
+		if i.shortcuts != nil {
+			if err := i.shortcuts.nativePointer(i.hid, &i.keys); err != nil {
+				return err
+			}
+		}
 		return i.hid.MouseButton(b, down)
 	case 10:
+		if len(p) == 28 {
+			return i.controller(p, false)
+		}
 		if len(p) != 14 {
 			return errors.New("invalid scroll packet")
 		}
-		i.wheel += s16(8)
-		steps := i.wheel / 120
-		i.wheel %= 120
-		if steps != 0 {
-			return i.hid.MouseWheel(steps)
+		return i.scroll(0, s16(8))
+	case 0x17:
+		if len(p) <= 8 || len(p) > 40 || !utf8.Valid(p[8:]) {
+			return errors.New("invalid UTF-8 text packet")
 		}
+		if sender, ok := i.hid.(hid.TextSender); ok {
+			err := sender.SendText(string(p[8:]))
+			if !errors.Is(err, hid.ErrTextUnsupported) {
+				return err
+			}
+		}
+	case 0x55000001:
+		if len(p) != 10 {
+			return errors.New("invalid horizontal scroll packet")
+		}
+		return i.scroll(s16(8), 0)
+	case 0x55000002, 0x55000003, 0x55000004, 0x55000005, 0x55000006, 0x55000007:
+		return i.extended(hid.ExtendedInput{Kind: uint8(kind - 0x55000001), Data: p[8:]})
+	case 12, 13:
+		if kind == 13 && len(p) == 10 {
+			i.haptics = binary.LittleEndian.Uint16(p[8:]) != 0
+			i.updateGamepadFeedback()
+			logging.Debugf("gamestream: client haptics enabled=%t", i.haptics)
+			return nil
+		}
+		return i.controller(p, true)
+	}
+	return nil
+}
+
+func (i *inputState) scroll(x, y int) error {
+	if i.shortcuts != nil {
+		if err := i.shortcuts.nativePointer(i.hid, &i.keys); err != nil {
+			return err
+		}
+	}
+	if sender, ok := i.hid.(hid.ScrollSender); ok {
+		if err := sender.MouseScroll(x, y); !errors.Is(err, hid.ErrExtendedInputUnsupported) {
+			return err
+		}
+	}
+	i.wheel += y
+	steps := i.wheel / 120
+	i.wheel %= 120
+	if steps != 0 {
+		return i.hid.MouseWheel(steps)
 	}
 	return nil
 }

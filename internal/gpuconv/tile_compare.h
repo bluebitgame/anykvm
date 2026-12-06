@@ -22,6 +22,7 @@ BK_TILE_COMPARE_SHADER(
         // and codec preparation. In-place baselines are read before storing.
         if(force==0&&(changed&1)==0&&BK_COMPARE_DIFFERENT(pixel,BK_COMPARE_PREVIOUS(offset,i)))changed|=1;
         if(BK_COMPARE_SOLID&&BK_COMPARE_DIFFERENT(pixel,color))changed|=2;
+        if(BK_COMPARE_NON_GRAY(pixel))changed|=4;
         BK_COMPARE_STORE(offset,pixel);
         ANYKVM_COMPARE_SAMPLE(state,x,y,pixel);
     }

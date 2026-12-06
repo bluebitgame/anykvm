@@ -40,8 +40,8 @@ func TestGraphicsStartFrameWireTimestamp(t *testing.T) {
 		t.Fatalf("AVC420 START_FRAME=%x", got)
 	}
 	// Background UPGRADE frames must use the same wire clock as capture frames.
-	t.Setenv("ANYKVM_RDP_PROGRESSIVE_BACKEND", "go")
-	e := &progressiveEncoder{first: true, quantization: 6, refineBits: 2}
+	t.Setenv("ANYKVM_RDP_PROGRESSIVE_BACKEND", "native-scalar")
+	e := referenceProgressiveEncoder(progressiveEncoder{first: true, quantization: 6, refineBits: 2})
 	defer e.close()
 	pixels := progressivePixels(64, 64, "gradient")
 	if _, err := e.encode(pixels, 64, 64, []bitmapRect{{0, 0, 64, 64}}, 41); err != nil {
@@ -147,7 +147,7 @@ func TestGraphicsACKFrameIDRollover(t *testing.T) {
 func TestGraphicsRefreshRepaintsIdleSource(t *testing.T) {
 	for _, codec := range []displayCodec{codecClear, codecPlanar, codecProgressive} {
 		t.Run(codec.String(), func(t *testing.T) {
-			t.Setenv("ANYKVM_RDP_PROGRESSIVE_BACKEND", "go")
+			t.Setenv("ANYKVM_RDP_PROGRESSIVE_BACKEND", "native-scalar")
 			frames := make(chan uint32, 4)
 			c := channelTestClient()
 			c.conn, c.codec, c.sent = progressiveFrameConn{finished: frames}, codec, 0

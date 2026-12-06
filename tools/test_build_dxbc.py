@@ -42,7 +42,10 @@ class DXBCPreparationTests(unittest.TestCase):
     def compile(self, command, **kwargs):
         self.commands.append(command)
         self.assertTrue(kwargs["check"])
-        self.assertEqual(command[command.index("/T") + 1], "cs_5_0")
+        job = next(job for job in self.jobs if job[1].name == Path(command[-1]).name)
+        entry = command[command.index("/E") + 1]
+        profile = ("vs_4_0" if entry in ("vertex", "tileVertex") else "ps_4_0") if job[4] in ("bk_rfx_compose", "bk_video_nv12") else "cs_5_0"
+        self.assertEqual(command[command.index("/T") + 1], profile)
         self.assertIn("/O3", command)
         self.assertIn("/Ges", command)
         source = Path(command[-1]).read_bytes()
@@ -89,7 +92,8 @@ class DXBCPreparationTests(unittest.TestCase):
         for label, original, _, entries, prefix in self.real_jobs[1:]:
             source = self.root / "internal/rdp/shaders" / original.name
             source.parent.mkdir(parents=True, exist_ok=True)
-            source.write_bytes(b"void main() {}\r\n" if prefix == "bk_progressive" else b"// ANYKVM_TILE_COMPARE\r\n")
+            source.write_bytes(b"// raster stages\r\n" if prefix in ("bk_rfx_compose", "bk_video_nv12") else
+                               b"void main() {}\r\n" if prefix == "bk_progressive" else b"// ANYKVM_TILE_COMPARE\r\n")
             output = self.root / "internal/gpuconv" / (source.stem + "_dxbc.h")
             self.jobs.append((label, source, output, entries, prefix))
         with patch.object(build_dxbc, "find_fxc", return_value="fxc.exe"), \
@@ -196,6 +200,31 @@ class DXBCPreparationTests(unittest.TestCase):
         self.assertEqual(self.real_jobs[2][3][:6], ("main", "framePlan", "idlePlan", "selectTiles", "exportTiles", "exportPlanarTiles"))
         self.assertIn("float_direct_framePlan", self.real_jobs[2][3])
         self.assertIn("r0q1_mainResident", self.real_jobs[1][3])
+
+
+class IndependentProgressiveFXCTests(unittest.TestCase):
+    def test_independent_writers_compile_without_shared_cache(self):
+        try:
+            compiler = build_dxbc.find_fxc()
+        except ValueError as exc:
+            self.skipTest(str(exc))
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            source = directory / 'progressive.hlsl'
+            source.write_bytes(build_shaders.shader_source(build_shaders.PROGRESSIVE_SOURCE))
+            for entry in ('encodeIndependent', 'encodeIndependentSparse',
+                          'encodeUpgrade', 'encodeUpgradeSparse'):
+                with self.subTest(entry=entry):
+                    assembly = directory / (entry + '.asm')
+                    result = subprocess.run(
+                        [compiler, '/nologo', '/T', 'cs_5_0', '/E', entry,
+                         *build_dxbc.FLAGS, '/Fo', str(directory / (entry + '.dxbc')),
+                         '/Fc', str(assembly), str(source)],
+                        capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    # Independent streams have no cooperative cache preparation.
+                    # Compiling a dead cache branch used to fail FXC with X4575.
+                    self.assertNotIn('dcl_tgsm_', assembly.read_text())
 
 
 if __name__ == "__main__":

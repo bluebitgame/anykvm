@@ -34,15 +34,37 @@ type progressivePlannedStreamResult interface {
 }
 
 type progressivePlannedFrame struct {
-	comparisons                    int
-	commands                       []byte
-	first, solid, copies, upgrades int
-	pending                        uint32
-	copyMismatch, copyIncomplete   int
+	copyReferenceMisses                          int
+	trustedCopies                                int
+	comparison                                   gpuconv.ComparisonStats
+	comparisons                                  int
+	commands                                     []byte
+	first, solid, copies, upgrades               int
+	copyRectangles                               int
+	pending                                      uint32
+	copyMismatch, copyIncomplete                 int
+	copySourceRefinements                        int
+	copyPreviousAttempts, copyPreviousHits       int
+	motionNonSolid, motionUnchanged              int
+	compareMapNS, exportSubmitNS, pixelCopyCalls uint64
+	readbackBytes, readbackNS, completionNS      uint64
+	readbackCopies                               uint64
+	submitNS, planWaitNS                         uint64
+	cpuQueueNS, cpuAnalyzeNS, cpuOutputNS        uint64
+	passNonSolid, passSuccess                    [2]uint32
+	dualPassNonSolid, dualPassSuccess            [2]uint32
+	grayFirst                                    uint32
+	grayEncoded                                  uint32
+	gpuNS                                        [4]uint64
+	gpuSplitNS                                   [2]uint64
+	gpuValid                                     uint32
+	gpuSplitValid                                bool
 }
 
-func (p progressivePlannedFrame) picture() bool { return p.first+p.solid+p.copies != 0 }
-func (p progressivePlannedFrame) empty() bool   { return !p.picture() && p.upgrades == 0 }
+func (p progressivePlannedFrame) picture() bool {
+	return p.first+p.solid+p.copies+p.copyRectangles != 0
+}
+func (p progressivePlannedFrame) empty() bool { return !p.picture() && p.upgrades == 0 }
 
 func (e *progressiveEncoder) surfaceFrameGPU(w, h int) *gpuProgressiveCodec {
 	g := e.asyncGPU()
@@ -87,7 +109,7 @@ func (c *client) submitPlannedInput(e *progressiveEncoder, q *progressiveFlights
 	g := e.asyncGPU()
 	g.frameSubmitted = time.Now()
 	if g.stream != nil {
-		budget, quality := c.plannedRefinementBudget(e, w, h, s == nil && pixels == nil), 50
+		budget, quality := c.plannedRefinementBudget(e, w, h, s == nil && pixels == nil), e.firstQuality()
 		if c.captureRefinementBlocked(0) {
 			budget = 0
 		}
@@ -115,12 +137,21 @@ func (c *client) submitPlannedInput(e *progressiveEncoder, q *progressiveFlights
 		budget = 0
 	}
 	force = force || !g.frameActive
-	quality := gpuconv.ProgressiveQuality50
+	quality := gpuconv.ProgressiveQuality(e.firstQuality())
 	if e.refineBits == 0 {
 		quality = gpuconv.ProgressiveQuality100
 		budget = 0
 	}
 	options := gpuconv.ProgressiveFrameOptions{Quantization: g.quantization, RefinementBudget: budget, FirstQuality: quality}
+	if (s != nil || pixels != nil) && len(damage) > 0 {
+		rotation := 0
+		if s != nil {
+			rotation = s.Rotation
+		}
+		options.DirtyRectangles, options.FilterRectangles = g.damageState.CandidateRectangles(damage[0], w, h, rotation)
+		options.TrustedCopies = trustedTileCopies(g.damageState, damage[0], w, h, rotation, force)
+		moves = gpuconv.MergeSurfaceMoves(moves, options.TrustedCopies)
+	}
 	var result gpuconv.ProgressiveFrameResult
 	var err error
 	if pixels != nil {
@@ -134,6 +165,9 @@ func (c *client) submitPlannedInput(e *progressiveEncoder, q *progressiveFlights
 	}
 	if err != nil {
 		return nil, err
+	}
+	if (s != nil || pixels != nil) && len(damage) > 0 {
+		g.damageState.Commit(damage[0])
 	}
 	g.frameActive = true
 	g.surfaceActive = true
@@ -232,7 +266,7 @@ func (c *client) submitPlannedInput(e *progressiveEncoder, q *progressiveFlights
 // Validate the complete tile plan before publishing it. Copy snapshots precede
 // fills and codec packets, preserving sources across overlaps and cycles.
 func (g *gpuProgressiveCodec) planSurfaceFrame(out gpuconv.ProgressiveFrameOutput, w, h int, moves []gpuconv.SurfaceMove, context bool) (progressivePlannedFrame, bool, error) {
-	p := progressivePlannedFrame{pending: out.Pending}
+	p := progressivePlannedFrame{comparison: out.Comparison, pending: out.Pending}
 	fail := func() (progressivePlannedFrame, bool, error) {
 		return progressivePlannedFrame{}, context, fmt.Errorf("invalid GPU surface frame result")
 	}
@@ -243,12 +277,12 @@ func (g *gpuProgressiveCodec) planSurfaceFrame(out gpuconv.ProgressiveFrameOutpu
 	if len(out.Decisions) != n || len(out.Colors) != n || out.Pending > uint32(n) {
 		return fail()
 	}
-	rect := func(i int) bitmapRect {
-		x, y := i%cols*64, i/cols*64
-		return bitmapRect{x, y, min(64, w-x), min(64, h-y)}
+	work, err := gpuconv.SurfaceCopyTiles(moves, w, h)
+	if err != nil {
+		return fail()
 	}
-	byDestination := make(map[int]gpuconv.SurfaceMove, len(moves))
-	for _, m := range moves {
+	byDestination := make(map[int]gpuconv.SurfaceMove, len(work))
+	for _, m := range work {
 		if m.Width != 64 || m.Height != 64 || m.DestinationX < 0 || m.DestinationY < 0 || m.DestinationX%64 != 0 || m.DestinationY%64 != 0 || m.DestinationX+64 > w || m.DestinationY+64 > h || m.SourceX < 0 || m.SourceY < 0 || m.SourceX+64 > w || m.SourceY+64 > h {
 			return fail()
 		}
@@ -259,8 +293,6 @@ func (g *gpuProgressiveCodec) planSurfaceFrame(out gpuconv.ProgressiveFrameOutpu
 		byDestination[i] = m
 	}
 	var copies []gpuconv.SurfaceMove
-	colors := make([]uint32, 0)
-	fills := make(map[uint32][]bitmapRect)
 	encoded := make([]bool, n)
 	for i, d := range out.Decisions {
 		switch d.Action {
@@ -272,11 +304,6 @@ func (g *gpuProgressiveCodec) planSurfaceFrame(out gpuconv.ProgressiveFrameOutpu
 			if d.Quality != 0 {
 				return fail()
 			}
-			color := out.Colors[i] | 0xff000000
-			if _, ok := fills[color]; !ok {
-				colors = append(colors, color)
-			}
-			fills[color] = append(fills[color], rect(i))
 			p.solid++
 		case gpuconv.ProgressiveTileCopy:
 			m, ok := byDestination[i]
@@ -284,10 +311,13 @@ func (g *gpuProgressiveCodec) planSurfaceFrame(out gpuconv.ProgressiveFrameOutpu
 				return fail()
 			}
 			copies = append(copies, m)
+			if out.Colors[i]&gpuconv.ProgressiveTrustedCopy != 0 {
+				p.trustedCopies++
+			}
 			p.copies++
 		case gpuconv.ProgressiveTileFirst, gpuconv.ProgressiveTileUpgrade:
 			if d.Action == gpuconv.ProgressiveTileFirst {
-				switch out.Colors[i] {
+				switch out.Colors[i] & 0x03000000 {
 				case gpuconv.ProgressiveCopyPixelsDiffer:
 					p.copyMismatch++
 				case gpuconv.ProgressiveCopySourceIncomplete:
@@ -301,14 +331,29 @@ func (g *gpuProgressiveCodec) planSurfaceFrame(out gpuconv.ProgressiveFrameOutpu
 			return fail()
 		}
 	}
-	if len(copies) > 0 {
-		p.commands = graphicsProgressiveCopies(w, h, copies, true)
-		// Local lifetime avoids sharing mutable scratch creation state between the
-		// encoder owner and the sender when the GPU rejects all candidate moves.
-		p.commands = append(p.commands, gfxPDU(0xa, u16(progressiveMoveScratch))...)
+	if len(moves) == 1 {
+		p.commands = graphicsProgressiveCopies(w, h, moves, false)
+		p.copyRectangles = 1
 	}
-	for _, color := range colors {
-		p.commands = append(p.commands, graphicsSolidFill(1, color, fills[color])...)
+	if p.solid != 0 {
+		fills := mergeSolidTiles(w, h, func(i int) (uint32, bool) {
+			return out.Colors[i], out.Decisions[i].Action == gpuconv.ProgressiveTileSolidFill
+		})
+		if len(fills) == 0 {
+			return fail()
+		}
+		for begin := 0; begin < len(fills); {
+			end := begin + 1
+			for end < len(fills) && fills[end].color == fills[begin].color {
+				end++
+			}
+			rects := make([]bitmapRect, end-begin)
+			for i := begin; i < end; i++ {
+				rects[i-begin] = fills[i].rect
+			}
+			p.commands = append(p.commands, graphicsSolidFill(1, fills[begin].color, rects)...)
+			begin = end
+		}
 	}
 	for _, pass := range out.Passes {
 		count := len(pass.Tiles)

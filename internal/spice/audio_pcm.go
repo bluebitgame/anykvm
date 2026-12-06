@@ -24,6 +24,8 @@ const (
 type pcmConverter struct {
 	rate, channels  int
 	epoch, expected uint64
+	outputEpoch     uint64
+	pendingGap      bool
 
 	// Positions use integer ticks: an input frame advances playbackSampleRate
 	// ticks, while an output frame advances rate ticks.
@@ -42,6 +44,7 @@ func (c *pcmConverter) convert(p audioPacket) (*capture.AudioFrame, error) {
 	}
 	if c.rate != p.rate || c.channels != p.channels || c.epoch != p.epoch || c.expected != p.sample {
 		*c = pcmConverter{
+			outputEpoch: c.outputEpoch + 1, pendingGap: c.pendingGap || c.rate != 0,
 			rate: p.rate, channels: p.channels, epoch: p.epoch,
 			baseTimestamp: int64(p.sample) * microsecondsPerSecond / int64(p.rate),
 		}
@@ -86,5 +89,7 @@ func (c *pcmConverter) convert(p audioPacket) (*capture.AudioFrame, error) {
 	if len(out) == 0 {
 		return nil, nil
 	}
-	return &capture.AudioFrame{PCM: out, SampleRate: playbackSampleRate, Channels: 2, Timestamp: timestamp}, nil
+	gap := c.pendingGap
+	c.pendingGap = false
+	return &capture.AudioFrame{PCM: out, SampleRate: playbackSampleRate, Channels: 2, Timestamp: timestamp, Epoch: c.outputEpoch, Discontinuity: gap}, nil
 }

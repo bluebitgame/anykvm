@@ -152,6 +152,8 @@ func (h *webConfigHandler) saveWebConfig(w http.ResponseWriter, candidate Config
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	candidate.restoreRetainedSecrets(h.cfg)
+	// Debug-only settings are file-owned, including saves from the YAML editor.
+	candidate.DebugTrustCopy = h.cfg.DebugTrustCopy
 	if err := validateConfig(candidate); err != nil {
 		http.Error(w, "invalid configuration: "+err.Error(), http.StatusBadRequest)
 		return
@@ -174,10 +176,13 @@ func (h *webConfigHandler) saveWebConfig(w http.ResponseWriter, candidate Config
 	_ = json.NewEncoder(w).Encode(result)
 }
 
-// restartReasons describes changes whose runtime owns listeners, capture
-// devices, or protocol state and therefore cannot be safely rebuilt in place.
+// restartReasons describes process-owned listeners and protocol settings.
+// Target settings are published independently for new connections.
 func restartReasons(previous, next Config) []string {
 	var reasons []string
+	if previous.Name != next.Name {
+		reasons = append(reasons, "Service display name")
+	}
 	if previous.Viewer != next.Viewer {
 		reasons = append(reasons, "Local viewer mode")
 	}
@@ -185,6 +190,8 @@ func restartReasons(previous, next Config) []string {
 		reasons = append(reasons, "Web listener addresses")
 	}
 	previousVNC := previous.VNC
+	previousVNC.AllowedSubnets = next.VNC.AllowedSubnets
+	previousVNC.DefaultTarget = next.VNC.DefaultTarget
 	previousVNC.Codecs = next.VNC.Codecs
 	previousVNC.Bitrate = next.VNC.Bitrate
 	previousVNC.PixelTol, previousVNC.JPEGQuality, previousVNC.ForceCont = next.VNC.PixelTol, next.VNC.JPEGQuality, next.VNC.ForceCont
@@ -192,7 +199,10 @@ func restartReasons(previous, next Config) []string {
 		reasons = append(reasons, "VNC service settings")
 	}
 	previousRDP := previous.RDP
+	previousRDP.AllowedSubnets = next.RDP.AllowedSubnets
+	previousRDP.DefaultTarget = next.RDP.DefaultTarget
 	previousRDP.RLE = next.RDP.RLE
+	previousRDP.ForceUnicodeScancodes = next.RDP.ForceUnicodeScancodes
 	if previous.RDP.Clipboard != next.RDP.Clipboard || previous.RDP.ClipboardOptions != next.RDP.ClipboardOptions {
 		reasons = append(reasons, "RDP clipboard settings")
 	}
@@ -207,7 +217,8 @@ func restartReasons(previous, next Config) []string {
 	if !reflect.DeepEqual(previousRDP, next.RDP) {
 		reasons = append(reasons, "RDP service settings")
 	}
-	if !reflect.DeepEqual(previous.GameStream, next.GameStream) {
+	previousGameStream := previous.GameStream
+	if !reflect.DeepEqual(previousGameStream, next.GameStream) {
 		reasons = append(reasons, "GameStream service settings")
 	}
 	if previous.ForceTLS13 != next.ForceTLS13 {
@@ -217,10 +228,10 @@ func restartReasons(previous, next Config) []string {
 		reasons = append(reasons, "TLS certificate settings")
 	}
 	if previous.HotkeyMod != next.HotkeyMod {
-		reasons = append(reasons, "Target-switch modifier")
+		reasons = append(reasons, "Modifier keys")
 	}
-	if !reflect.DeepEqual(previous.Targets, next.Targets) {
-		reasons = append(reasons, "Target configuration")
+	if previous.AutoShortcutMapping != next.AutoShortcutMapping {
+		reasons = append(reasons, "Automatic shortcut mapping")
 	}
 	return reasons
 }
@@ -277,6 +288,7 @@ func (h *webConfigHandler) handleConfig(w http.ResponseWriter, r *http.Request) 
 }
 
 func webConfigView(cfg Config) Config {
+	cfg.DebugTrustCopy = false
 	cfg.Targets = append([]TargetConfig(nil), cfg.Targets...)
 	cfg.Web.Password = redactedSecret(cfg.Web.Password)
 	cfg.AdminPassword = redactedSecret(cfg.AdminPassword)
@@ -287,6 +299,7 @@ func webConfigView(cfg Config) Config {
 		cfg.Targets[i].RTSP.Password = redactedSecret(cfg.Targets[i].RTSP.Password)
 		cfg.Targets[i].SPICE.Password = redactedSecret(cfg.Targets[i].SPICE.Password)
 		cfg.Targets[i].RDP.Password = redactedSecret(cfg.Targets[i].RDP.Password)
+		cfg.Targets[i].VNC.Password = redactedSecret(cfg.Targets[i].VNC.Password)
 		cfg.Targets[i].Video.Source = redactSourceURL(cfg.Targets[i].Video.Source)
 	}
 	return cfg
@@ -308,6 +321,7 @@ func (cfg *Config) restoreRetainedSecrets(previous Config) {
 	previousRTSPPasswords := make(map[string]string, len(previous.Targets))
 	previousSPICEPasswords := make(map[string]string, len(previous.Targets))
 	previousRDPPasswords := make(map[string]string, len(previous.Targets))
+	previousVNCPasswords := make(map[string]string, len(previous.Targets))
 	previousSources := make(map[string]string, len(previous.Targets))
 	for _, target := range previous.Targets {
 		if target.Name != "" {
@@ -315,6 +329,7 @@ func (cfg *Config) restoreRetainedSecrets(previous Config) {
 			previousRTSPPasswords[target.Name] = target.RTSP.Password
 			previousSPICEPasswords[target.Name] = target.SPICE.Password
 			previousRDPPasswords[target.Name] = target.RDP.Password
+			previousVNCPasswords[target.Name] = target.VNC.Password
 			previousSources[target.Name] = target.Video.Source
 		}
 	}
@@ -324,6 +339,7 @@ func (cfg *Config) restoreRetainedSecrets(previous Config) {
 		cfg.Targets[i].RTSP.Password = restoreSecret(cfg.Targets[i].RTSP.Password, previousRTSPPasswords[name])
 		cfg.Targets[i].SPICE.Password = restoreSecret(cfg.Targets[i].SPICE.Password, previousSPICEPasswords[name])
 		cfg.Targets[i].RDP.Password = restoreSecret(cfg.Targets[i].RDP.Password, previousRDPPasswords[name])
+		cfg.Targets[i].VNC.Password = restoreSecret(cfg.Targets[i].VNC.Password, previousVNCPasswords[name])
 		if previous, ok := previousARDPasswords[cfg.Targets[i].Name]; ok {
 			cfg.Targets[i].ARD.Password = restoreSecret(cfg.Targets[i].ARD.Password, previous)
 		}

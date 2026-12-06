@@ -1,9 +1,11 @@
+#include "binary_stdio.h"
 /* Check the narrow vertical plane before quantization can hide rounding errors. */
 #include "../progressive_native.c"
 #include "../progressive_avx2.c"
 #include "../progressive_avx512.c"
 
 int main(void) {
+    if (!binary_stdio()) return 90;
     char error[256];
     rfx_encoder *e = bk_rfx_open(error,sizeof(error));
     if (!e) return 1;

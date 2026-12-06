@@ -6,9 +6,7 @@ import (
 	"anykvm/internal/jpegcodec"
 	"anykvm/internal/videoenc"
 	"fmt"
-	"regexp"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 )
@@ -24,33 +22,6 @@ func resolveFFmpeg() (string, bool) {
 }
 func ffmpegAvailable() bool { return avmedia.Available() == nil }
 
-// ringBuffer keeps the last max bytes written for diagnostics.
-type ringBuffer struct {
-	mu   sync.Mutex
-	data []byte
-	max  int
-}
-
-func newRingBuffer(max int) *ringBuffer {
-	return &ringBuffer{max: max}
-}
-
-func (r *ringBuffer) Write(p []byte) (int, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.data = append(r.data, p...)
-	if len(r.data) > r.max {
-		r.data = r.data[len(r.data)-r.max:]
-	}
-	return len(p), nil
-}
-
-func (r *ringBuffer) String() string {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return strings.TrimSpace(string(r.data))
-}
-
 // ffmpegDevice captures video through in-process libavdevice/libavcodec.
 // Works on Windows (DirectShow), macOS (AVFoundation), Linux (V4L2).
 type ffmpegDevice struct {
@@ -61,6 +32,7 @@ type ffmpegDevice struct {
 	jpegDecoder            jpegcodec.VideoDecoder
 	encoder                videoenc.Encoder
 	encodeOptions          videoenc.Options
+	qsvOptions             videoenc.QSVOptions
 	outputLog              encodingLog
 	encodedFrames          map[uint64]*Frame
 	nextEncodedID          uint64
@@ -74,6 +46,7 @@ type ffmpegDevice struct {
 	scaledW, scaledH       int
 	variableInputRate      bool // USB mirroring's nominal device rate may differ from sample delivery.
 	inputFPS               framerate.Rate
+	sourceRateCeiling      framerate.Rate // Trusted desktop cadence, refreshed on open; zero leaves other sources unchanged.
 	requestedRate          framerate.Rate
 	videoBitrate           int
 	sourceFrame            uint64
@@ -84,13 +57,14 @@ type ffmpegDevice struct {
 	gpuSurfaceLeases       atomic.Int32
 	quality                int
 	encodePacer            framePacer
-	stderr                 *ringBuffer // captures ffmpeg's stderr for diagnostics
+	bypassEncodePacing     bool
 	mu                     sync.Mutex
 	width                  int
 	height                 int
 	reqFPS                 int // frame rate requested at Open (>0 = explicit; 0 = device default)
 
 	streamOptions    *VideoStreamOptions
+	legacyQSVRDP     bool // Set only by the Windows desktop RDP configurer.
 	sourceW, sourceH int
 	videoCodec       string      // "" / "mjpeg" = MJPEG output; "h264" = Annex-B H.264; "rawvideo" = BGRA pixels
 	videoChroma      string      // H.264 chroma: "" / "420" = 4:2:0; "422" = 4:2:2
@@ -141,77 +115,13 @@ func (d *ffmpegDevice) SetVideoChroma(chroma string) {
 	d.videoChroma = chroma
 }
 
-func (d *ffmpegDevice) h264Mode() bool     { return d.videoCodec == "h264" || d.videoCodec == "hevc" }
-func (d *ffmpegDevice) rawvideoMode() bool { return d.videoCodec == "rawvideo" }
-func (d *ffmpegDevice) hevcMode() bool     { return d.videoCodec == "hevc" }
-func (d *ffmpegDevice) uyvyMode() bool     { return d.videoCodec == "uyvy" }
-
-// CaptureFPS reports the negotiated capture frame rate. If an explicit rate was
-// requested at Open it is returned directly; otherwise the actual rate is parsed
-// from ffmpeg's stream info (captured on stderr). Returns 0 when unknown.
+// CaptureFPS reports the requested rate, or the negotiated in-process rate
+// when no rate was requested. Unknown rates remain zero.
 func (d *ffmpegDevice) CaptureFPS() int {
 	if d.reqFPS > 0 {
 		return d.reqFPS
 	}
-	if d.stderr != nil {
-		return parseFPSFromLog(d.stderr.String())
-	}
-	return 0
-}
-
-var (
-	fpsLogRe  = regexp.MustCompile(`([0-9]+(?:\.[0-9]+)?)\s+fps(?:,|\s|$)`)
-	tbrLogRe  = regexp.MustCompile(`([0-9]+(?:\.[0-9]+)?)\s+tbr(?:,|\s|$)`)
-	sizeLogRe = regexp.MustCompile(`(\d{2,5})x(\d{2,5})`)
-)
-
-// parseFPSFromLog reads the first frame rate, preferring fps over tbr.
-// FFmpeg logs the input stream first. No match returns zero.
-func parseFPSFromLog(log string) int {
-	round := func(m []string) int {
-		if m == nil {
-			return 0
-		}
-		f, err := strconv.ParseFloat(m[1], 64)
-		if err != nil || f <= 0 {
-			return 0
-		}
-		return int(f + 0.5)
-	}
-	if v := round(fpsLogRe.FindStringSubmatch(log)); v > 0 {
-		return v
-	}
-	return round(tbrLogRe.FindStringSubmatch(log))
-}
-
-// parseSizeFromLog returns the last valid WxH pair, normally the output size.
-// Digit bounds exclude addresses such as "0x7f...". No match returns 0, 0.
-func parseSizeFromLog(log string) (w, h int) {
-	matches := sizeLogRe.FindAllStringSubmatch(log, -1)
-	for i := len(matches) - 1; i >= 0; i-- {
-		pw, _ := strconv.Atoi(matches[i][1])
-		ph, _ := strconv.Atoi(matches[i][2])
-		if pw >= 16 && ph >= 16 && pw <= 16384 && ph <= 16384 {
-			return pw, ph
-		}
-	}
-	return 0, 0
-}
-
-// Only accept a complete output video stream line. Input dimensions may be
-// logged much earlier and can differ after aspect-preserving scaling.
-func parseOutputSizeFromLog(log string) (int, int) {
-	output := strings.LastIndex(log, "Output #0,")
-	if output < 0 {
-		return 0, 0
-	}
-	lines := strings.Split(log[output:], "\n")
-	for _, line := range lines[:len(lines)-1] {
-		if strings.Contains(line, "Stream #0:") && strings.Contains(line, "Video:") {
-			return parseSizeFromLog(line)
-		}
-	}
-	return 0, 0
+	return d.inputFPS.Round()
 }
 
 func (d *ffmpegDevice) shouldDecode() bool {
@@ -284,40 +194,6 @@ func (d *ffmpegDevice) openArgs(_ string, args []string, width, height int) erro
 	return nil
 }
 
-// dropArgPair returns args with the first occurrence of flag and its value
-// removed, and whether a removal happened.
-func dropArgPair(args []string, flag string) ([]string, bool) {
-	for i := 0; i+1 < len(args); i++ {
-		if args[i] == flag {
-			out := append(append([]string{}, args[:i]...), args[i+2:]...)
-			return out, true
-		}
-	}
-	return args, false
-}
-
-// readFirstFrame reads the initial frame with a timeout so startup cannot hang.
-
-// lastLines returns up to n trailing non-empty lines of s.
-func lastLines(s string, n int) string {
-	lines := strings.Split(strings.TrimSpace(s), "\n")
-	if len(lines) > n {
-		lines = lines[len(lines)-n:]
-	}
-	return strings.Join(lines, " | ")
-}
-
-// overrideQV replaces the value following "-q:v" in args with qv.
-func overrideQV(args []string, qv string) []string {
-	for i := 0; i+1 < len(args); i++ {
-		if args[i] == "-q:v" {
-			args[i+1] = qv
-			return args
-		}
-	}
-	return args
-}
-
 // framerateArgs returns ["-framerate", "N"] when fps > 0, else nil (let the
 // device use its default frame rate).
 func framerateArgs(fps int) []string {
@@ -362,23 +238,6 @@ func (d *ffmpegDevice) Capture() (*Frame, error) {
 	return d.readFrame()
 }
 
-// readRawvideoFrame reads a single raw BGRA frame from the pipe. Each frame is
-// exactly width*height*4 bytes with no framing or delimiters.
-
-// readUYVYFrame reads a single raw UYVY 4:2:2 frame from the pipe. Each frame is
-// exactly width*height*2 bytes (2 bytes/pixel).
-
-// fillH264 reads from the H.264 pipe and feeds raw bytes to the Annex-B
-// access-unit parser. Returns io.EOF when the stream ends.
-// No idle-flush, no deadline — the push-based parser naturally emits complete
-// AUs when the next frame's start code arrives.
-
-// readH264Frame returns the next complete H.264 access unit from the ffmpeg
-// pipe, blocking until one is available. Caller holds d.mu.
-
-// primeH264 reads from the ffmpeg pipe until the parser has at least one
-// complete access unit buffered, bounded by timeout.
-
 func (d *ffmpegDevice) Close() error {
 	d.closed.Store(true)
 	if d.media != nil {
@@ -402,8 +261,7 @@ func (d *ffmpegDevice) Close() error {
 	return nil
 }
 
-func (d *ffmpegDevice) readFrame() (*Frame, error)         { return d.readMediaFrame() }
-func (d *ffmpegDevice) readRawvideoFrame() (*Frame, error) { return d.readMediaFrame() }
+func (d *ffmpegDevice) readFrame() (*Frame, error) { return d.readMediaFrame() }
 
 func (d *ffmpegDevice) CaptureFrameRate() framerate.Rate {
 	if d.inputFPS.Valid() {

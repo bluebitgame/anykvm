@@ -7,10 +7,14 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io/fs"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -27,6 +31,7 @@ import (
 
 // Config configures the WebSocket media server.
 type Config struct {
+	AllowedSubnets         []string // Optional IPv4/IPv6 CIDRs; empty permits all socket peers.
 	HTTPVideoBufferFrames  int
 	HTTPSVideoBufferFrames int
 	HTTPAddr               string // HTTP listen address, e.g. ":8080" (empty=disable HTTP)
@@ -36,7 +41,9 @@ type Config struct {
 	Password               string // optional shared password, authenticated with HTTP Basic
 	AdminPassword          string // protects AdminHandler with HTTP Basic user "admin"
 	AdminHandler           http.Handler
+	PairingHandler         http.Handler // requires a configured administrator password
 	Targets                []Target
+	CurrentTarget          func() int // Reports the bridge's current zero-based target index.
 	// TargetCover renders the shared GameStream cover for a target platform.
 	TargetCover      func(platform string) []byte
 	SettingsEnabled  bool
@@ -53,7 +60,8 @@ type Config struct {
 	OnClientConnected    func()
 	OnClientDisconnected func()
 	// HID receives keyboard/mouse events from the browser (may be nil).
-	HID HIDSender
+	HID                        HIDSender
+	DisableAutoShortcutMapping bool // Shared application policy; mappings remain Web-specific.
 	// MouseMode reports the active target mode at connection setup.
 	MouseMode func() string
 	// OnVideoH264Changed reports whether the active browser can decode H.264,
@@ -67,6 +75,7 @@ type Config struct {
 	EnableAV1                bool // explicit opt-in; browser support alone must not enable AV1
 	OnVideoAV1Changed        func(bool)
 	OnVideoCodecsChanged     func(h264, hevc, av1 bool)
+	OnWebVideoCodecsChanged  func(h264, hevc, av1, remotefx bool)
 	OnVideoKeyframeRequested func()
 	BrowserMedia             capture.BrowserMediaSource
 }
@@ -92,25 +101,29 @@ type HIDSender interface {
 var vncBtnToHID = [3]int{1, 3, 2}
 
 type metadata struct {
-	MouseMode         string `json:"mouseMode,omitempty"`         // connection setting; later metadata may omit it
-	VideoBufferFrames int    `json:"videoBufferFrames,omitempty"` // sent at connection setup; later metadata preserves it
-	BufferH264        bool   `json:"bufferH264"`                  // opt-in source PTS pacing for native AirPlay
-	Width             int    `json:"w"`
-	Height            int    `json:"h"`
-	Rotation          int    `json:"rotation"` // clockwise; w/h still describe the encoded buffer
-	SampleRate        int    `json:"sampleRate"`
-	Channels          int    `json:"channels"`
-	AudioAvailable    bool   `json:"audioAvailable"`
-	Name              string `json:"name"`
+	AutoShortcutMapping *bool  `json:"autoShortcutMapping,omitempty"` // Selected per connection from policy, UA and server OS.
+	MouseMode           string `json:"mouseMode,omitempty"`           // connection setting; later metadata may omit it
+	VideoBufferFrames   int    `json:"videoBufferFrames,omitempty"`   // sent at connection setup; later metadata preserves it
+	BufferH264          bool   `json:"bufferH264"`                    // opt-in source PTS pacing for native AirPlay
+	Width               int    `json:"w"`
+	Height              int    `json:"h"`
+	Rotation            int    `json:"rotation"` // clockwise; w/h still describe the encoded buffer
+	SampleRate          int    `json:"sampleRate"`
+	Channels            int    `json:"channels"`
+	AudioAvailable      bool   `json:"audioAvailable"`
+	Name                string `json:"name"`
 }
 
 // Server streams JPEG/H.264/HEVC/AV1 video and PCM or negotiated AAC audio over WebSocket.
 // Participates in single-client arbitration (ClaimWS) like VNC/RDP.
 type Server struct {
-	cfg      Config
-	upgrader websocket.Upgrader
-	httpSrv  *http.Server
-	httpsSrv *http.Server
+	networkMu      sync.RWMutex
+	allowedSubnets []netip.Prefix
+	networkError   error
+	cfg            Config
+	upgrader       websocket.Upgrader
+	httpSrv        *http.Server
+	httpsSrv       *http.Server
 
 	accessMu                          sync.RWMutex
 	viewerUser                        string
@@ -134,7 +147,7 @@ func NewServer(cfg Config) *Server {
 	if cfg.Name == "" {
 		cfg.Name = "AnyKVM"
 	}
-	return &Server{
+	s := &Server{
 		cfg:                    cfg,
 		viewerUser:             cfg.User,
 		viewerPass:             cfg.Password,
@@ -156,6 +169,8 @@ func NewServer(cfg Config) *Server {
 			WriteBufferSize: 4 * 1024,
 		},
 	}
+	s.allowedSubnets, s.networkError = ParseAllowedSubnets(cfg.AllowedSubnets)
+	return s
 }
 
 // UpdateAccess changes Web and settings authentication without restarting the
@@ -184,8 +199,8 @@ func (s *Server) UpdateVideoCodecs(h264, hevc, av1 bool) {
 	s.codecsMu.Unlock()
 }
 
-// UpdateTargets replaces the Web landing-page targets. Connected viewers are
-// left to the bridge, which disconnects them before rebuilding target devices.
+// UpdateTargets replaces landing-page metadata without changing connected
+// viewers. The bridge uses the published Target snapshot on their next claim.
 func (s *Server) UpdateTargets(targets []Target) {
 	s.targetsMu.Lock()
 	s.targets = append(s.targets[:0], targets...)
@@ -208,6 +223,12 @@ func (s *Server) access() (user, password, adminPassword string) {
 // source. When enabled, /settings/ is served by AdminHandler and protected by
 // AdminPassword independently from the viewer's Password.
 func (s *Server) Handler() (http.Handler, error) {
+	s.networkMu.RLock()
+	err := s.networkError
+	s.networkMu.RUnlock()
+	if err != nil {
+		return nil, err
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws", s.handleWS)
 	mux.HandleFunc("/api/targets", s.handleTargets)
@@ -225,20 +246,37 @@ func (s *Server) Handler() (http.Handler, error) {
 	if err != nil {
 		return nil, err
 	}
-	mux.Handle("/", http.FileServer(http.FS(sub)))
+	assets := http.FileServer(http.FS(sub))
+	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" || r.URL.Path == "/index.html" {
+			s.serveViewerPage(w, r)
+			return
+		}
+		assets.ServeHTTP(w, r)
+	}))
 	root := http.NewServeMux()
+	if s.cfg.PairingHandler != nil {
+		root.Handle("/settings/gamestream/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _, password := s.access()
+			if password == "" {
+				http.Error(w, "Configure an administrator password in settings first", http.StatusForbidden)
+				return
+			}
+			s.adminAuth(s.cfg.PairingHandler).ServeHTTP(w, r)
+		}))
+	}
 	if s.cfg.AdminHandler != nil {
 		admin := http.StripPrefix("/settings", s.cfg.AdminHandler)
 		root.Handle("/settings/", s.adminAuth(admin))
 	}
 	root.Handle("/", s.viewerAuth(mux))
-	return root, nil
+	return s.networkAccess(root), nil
 }
 
 func (s *Server) viewerAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		user, password, _ := s.access()
-		authenticateRequest(w, r, user, password, "AnyKVM", next)
+		authenticateRequest(w, r, user, password, s.cfg.Name, next)
 	})
 }
 
@@ -253,7 +291,7 @@ func (s *Server) adminAuth(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		authenticateRequest(w, r, "admin", password, "AnyKVM settings", next)
+		authenticateRequest(w, r, "admin", password, s.cfg.Name+" settings", next)
 	})
 }
 
@@ -292,7 +330,7 @@ func authenticateRequest(w http.ResponseWriter, r *http.Request, expectedUser, e
 	}
 	user, password, ok := r.BasicAuth()
 	if !ok || (expectedUser != "" && subtle.ConstantTimeCompare([]byte(user), []byte(expectedUser)) != 1) || subtle.ConstantTimeCompare([]byte(password), []byte(expectedPassword)) != 1 {
-		w.Header().Set("WWW-Authenticate", `Basic realm="`+realm+`"`)
+		w.Header().Set("WWW-Authenticate", "Basic realm="+strconv.Quote(realm))
 		http.Error(w, "Authentication required", http.StatusUnauthorized)
 		return
 	}
@@ -317,7 +355,7 @@ func (s *Server) Start() error {
 		if s.cfg.TLSCertFile != "" {
 			cert, err = tls.LoadX509KeyPair(s.cfg.TLSCertFile, s.cfg.TLSKeyFile)
 		} else {
-			cert, err = selfSignedCert()
+			cert, err = tlsconfig.EphemeralCertificate()
 		}
 		if err != nil {
 			return fmt.Errorf("wsmedia: TLS certificate: %w", err)
@@ -366,6 +404,14 @@ func (s *Server) Start() error {
 }
 
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
+	// Serialize registration with revocation so an in-flight upgrade cannot
+	// outlive a policy change that excludes its socket peer.
+	s.networkMu.RLock()
+	defer s.networkMu.RUnlock()
+	if s.networkError != nil || !subnetAllows(s.allowedSubnets, r.RemoteAddr) {
+		http.Error(w, "Web access denied for this network", http.StatusForbidden)
+		return
+	}
 	target, err := s.selectedTarget(r)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusNotFound)
@@ -383,6 +429,9 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		jpegReady: make(chan struct{}, 1),
 		done:      make(chan struct{}),
 	}
+	if useBrowserAppleShortcuts(r.UserAgent(), !s.cfg.DisableAutoShortcutMapping, runtime.GOOS) {
+		c.shortcuts = &browserAppleShortcuts{}
+	}
 	if s.cfg.OnTargetSelected != nil {
 		if err := s.cfg.OnTargetSelected(target); err != nil {
 			logging.Infof("wsmedia: target selection failed: %v", err)
@@ -398,6 +447,8 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Unlock()
 	meta.VideoBufferFrames = max(1, min(8, videoBufferFrames))
+	mapping := c.shortcuts != nil
+	meta.AutoShortcutMapping = &mapping
 	meta.MouseMode = "absolute"
 	if s.cfg.MouseMode != nil && s.cfg.MouseMode() == "relative" {
 		meta.MouseMode = "relative"
@@ -419,7 +470,14 @@ func (s *Server) selectedTarget(r *http.Request) (int, error) {
 	}
 	name := r.URL.Query().Get("target")
 	if name == "" {
-		return 0, nil // retain compatibility with direct /ws clients
+		index := 0
+		if s.cfg.CurrentTarget != nil {
+			index = s.cfg.CurrentTarget()
+		}
+		if index < 0 || index >= len(targets) {
+			return 0, fmt.Errorf("invalid current target index %d", index)
+		}
+		return index, nil
 	}
 	for i, target := range targets {
 		if target.Name == name {
@@ -499,18 +557,31 @@ func (s *Server) handleTargetPage(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, target := range s.webTargets() {
 		if target.Name == name {
-			data, err := fs.ReadFile(webFS, "web/index.html")
-			if err != nil {
-				http.Error(w, "load web page: "+err.Error(), http.StatusInternalServerError)
-				return
-			}
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			w.Header().Set("Cache-Control", "no-store")
-			_, _ = w.Write(data)
+			s.serveViewerPage(w, r)
 			return
 		}
 	}
 	http.NotFound(w, r)
+}
+
+func (s *Server) serveViewerPage(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	data, err := fs.ReadFile(webFS, "web/index.html")
+	if err != nil {
+		http.Error(w, "load web page: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	page := strings.ReplaceAll(string(data), "AnyKVM", html.EscapeString(s.cfg.Name))
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Length", strconv.Itoa(len(page)))
+	if r.Method != http.MethodHead {
+		_, _ = w.Write([]byte(page))
+	}
 }
 
 func targetNameFromEscapedPath(r *http.Request, prefix, suffix string) (string, bool) {
@@ -536,7 +607,7 @@ func (s *Server) addClient(c *wsClient) {
 	n := len(s.clients)
 	s.mu.Unlock()
 
-	if s.cfg.OnVideoCodecsChanged != nil || s.cfg.OnVideoH264Changed != nil || s.cfg.OnVideoHEVCChanged != nil || s.cfg.OnVideoAV1Changed != nil {
+	if s.cfg.OnWebVideoCodecsChanged != nil || s.cfg.OnVideoCodecsChanged != nil || s.cfg.OnVideoH264Changed != nil || s.cfg.OnVideoHEVCChanged != nil || s.cfg.OnVideoAV1Changed != nil {
 		// Wait for hello before opening a codec-specific capture. Older clients
 		// without hello still get the JPEG path after a bounded grace period.
 		time.AfterFunc(time.Second, func() { s.activateClient(c) })
@@ -616,6 +687,13 @@ func (s *Server) PushFrameWithStop(f bridge.Frame, stop <-chan struct{}) {
 	switch f.Format {
 	case capture.FormatJPEG:
 		kind = msgJPEG
+	case capture.FormatWebRemoteFX:
+		header := make([]byte, 17)
+		header[0] = msgRemoteFX
+		binary.LittleEndian.PutUint64(header[1:], f.RDPStreamID)
+		binary.LittleEndian.PutUint64(header[9:], uint64(time.Now().UnixMicro()))
+		s.broadcastVideo(f, header, true, stop)
+		return
 	case capture.FormatH264:
 		kind = msgH264
 	case capture.FormatHEVC:
@@ -748,6 +826,18 @@ func (s *Server) handleKeyboard(c *wsClient, data []byte) {
 	if c.pressed == nil {
 		c.pressed = make(map[uint8]bool)
 	}
+	if c.shortcuts != nil {
+		if c.pressed[usage] == down {
+			return
+		}
+		if down {
+			c.pressed[usage] = true
+		} else {
+			delete(c.pressed, usage)
+		}
+		_ = c.shortcuts.key(s.cfg.HID, c.pressed, usage, down)
+		return
+	}
 	if down {
 		if !c.pressed[usage] {
 			c.pressed[usage] = true
@@ -769,6 +859,11 @@ func (s *Server) handlePointer(c *wsClient, data []byte) {
 	started := time.Now()
 	defer c.recordPointerInput(started)
 	buttons := data[1]
+	// Mere motion must not resurrect a consumed GUI key after Cmd+C. Only
+	// a native button/wheel action needs its physical Command modifier back.
+	if c.shortcuts != nil && (buttons&0x1f != 0 || c.lastButtons&0x07 != 0) {
+		_ = c.shortcuts.pointer(s.cfg.HID, c.pressed)
+	}
 	x := int(data[2])<<8 | int(data[3])
 	y := int(data[4])<<8 | int(data[5])
 
@@ -840,8 +935,12 @@ func (s *Server) releaseAll(c *wsClient) {
 	if s.cfg.HID == nil {
 		return
 	}
-	for usage := range c.pressed {
-		s.cfg.HID.KeyRelease(usage)
+	if c.shortcuts != nil {
+		c.shortcuts.release(s.cfg.HID)
+	} else {
+		for usage := range c.pressed {
+			s.cfg.HID.KeyRelease(usage)
+		}
 	}
 	c.pressed = nil
 	for b := 0; b < 3; b++ {
@@ -862,6 +961,7 @@ func (s *Server) handleHello(body []byte, clients ...*wsClient) bool {
 		H264         bool             `json:"h264"`
 		HEVC         bool             `json:"hevc"`
 		AV1          bool             `json:"av1"`
+		RemoteFX     bool             `json:"remotefx"`
 		RawPointer   bool             `json:"rawPointer"`
 		AudioCodecs  []string         `json:"audioCodecs"`
 		AudioFormats *[]audioMetadata `json:"audioFormats"`
@@ -877,6 +977,7 @@ func (s *Server) handleHello(body []byte, clients ...*wsClient) bool {
 	if len(clients) > 0 {
 		s.mu.Lock()
 		clients[0].videoRecovery = caps.H264 || caps.HEVC || caps.AV1
+		clients[0].remoteFX = caps.RemoteFX
 		clients[0].audioCodecs = make(map[string]bool)
 		clients[0].audioFormats = nil
 		if caps.AudioFormats != nil {
@@ -894,7 +995,11 @@ func (s *Server) handleHello(body []byte, clients ...*wsClient) bool {
 		}
 		s.mu.Unlock()
 	}
-	logging.Infof("wsmedia: client caps h264=%v hevc=%v av1=%v raw_pointer=%v", caps.H264, caps.HEVC, caps.AV1, caps.RawPointer)
+	logging.Infof("wsmedia: client caps h264=%v hevc=%v av1=%v remotefx=%v raw_pointer=%v", caps.H264, caps.HEVC, caps.AV1, caps.RemoteFX, caps.RawPointer)
+	if s.cfg.OnWebVideoCodecsChanged != nil {
+		s.cfg.OnWebVideoCodecsChanged(caps.H264, caps.HEVC, caps.AV1, caps.RemoteFX)
+		return true
+	}
 	if s.cfg.OnVideoCodecsChanged != nil {
 		s.cfg.OnVideoCodecsChanged(caps.H264, caps.HEVC, caps.AV1)
 		return true
@@ -1012,6 +1117,10 @@ func (s *Server) broadcastVideo(f bridge.Frame, header []byte, ordered bool, sto
 	}
 	clients := make([]*wsClient, 0, len(s.clients))
 	for c := range s.clients {
+		if f.Format == capture.FormatWebRemoteFX && !c.remoteFX {
+			continue
+		}
+
 		clients = append(clients, c)
 	}
 	s.mu.Unlock()

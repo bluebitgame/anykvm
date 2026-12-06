@@ -177,77 +177,9 @@ func (d *ffmpegDevice) encodeMediaFrame(f *Frame) (*Frame, error) {
 		}
 	}
 	if codec == "h264" || codec == "hevc" || codec == "av1" {
-		if d.outputDownscaleOnly && (d.outputMaxW > 0 && d.outputMaxW < 2 || d.outputMaxH > 0 && d.outputMaxH < 2) {
-			return nil, fmt.Errorf("Target resolution limit is too small for video encoding")
-		}
-		w, h := d.fitOutputSize(f.Width, f.Height)
-		w &= ^1
-		h &= ^1
-		o := videoenc.Options{Width: w, Height: h, FPS: max(1, d.reqFPS), Rate: d.requestedRate, Bitrate: defaultH264BitrateKbps, Codec: codec}
-		if d.videoBitrate > 0 {
-			o.Bitrate = d.videoBitrate
-		}
-		if d.streamOptions != nil {
-			o.Rate = framerate.Rate{}
-			o.Width = d.streamOptions.Width
-			o.Height = d.streamOptions.Height
-			o.FPS = d.streamOptions.FPS
-			o.Bitrate = d.streamOptions.Bitrate
-			o.DisableLowLatencyRateControl = d.streamOptions.DisableLowLatencyRateControl
-			o.H264Profile = d.streamOptions.H264Profile
-		}
-		if source, ok := f.nativeBuffer.(interface{ DRMDevice() (uint32, uint32) }); ok {
-			o.DRMDeviceMajor, o.DRMDeviceMinor = source.DRMDevice()
-		}
-		if source, ok := f.nativeBuffer.(interface {
-			WindowsAdapter() videoenc.WindowsAdapter
-		}); ok {
-			o.WindowsAdapter = source.WindowsAdapter()
-		}
-		preserve := d.PreserveCaptureMode()
-		divisor := 1
-		if preserve {
-			o.Width, o.Height = f.Width, f.Height
-		}
-		// Keep the device's capture mode and frame cadence, while allowing RDP
-		// to encode fewer pixels. Already-compressed input returned above.
-		if d.outputDownscaleOnly {
-			// Native texture conversion fits/letterboxes into this canvas, as
-			// SCK does. Keep the requested canvas so RDP's capture-resize gate
-			// also works when source and client have different aspect ratios.
-			o.Width, o.Height = LimitedOutputSize(f.Width, f.Height, d.targetW, d.targetH,
-				d.outputMaxW&^1, d.outputMaxH&^1)
-			o.Width, o.Height = (o.Width+1)&^1, (o.Height+1)&^1
-		}
-		o.Width, o.Height = d.scaledOutputRequest(o.Width, o.Height)
-		// USB mirroring can deliver 30 fps while DAL reports a nominal 60 fps.
-		// Keep arrival-time pacing for it; counting every second sample would
-		// halve the actual rate. Fixed-rate capture cards retain decimation.
-		decimate := preserve && !d.variableInputRate && d.streamOptions != nil
-		if decimate {
-			o.Rate, divisor = d.CaptureFrameRate().Decimate(d.streamOptions.FPS)
-			o.FPS = o.Rate.Round()
-		}
-		if o.FPS <= 0 {
-			o.FPS = 30
-		}
-		o.Rate = o.Rate.Or(o.FPS)
-		if d.encoder == nil || d.encodeOptions != o {
-			if d.encoder != nil {
-				d.encoder.Close()
-				d.encoder = nil
-			}
-			e, err := videoenc.New(o)
-			if err != nil {
-				return nil, err
-			}
-			d.encoder = e
-			d.encodeOptions = o
-			d.sourceFrame = 0
-			d.encodedFrames = nil
-			d.encodePacer = framePacer{}
-			d.forceIDR.Store(true)
-			d.outputLog.start(codec, e.Name())
+		o, decimate, divisor, err := d.prepareVideoEncoder(f, codec, videoenc.WindowsAdapter{})
+		if err != nil {
+			return nil, err
 		}
 		if decimate {
 			skip := d.sourceFrame%uint64(divisor) != 0
@@ -261,7 +193,7 @@ func (d *ffmpegDevice) encodeMediaFrame(f *Frame) (*Frame, error) {
 		if capturedAt.IsZero() {
 			capturedAt = time.Now()
 		}
-		if !decimate && !d.forceIDR.Load() && !d.encodePacer.due(capturedAt, o.Rate.Interval()) {
+		if !d.bypassEncodePacing && !decimate && !d.forceIDR.Load() && !d.encodePacer.due(capturedAt, o.Rate.Interval()) {
 			d.skippedEncodeInputs++
 			return d.receiveEncoded()
 		}
@@ -290,7 +222,7 @@ func (d *ffmpegDevice) encodeMediaFrame(f *Frame) (*Frame, error) {
 				return nil, err
 			}
 			if handled {
-				d.encodePacer.accepted(capturedAt, o.Rate.Interval())
+				d.acceptEncodeCadence(capturedAt, o.Rate.Interval())
 				format := FormatH264
 				if codec == "hevc" {
 					format = FormatHEVC
@@ -326,7 +258,7 @@ func (d *ffmpegDevice) encodeMediaFrame(f *Frame) (*Frame, error) {
 		if err != nil {
 			return nil, err
 		}
-		d.encodePacer.accepted(capturedAt, o.Rate.Interval())
+		d.acceptEncodeCadence(capturedAt, o.Rate.Interval())
 		if buffer == nil {
 			return nil, nil
 		}
@@ -493,7 +425,15 @@ func (d *ffmpegDevice) submitEncoded(encoder videoenc.AsyncEncoder, o videoenc.O
 	force := d.forceIDR.Swap(false)
 	var accepted bool
 	var err error
-	if native, ok := d.encoder.(videoenc.PixelBufferSubmitter); ok && f.nativeBuffer != nil {
+	if native, ok := d.encoder.(videoenc.D3D11TextureSubmitter); ok && f.nativeBuffer != nil {
+		if texture, ok := f.nativeBuffer.(interface {
+			SubmitTexture(videoenc.D3D11TextureSubmitter, uint64, bool) (bool, error)
+		}); ok {
+			accepted, err = texture.SubmitTexture(native, id, force)
+		} else {
+			err = fmt.Errorf("native frame cannot submit a D3D11 texture")
+		}
+	} else if native, ok := d.encoder.(videoenc.PixelBufferSubmitter); ok && f.nativeBuffer != nil {
 		accepted, err = f.nativeBuffer.Submit(native, id, force)
 	} else {
 		if f.nativeBuffer != nil {
@@ -515,7 +455,7 @@ func (d *ffmpegDevice) submitEncoded(encoder videoenc.AsyncEncoder, o videoenc.O
 		}
 		return d.receiveEncoded()
 	}
-	d.encodePacer.accepted(capturedAt, o.Rate.Interval())
+	d.acceptEncodeCadence(capturedAt, o.Rate.Interval())
 	if d.encodedFrames == nil {
 		d.encodedFrames = make(map[uint64]*Frame)
 	}
@@ -555,7 +495,120 @@ func (d *ffmpegDevice) receiveEncoded() (*Frame, error) {
 			continue
 		}
 		f.Data, f.Buffer = packet.Data, packet.Buffer
+		f.Encoder = encoder.Name()
+		if f.Timing != nil && packet.NativeTiming != nil {
+			f.Timing.Native(*packet.NativeTiming)
+			f.Timing.Ready = time.Now()
+			f.Timing.Path = "d3d11/" + encoder.Name()
+			f.Timing.Capture()
+		}
 		packet.Data, packet.Buffer = nil, nil
 		return f, nil
 	}
+}
+
+// prepareVideoEncoder is shared by Windows open and real-frame size changes.
+// It initializes the selected backend without admitting a captured picture.
+func (d *ffmpegDevice) prepareVideoEncoder(f *Frame, codec string, adapter videoenc.WindowsAdapter) (videoenc.Options, bool, int, error) {
+	if d.outputScale > 0 && d.outputScale != 1 {
+		var err error
+		d.scaledW, d.scaledH, err = ScaledResolution(f.Width, f.Height, d.outputScale)
+		if err != nil {
+			return videoenc.Options{}, false, 0, err
+		}
+	}
+	if d.outputDownscaleOnly && (d.outputMaxW > 0 && d.outputMaxW < 2 || d.outputMaxH > 0 && d.outputMaxH < 2) {
+		return videoenc.Options{}, false, 0, fmt.Errorf("Target resolution limit is too small for video encoding")
+	}
+	w, h := d.fitOutputSize(f.Width, f.Height)
+	w &= ^1
+	h &= ^1
+	o := videoenc.Options{Width: w, Height: h, FPS: max(1, d.reqFPS), Rate: d.requestedRate, Bitrate: defaultH264BitrateKbps, Codec: codec}
+	o.WindowsAdapter = adapter
+	o.LegacyQSVRDP = d.legacyQSVRDP && codec == "h264" && d.streamOptions == nil
+	if d.videoBitrate > 0 {
+		o.Bitrate = d.videoBitrate
+	}
+	if d.streamOptions != nil {
+		o.Rate = framerate.Rate{}
+		o.Width = d.streamOptions.Width
+		o.Height = d.streamOptions.Height
+		o.FPS = d.streamOptions.FPS
+		o.Bitrate = d.streamOptions.Bitrate
+		o.DisableLowLatencyRateControl = d.streamOptions.DisableLowLatencyRateControl
+		o.H264Profile = d.streamOptions.H264Profile
+	}
+	if source, ok := f.nativeBuffer.(interface{ DRMDevice() (uint32, uint32) }); ok {
+		o.DRMDeviceMajor, o.DRMDeviceMinor = source.DRMDevice()
+	}
+	if source, ok := f.nativeBuffer.(interface {
+		WindowsAdapter() videoenc.WindowsAdapter
+	}); ok {
+		o.WindowsAdapter = source.WindowsAdapter()
+	}
+	if o.WindowsAdapter.Set && o.WindowsAdapter.VendorID == 0x8086 && codec == "h264" {
+		o.QSV = d.qsvOptions
+		if o.LegacyQSVRDP && o.QSV == (videoenc.QSVOptions{}) {
+			// Match the useful quality/speed range observed with QsvMft's RDP
+			// controls. An explicit configuration still selects its own policy.
+			o.QSV = videoenc.QSVOptions{Mode: "cqp", QP: 22, QPSet: true, QualityVsSpeed: 30, SpeedSet: true}
+		}
+		if d.streamOptions != nil {
+			if o.QSV.Mode == "cqp" {
+				o.QSV.Mode = "cbr"
+			}
+			o.QSV.Quality = 0
+			o.QSV.QP = 0
+			o.QSV.QualitySet = false
+			o.QSV.QPSet = false
+		}
+	}
+	preserve := d.PreserveCaptureMode()
+	divisor := 1
+	if preserve {
+		o.Width, o.Height = f.Width, f.Height
+	}
+	// Keep the device's capture mode and frame cadence, while allowing RDP
+	// to encode fewer pixels. Already-compressed input returned above.
+	if d.outputDownscaleOnly {
+		// Native texture conversion fits/letterboxes into this canvas, as
+		// SCK does. Keep the requested canvas so RDP's capture-resize gate
+		// also works when source and client have different aspect ratios.
+		o.Width, o.Height = LimitedOutputSize(f.Width, f.Height, d.targetW, d.targetH,
+			d.outputMaxW&^1, d.outputMaxH&^1)
+		o.Width, o.Height = (o.Width+1)&^1, (o.Height+1)&^1
+	}
+	o.Width, o.Height = d.scaledOutputRequest(o.Width, o.Height)
+	// USB mirroring can deliver 30 fps while DAL reports a nominal 60 fps.
+	// Keep arrival-time pacing for it; counting every second sample would
+	// halve the actual rate. Fixed-rate capture cards retain decimation.
+	decimate := preserve && !d.variableInputRate && d.streamOptions != nil
+	if decimate {
+		o.Rate, divisor = d.CaptureFrameRate().Decimate(d.streamOptions.FPS)
+		o.FPS = o.Rate.Round()
+	}
+	if o.FPS <= 0 {
+		o.FPS = 30
+	}
+	o.Rate = o.Rate.Or(o.FPS)
+	if d.encoder == nil || d.encodeOptions != o {
+		if d.encoder != nil {
+			d.encoder.Close()
+			d.encoder = nil
+		}
+		started := time.Now()
+		e, err := videoenc.New(o)
+		if err != nil {
+			return videoenc.Options{}, false, 0, err
+		}
+		logging.Infof("videoenc: prepared %s size=%dx%d startup_ms=%.3f adapter=%s", e.Name(), o.Width, o.Height, float64(time.Since(started))/float64(time.Millisecond), o.WindowsAdapter)
+		d.encoder = e
+		d.encodeOptions = o
+		d.sourceFrame = 0
+		d.encodedFrames = nil
+		d.resetEncodePacing(o.Rate)
+		d.forceIDR.Store(true)
+		d.outputLog.start(codec, e.Name())
+	}
+	return o, decimate, divisor, nil
 }

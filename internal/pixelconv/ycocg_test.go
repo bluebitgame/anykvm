@@ -25,7 +25,7 @@ func TestYCoCg420Kernels(t *testing.T) {
 							original := append([]byte(nil), first...)
 							originalUV := append([]byte(nil), second...)
 							want := make([]byte, Size420(w, h))
-							convertGo(want, first[offset:], second[offset:], fs, ss, w, h, nv12)
+							convertScalar(want, first[offset:], second[offset:], fs, ss, w, h, nv12)
 							memory := bytes.Repeat([]byte{0x59}, len(want)+offset+32)
 							got := memory[offset : offset+len(want)]
 							impl.convert(got, first[offset:], second[offset:], fs, ss, w, h, nv12)
@@ -47,7 +47,7 @@ func TestYCoCg420Kernels(t *testing.T) {
 				rng.Read(row)
 				rng.Read(prior)
 				want, got := make([]byte, size), make([]byte, size)
-				deltaGo(want, row, prior)
+				deltaScalar(want, row, prior)
 				impl.delta(got, row, prior)
 				if !bytes.Equal(got, want) {
 					t.Fatalf("delta size=%d differs", size)

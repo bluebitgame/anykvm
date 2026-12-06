@@ -21,14 +21,15 @@ var ErrStreamStopped = errors.New("capture stream stopped")
 type VideoFormat uint8
 
 const (
-	FormatRaw     VideoFormat = iota // BGRA pixels (Width*Height*4)
-	FormatJPEG                       // MJPEG/JPEG bytes
-	FormatH264                       // one H.264 Annex-B access unit
-	FormatHEVC                       // one HEVC Annex-B access unit
-	FormatYUV                        // packed/planar YUV bytes; PixFmt names the exact layout
-	FormatAV1                        // one AV1 low-overhead temporal unit
-	FormatSurface                    // immutable GPU snapshot, owned by Buffer; Data is empty
-	FormatRDPGFX                     // validated RDPGFX commands through one END_FRAME
+	FormatRaw         VideoFormat = iota // BGRA pixels (Width*Height*4)
+	FormatJPEG                           // MJPEG/JPEG bytes
+	FormatH264                           // one H.264 Annex-B access unit
+	FormatHEVC                           // one HEVC Annex-B access unit
+	FormatYUV                            // packed/planar YUV bytes; PixFmt names the exact layout
+	FormatAV1                            // one AV1 low-overhead temporal unit
+	FormatSurface                        // immutable GPU snapshot, owned by Buffer; Data is empty
+	FormatRDPGFX                         // validated RDPGFX commands through one END_FRAME
+	FormatWebRemoteFX                    // ordered classic RemoteFX/browser surface commands
 )
 
 // String returns a short label for logging.
@@ -50,6 +51,8 @@ func (f VideoFormat) String() string {
 		return "gpu"
 	case FormatRDPGFX:
 		return "rdpgfx"
+	case FormatWebRemoteFX:
+		return "remotefx"
 	default:
 		return "unknown"
 	}
@@ -73,7 +76,9 @@ type Frame struct {
 	// on the source's monotonic clock (not Unix time). Zero means unavailable.
 	// Windows desktop frames use QPC directly; CapturedAt remains independent.
 	PresentationPTS           int64
+	Encoder                   string      // actual native encoder, empty when unknown
 	RDPStreamID               uint64      // identifies an ordered upstream RDPGFX surface/decoder lifetime
+	RDPGFXParts               [][]byte    // immutable command views; replaces Data only for FormatRDPGFX
 	Data                      []byte      // payload bytes, encoding specified by Format
 	Format                    VideoFormat // FormatRaw, FormatJPEG, FormatH264, or FormatYUV
 	Width                     int
@@ -141,18 +146,33 @@ type GPUSurfaceConfigurer interface{ SetGPUSurface(bool) }
 // DesktopDamageConfigurer requests advisory desktop move/dirty metadata.
 type DesktopDamageConfigurer interface{ SetDesktopDamage(bool) }
 
-// RDPAVC420Configurer selects full-range BT.709 for the native RDP H.264
-// path. Apply before opening; other protocols retain the backend's defaults.
+// RDPAVC420Configurer selects protocol-specific native RDP H.264 settings:
+// full-range BT.709 on macOS and constrained Baseline on legacy Windows QSV.
+// Apply before opening; other protocols retain the backend's defaults.
 type RDPAVC420Configurer interface {
 	SetRDPAVC420(enabled bool)
 }
 
-// RDPGFXOptions is the intersection of local codec policy and the downstream
-// client's confirmed capabilities. Codecs contains RDPGFX codec IDs.
+// RDPGFXOptions carries either a complete viewer advertisement for transparent
+// relay or a constrained codec set for a consumer with a fixed decoding policy.
 type RDPGFXOptions struct {
-	Version, Flags uint32
-	Codecs         []uint16
-	Desktop        RDPDesktopRequest
+	// Capabilities retains the entire viewer advertisement for transparent RDP
+	// relay. Local encoder policy applies only when this field is empty.
+	Capabilities []byte
+	// CommandParts accepts immutable command views instead of a copied flat frame.
+	CommandParts bool
+	// Pointer capabilities include their original capability headers. Pointer
+	// receives borrowed slow-path Share PDUs or fast-path header/payload bytes
+	// (without the fast-path length field), valid until the callback returns.
+	PointerCapabilities []byte
+	PointerFastPath     bool
+	Pointer             func(fastPath bool, data []byte) error
+	Version, Flags      uint32
+	Codecs              []uint16
+	Desktop             RDPDesktopRequest
+	// InputTrace exposes only the currently selected input handler. Nil disables
+	// upstream keyboard diagnostics; this does not affect graphics negotiation.
+	InputTrace func() *RDPInputTrace
 }
 
 // RDPDesktopRequest retains the original client display fields for an upstream
@@ -203,6 +223,7 @@ func (f *Frame) Release() {
 		f.Buffer.Release()
 		f.Buffer = nil
 		f.Data = nil
+		f.RDPGFXParts = nil
 		f.Surface = nil
 		f.JPEGRegions = nil
 		f.Damage = nil

@@ -34,19 +34,41 @@ func TestHEVCNegotiation(t *testing.T) {
 	base := "a=x-nv-video[0].clientViewportWd:1280\na=x-nv-video[0].clientViewportHt:720\na=x-nv-video[0].maxFPS:60\n"
 	for _, tc := range []struct {
 		name                string
-		support             bool
+		enabled, support    bool
 		format, hdr, chroma int
 		ok                  bool
 	}{
-		{"h264", false, 0, 0, 0, true}, {"hevc", true, 1, 0, 0, true},
-		{"unsupported source", false, 1, 0, 0, false}, {"hdr", true, 1, 1, 0, false},
-		{"444", true, 1, 0, 1, false}, {"av1", true, 2, 0, 0, false},
+		{"h264", true, false, 0, 0, 0, true}, {"hevc", true, true, 1, 0, 0, true},
+		{"unsupported source", true, false, 1, 0, 0, false}, {"hdr", true, true, 1, 1, 0, false},
+		{"444", true, true, 1, 0, 1, false}, {"av1", true, true, 2, 0, 0, false},
+		{"disabled HEVC", false, true, 1, 0, 0, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := &Server{cfg: Config{EnableHEVC: true, SupportsHEVC: func(index int) bool { return tc.support && index == 2 }}}
+			s := &Server{cfg: Config{
+				EnableHEVC: tc.enabled, Machines: []string{"First", "Second", "Test"},
+				SupportsHEVC: func(index int) bool {
+					if !tc.enabled {
+						t.Fatal("disabled codec probed hardware")
+					}
+					return tc.support && index == 2
+				},
+			}}
+			s.state.ID = "test"
+			w := httptest.NewRecorder()
+			s.serverInfo(w, httptest.NewRequest("GET", "http://localhost/serverinfo", nil), false)
+			mask := 1
+			if tc.enabled && tc.support {
+				mask = 257
+			}
+			if !strings.Contains(w.Body.String(), fmt.Sprintf("<ServerCodecModeSupport>%d</ServerCodecModeSupport>", mask)) {
+				t.Fatalf("incorrect host capability: %s", w.Body.String())
+			}
+			if !tc.enabled && !strings.Contains(w.Body.String(), "<MaxLumaPixelsHEVC>0</MaxLumaPixelsHEVC>") {
+				t.Fatal("disabled HEVC advertised luma pixels")
+			}
 			x := &streamSession{server: s, machine: 2, ctx: context.Background()}
 			describe := string(x.handleRTSP(rtspRequest{method: "DESCRIBE", headers: make(textproto.MIMEHeader)}))
-			if strings.Contains(describe, "sprop-parameter-sets=AAAAAU") != tc.support {
+			if strings.Contains(describe, "sprop-parameter-sets=AAAAAU") != (tc.enabled && tc.support) {
 				t.Fatal("incorrect SDP capability")
 			}
 			err := x.announce([]byte(base + fmt.Sprintf("a=x-nv-vqos[0].bitStreamFormat:%d\na=x-nv-video[0].dynamicRangeMode:%d\na=x-ss-video[0].chromaSamplingType:%d\n", tc.format, tc.hdr, tc.chroma)))
@@ -56,39 +78,9 @@ func TestHEVCNegotiation(t *testing.T) {
 			if tc.ok && (x.options.Codec == "hevc") != (tc.format == 1) {
 				t.Fatal("codec not stored")
 			}
+			if !tc.enabled && x.announce([]byte("a=x-nv-vqos[0].bitStreamFormat:1\n")) == nil {
+				t.Fatal("disabled HEVC negotiation accepted")
+			}
 		})
-	}
-}
-func TestHEVCHostCapability(t *testing.T) {
-	for _, supported := range []bool{false, true} {
-		s := &Server{cfg: Config{EnableHEVC: true, Machines: []string{"Test"}, SupportsHEVC: func(int) bool { return supported }}}
-		// serverInfo uses the paired state but a plain HTTP request is unpaired.
-		s.state.ID = "test"
-		w := httptest.NewRecorder()
-		s.serverInfo(w, httptest.NewRequest("GET", "http://localhost/serverinfo", nil), false)
-		want := "<ServerCodecModeSupport>1</ServerCodecModeSupport>"
-		if supported {
-			want = "<ServerCodecModeSupport>257</ServerCodecModeSupport>"
-		}
-		if !strings.Contains(w.Body.String(), want) {
-			t.Fatalf("capability missing: %s", w.Body.String())
-		}
-	}
-}
-
-func TestHEVCDisabledByDefault(t *testing.T) {
-	s := &Server{cfg: Config{Machines: []string{"Test"}, SupportsHEVC: func(int) bool { t.Fatal("disabled codec probed hardware"); return true }}}
-	x := &streamSession{server: s, ctx: context.Background()}
-	w := httptest.NewRecorder()
-	s.serverInfo(w, httptest.NewRequest("GET", "http://localhost/serverinfo", nil), false)
-	if !strings.Contains(w.Body.String(), "<ServerCodecModeSupport>1</ServerCodecModeSupport>") || !strings.Contains(w.Body.String(), "<MaxLumaPixelsHEVC>0</MaxLumaPixelsHEVC>") {
-		t.Fatal("disabled HEVC advertised")
-	}
-	describe := string(x.handleRTSP(rtspRequest{method: "DESCRIBE", headers: make(textproto.MIMEHeader)}))
-	if strings.Contains(describe, "sprop-parameter-sets=AAAAAU") {
-		t.Fatal("disabled HEVC in SDP")
-	}
-	if err := x.announce([]byte("a=x-nv-vqos[0].bitStreamFormat:1\n")); err == nil {
-		t.Fatal("disabled HEVC negotiation accepted")
 	}
 }

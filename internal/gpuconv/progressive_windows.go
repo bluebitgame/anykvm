@@ -12,6 +12,7 @@ import "C"
 
 import (
 	"fmt"
+	"image"
 	"runtime"
 	"sync"
 	"unsafe"
@@ -39,6 +40,7 @@ func NewProgressiveCompute(source string, _ ProgressiveShaders) (*ProgressiveCom
 	if source == "" {
 		return nil, fmt.Errorf("missing Progressive compute shader")
 	}
+	source = ProgressiveD3DSource(source)
 	var message [progressiveShaderDiagnosticBytes]C.char
 	p := C.bk_d3d_progressive_new((*C.char)(unsafe.Pointer(unsafe.StringData(source))), C.size_t(len(source)), 0, 0, &message[0], C.size_t(len(message)))
 	if p == nil {
@@ -92,13 +94,20 @@ func (p *ProgressiveCompute) PrepareSurface(s *Surface, w, h int, force bool) ([
 	return p.PrepareSurfaceMoves(s, w, h, force, nil)
 }
 func (p *ProgressiveCompute) PrepareSurfaceMoves(s *Surface, w, h int, force bool, moves []SurfaceMove) ([]uint32, bool, error) {
+	return p.PrepareSurfaceRectangles(s, w, h, force, moves, nil, false)
+}
+func (p *ProgressiveCompute) PrepareSurfaceRectangles(s *Surface, w, h int, force bool, moves []SurfaceMove, rects []image.Rectangle, filtered bool, trusted ...[]SurfaceMove) ([]uint32, bool, error) {
 	if p != nil {
 		p.jobs.Wait()
 		p.mu.Lock()
 		defer p.mu.Unlock()
 	}
 
-	parameters, err := SurfaceMoveParameters(s, w, h, force, moves)
+	var trust []SurfaceMove
+	if len(trusted) > 0 {
+		trust = trusted[0]
+	}
+	parameters, err := SurfaceRectangleParameters(s, w, h, force, moves, rects, filtered, trust)
 	if err != nil {
 		return nil, false, err
 	}
@@ -111,7 +120,7 @@ func (p *ProgressiveCompute) PrepareSurfaceMoves(s *Surface, w, h int, force boo
 	}
 	var message [1024]C.char
 	flags := make([]uint32, ((w+63)/64)*((h+63)/64))
-	status := C.bk_d3d_progressive_surface_prepare(p.ptr, C.uintptr_t(s.SharedTexture), (*C.uint32_t)(unsafe.Pointer(&parameters[0])), C.size_t(len(parameters)), (*C.uint32_t)(unsafe.Pointer(&flags[0])), &message[0], 1024)
+	status := C.bk_d3d_progressive_surface_prepare(p.ptr, C.uintptr_t(s.D3DSharedHandle()), (*C.uint32_t)(unsafe.Pointer(&parameters[0])), C.size_t(len(parameters)), (*C.uint32_t)(unsafe.Pointer(&flags[0])), &message[0], 1024)
 	runtime.KeepAlive(s)
 	if status != 0 {
 		return nil, changed, fmt.Errorf("GPU surface preparation: %s", C.GoString(&message[0]))

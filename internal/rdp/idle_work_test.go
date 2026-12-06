@@ -57,11 +57,11 @@ func TestUnchangedProgressiveCaptureRequiresContinuousDamage(t *testing.T) {
 		t.Fatal("changed pixels skipped")
 	}
 	next.Rects = nil
-	next.TileMotion = &jpegcodec.DesktopTileMotion{Offsets: []jpegcodec.DesktopTileOffset{{DX: 64}}}
+	next.Window = &jpegcodec.DesktopWindow{ID: 1, Bounds: image.Rect(64, 0, 128, 64)}
 	if unchangedProgressiveCapture(state, &next, surface, 128, 64) {
 		t.Fatal("motion skipped")
 	}
-	next.TileMotion = nil
+	next.Window = nil
 	surface.Width = 256
 	if unchangedProgressiveCapture(state, &next, surface, 128, 64) {
 		t.Fatal("source geometry transition skipped")

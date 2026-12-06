@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
-	"path/filepath"
+	"path"
 	"strconv"
 	"strings"
 )
@@ -26,38 +26,39 @@ func parseEndpoint(raw string) (endpoint, error) {
 	invalid := func() (endpoint, error) {
 		return endpoint{}, fmt.Errorf("invalid SPICE source; use spice:/absolute/path.sock or spice://host:port")
 	}
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "spice" || u.User != nil || u.RawQuery != "" ||
-		u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
+	sourceURL, err := url.Parse(raw)
+	if err != nil || sourceURL.Scheme != "spice" || sourceURL.User != nil || sourceURL.RawQuery != "" ||
+		sourceURL.ForceQuery || sourceURL.Fragment != "" || sourceURL.Opaque != "" {
 		return invalid()
 	}
 	_, address, _ := strings.Cut(raw, ":")
 	if strings.HasPrefix(address, "//") {
-		if u.Host == "" || u.Path != "" {
+		if sourceURL.Host == "" || sourceURL.Path != "" {
 			return invalid()
 		}
-		host, port, err := net.SplitHostPort(u.Host)
-		number, portErr := strconv.Atoi(port)
-		if err != nil || portErr != nil || number < 1 || number > 65535 || host == "" ||
+		host, port, err := net.SplitHostPort(sourceURL.Host)
+		portNumber, portErr := strconv.Atoi(port)
+		if err != nil || portErr != nil || portNumber < 1 || portNumber > 65535 || host == "" ||
 			strings.ContainsAny(host, "\x00\r\n /\\") {
 			return invalid()
 		}
-		return endpoint{host: host, port: strconv.Itoa(number)}, nil
+		return endpoint{host: host, port: strconv.Itoa(portNumber)}, nil
 	}
-	if u.Host != "" || !filepath.IsAbs(u.Path) || strings.ContainsAny(u.Path, "\x00\r\n") || len(u.Path) > 107 {
+	// This URI describes a Unix socket, independent of the configuration host.
+	if sourceURL.Host != "" || !path.IsAbs(sourceURL.Path) || strings.ContainsAny(sourceURL.Path, "\x00\r\n") || len(sourceURL.Path) > 107 {
 		return invalid()
 	}
-	return endpoint{path: u.Path}, nil
+	return endpoint{path: sourceURL.Path}, nil
 }
 
 // socketPath is used by local-only callers and tests.
 func socketPath(raw string) (string, error) {
-	e, err := parseEndpoint(raw)
+	sourceEndpoint, err := parseEndpoint(raw)
 	if err != nil {
 		return "", err
 	}
-	if e.remote() {
+	if sourceEndpoint.remote() {
 		return "", fmt.Errorf("SPICE DMA-BUF capture requires a local Unix socket")
 	}
-	return e.path, nil
+	return sourceEndpoint.path, nil
 }

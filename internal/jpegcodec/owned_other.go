@@ -1,4 +1,4 @@
-//go:build !cgo || (!darwin && !linux && !windows)
+//go:build ((!darwin && !linux) && !windows)
 
 package jpegcodec
 

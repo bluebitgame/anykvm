@@ -40,8 +40,8 @@ func (o Options) destination() (string, error) {
 	if port == "" {
 		port = "9"
 	}
-	n, err := strconv.Atoi(port)
-	if host == "" || strings.TrimSpace(host) != host || err != nil || n < 1 || n > 65535 {
+	numericPort, err := strconv.Atoi(port)
+	if host == "" || strings.TrimSpace(host) != host || err != nil || numericPort < 1 || numericPort > 65535 {
 		return "", fmt.Errorf("wol.broadcast must have a host and UDP port in 1..65535 (default 9)")
 	}
 	return net.JoinHostPort(host, port), nil
@@ -53,11 +53,11 @@ func (o Options) Validate() error {
 		if err != nil || len(mac) != 6 || mac[0]&1 != 0 {
 			return fmt.Errorf("wol.mac must be a six-byte unicast MAC address")
 		}
-		zero := true
-		for _, b := range mac {
-			zero = zero && b == 0
+		allZero := true
+		for _, octet := range mac {
+			allZero = allZero && octet == 0
 		}
-		if zero {
+		if allZero {
 			return fmt.Errorf("wol.mac must not be all zeros")
 		}
 	}

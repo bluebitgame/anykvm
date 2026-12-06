@@ -13,7 +13,7 @@ import (
 )
 
 func portableFrameParameters(s *Surface, w, h int, force bool, moves []SurfaceMove, o ProgressiveFrameOptions) ([]uint32, error) {
-	if w < 1 || h < 1 || w > 8192 || h > 8192 || ((w+63)/64)*((h+63)/64) > 16384 || o.Quantization < 6 || o.Quantization > 15 || o.RefinementBudget < 0 || o.RefinementBudget > 16384 || (o.FirstQuality != 50 && o.FirstQuality != 100) {
+	if w < 1 || h < 1 || w > 8192 || h > 8192 || ((w+63)/64)*((h+63)/64) > 16384 || o.Quantization < 6 || o.Quantization > 15 || o.RefinementBudget < 0 || o.RefinementBudget > 16384 || (o.FirstQuality != 25 && o.FirstQuality != 50 && o.FirstQuality != 100) {
 		return nil, fmt.Errorf("invalid GPU frame options")
 	}
 	if s == nil {
@@ -22,7 +22,7 @@ func portableFrameParameters(s *Surface, w, h int, force bool, moves []SurfaceMo
 		}
 		return nil, nil
 	}
-	return SurfaceMoveParameters(s, w, h, force, moves)
+	return SurfaceRectangleParameters(s, w, h, force, moves, o.DirtyRectangles, o.FilterRectangles, o.TrustedCopies)
 }
 func portableFrameOutput(o *C.bk_progressive_frame_output, first ProgressiveQuality) (result ProgressiveFrameOutput, err error) {
 	defer func() {
@@ -34,6 +34,7 @@ func portableFrameOutput(o *C.bk_progressive_frame_output, first ProgressiveQual
 		return result, fmt.Errorf("invalid GPU frame output")
 	}
 	n := int(o.tiles)
+	result.Comparison = ComparisonStats{uint32(o.comparison_total), uint32(o.comparison_candidates), uint32(o.comparison_actual)}
 	plan := unsafe.Slice(o.plan, n*2+3)
 	result.Decisions = make([]ProgressiveTileDecision, n)
 	result.Colors = make([]uint32, n)
@@ -49,14 +50,18 @@ func portableFrameOutput(o *C.bk_progressive_frame_output, first ProgressiveQual
 	if result.Pending > uint32(n) {
 		return result, fmt.Errorf("invalid GPU pending count")
 	}
-	for i := range result.Passes {
+	targets := []ProgressiveQuality{first, 75, 100}
+	if first == 25 {
+		targets = []ProgressiveQuality{first, 50, 75, 100}
+	}
+	for i := range targets {
 		p := o.passes[i]
 		count := int(p.count)
 		if count > n || (count > 0 && (p.tiles == nil || p.lengths == nil || p.packed == nil || p.bytes == 0 || uint64(p.bytes) > uint64(n)*3*32768)) {
 			return result, fmt.Errorf("invalid GPU tile count")
 		}
 		r := &result.Passes[i]
-		r.Decision = ProgressiveTileDecision{Action: ProgressiveTileUpgrade, Quality: [3]ProgressiveQuality{first, 75, 100}[i]}
+		r.Decision = ProgressiveTileDecision{Action: ProgressiveTileUpgrade, Quality: targets[i]}
 		if i == 0 {
 			r.Decision.Action = ProgressiveTileFirst
 		}

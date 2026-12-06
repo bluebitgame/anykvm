@@ -90,7 +90,7 @@ func (p *ProgressiveCompute) SubmitSurfaceFrame(s *Surface, w, h int, force bool
 			force = true
 			params[10] = 1
 		}
-		handle = C.uintptr_t(s.SharedTexture)
+		handle = C.uintptr_t(s.D3DSharedHandle())
 	} else if p.frameWidth != w || p.frameHeight != h {
 		return nil, fmt.Errorf("idle frame geometry changed")
 	}

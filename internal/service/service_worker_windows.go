@@ -88,6 +88,13 @@ func prepareWindowsWorker(opts *Options) error {
 				return
 			}
 			current, err := activeWindowsDesktop()
+			if err != nil && os.Getenv("ANYKVM_CAPTURE_ONLY") == "1" {
+				// An ordinary user's inability to open the input desktop is a
+				// secure-desktop transition, not permission to keep streaming it.
+				exitCode.Store(workerExitWinlogon)
+				close(stop)
+				return
+			}
 			if err != nil || strings.EqualFold(current, desktop) {
 				continue
 			}

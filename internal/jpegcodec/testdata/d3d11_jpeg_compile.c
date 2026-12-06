@@ -1,4 +1,4 @@
-// Compile the production entropy entry with the Windows FXC optimizer, no GPU.
+// Match production runtime entropy compilation, independently of offline O3.
 #define COBJMACROS
 #include <windows.h>
 #include <d3dcompiler.h>
@@ -31,11 +31,12 @@ int main(void) {
     }
     ID3DBlob *code = NULL, *messages = NULL;
     ULONGLONG started = GetTickCount64();
-    fprintf(stderr, "encodeMCUs: FXC O3 compile started\n");
+    const D3D_SHADER_MACRO macros[] = {{"ANYKVM_RUNTIME_COMPILE", "1"}, {NULL, NULL}};
+    fprintf(stderr, "encodeMCUs: runtime FXC O1 compile started\n");
     fflush(stderr);
-    HRESULT hr = compile(source, size, "anykvm-jpeg", NULL, NULL, "encodeMCUs", "cs_5_0",
-        D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_ENABLE_STRICTNESS, 0, &code, &messages);
-    fprintf(stderr, "encodeMCUs: FXC O3 compile finished in %llums (0x%08lx), DXBC=%zu bytes\n",
+    HRESULT hr = compile(source, size, "anykvm-jpeg", macros, NULL, "encodeMCUs", "cs_5_0",
+        D3DCOMPILE_OPTIMIZATION_LEVEL1 | D3DCOMPILE_ENABLE_STRICTNESS, 0, &code, &messages);
+    fprintf(stderr, "encodeMCUs: runtime FXC O1 compile finished in %llums (0x%08lx), DXBC=%zu bytes\n",
         (unsigned long long)(GetTickCount64() - started), (unsigned long)hr,
         code ? ID3D10Blob_GetBufferSize(code) : 0);
     if (messages) {

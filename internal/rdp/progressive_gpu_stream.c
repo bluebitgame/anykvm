@@ -2,6 +2,8 @@
 
 #include "progressive_gpu_stream.h"
 #include "progressive_packet.h"
+#include "progressive_solid.h"
+#include "progressive_copy.h"
 #include "../gpuconv/progressive_layout.h"
 #include "progressive_thread.h"
 #include <stdio.h>
@@ -15,7 +17,11 @@ struct bk_gpu_stream {
   rfx_cond_t queued, changed;
   rfx_thread_t worker;
   int closed, quant, poisoned, last_nv12;
+  int admission_cancelled; // Protected by the CPU pool mutex.
   uint64_t submitted, admitted;
+#if BK_DX10_WAIT_PROFILE
+  uint64_t profile_last_release[8];
+#endif
   uint64_t damage_stream, damage_sequence;
   int damage_width, damage_height;
 #ifdef _WIN32
@@ -45,13 +51,21 @@ struct bk_gpu_stream_frame {
   void *job;
   bk_gpu_stream_input input;
   uint32_t *parameters;
+  int has_copy;
+  bk_rfx_copy_rect copy_rectangle;
   const bk_progressive_frame_output *output;
   bk_rfx_stream_frame *cpu;
-  bk_rfx_stream_input *cpu_inputs[3];
+  bk_rfx_stream_input *cpu_inputs[4];
   bk_gpu_stream_plan plan;
   int quality, failed, stage, controls_sent;
   _Atomic int prepared;
   uint64_t sequence;
+#if BK_DX10_RFX_PROFILE || BK_DX10_WAIT_PROFILE
+  uint64_t profile_poll_lock_ns,profile_poll_work_ns,profile_poll_pause_ns;
+#endif
+#if BK_DX10_WAIT_PROFILE
+  uint64_t profile_submit_lock_ns,profile_submit_ns;
+#endif
   char error[4096];
   uint32_t cursor, refinement_budget;
   size_t offset;
@@ -97,106 +111,64 @@ static int copy_command(bk_gpu_stream_frame *f, unsigned source, unsigned dest,
   uint8_t *p = command(f, 5, 26);
   if (!p)
     return 0;
-  bk_rfx_packet_u16(p + 8, source);
-  bk_rfx_packet_u16(p + 10, dest);
-  bk_rfx_packet_u16(p + 12, x);
-  bk_rfx_packet_u16(p + 14, y);
-  bk_rfx_packet_u16(p + 16, x + w);
-  bk_rfx_packet_u16(p + 18, y + h);
-  bk_rfx_packet_u16(p + 20, 1);
-  bk_rfx_packet_u16(p + 22, dx);
-  bk_rfx_packet_u16(p + 24, dy);
+  bk_rfx_packet_copy(p,source,dest,x,y,w,h,dx,dy);
   return 1;
+}
+static int gpu_solid_read(void *owner,size_t id,uint32_t *color) {
+  bk_gpu_stream_frame *f=owner;const bk_progressive_frame_output *out=f->output;
+  if((out->plan[id]&255)!=1)return 0;
+  *color=out->plan[out->tiles+3+id]|0xff000000u;return 1;
 }
 static int controls(bk_gpu_stream_frame *f) {
   unsigned n = f->output->tiles, cols = (f->input.width + 63) / 64;
   const uint32_t *plan = f->output->plan;
-  if (f->plan.copies) {
-    uint8_t *p = command(f, 9, 15);
-    if (!p)
-      return 0;
-    bk_rfx_packet_u16(p + 8, 0xfffe);
-    bk_rfx_packet_u16(p + 10, f->input.width);
-    bk_rfx_packet_u16(p + 12, f->input.height);
-    p[14] = 0x20;
-    if (!copy_command(f, 1, 0xfffe, 0, 0, f->input.width, f->input.height, 0,
-                      0))
-      return 0;
-    for (unsigned i = 0; i < n; i++)
-      if ((plan[i] & 255) == 2) {
-        unsigned dx = i % cols * 64, dy = i / cols * 64,
-                 sx = f->parameters[12 + i * 2], sy = f->parameters[13 + i * 2],
-                 w = 64;
-        while (i + 1 < n && (i + 1) / cols == i / cols &&
-               (plan[i + 1] & 255) == 2 &&
-               f->parameters[12 + (i + 1) * 2] == sx + w &&
-               f->parameters[13 + (i + 1) * 2] == sy) {
-          w += 64;
-          i++;
-        }
-        if (!copy_command(f, 0xfffe, 1, sx, sy, w, 64, dx, dy))
-          return 0;
-      }
-    p = command(f, 10, 10);
-    if (!p)
-      return 0;
-    bk_rfx_packet_u16(p + 8, 0xfffe);
+  if(f->has_copy){
+    bk_rfx_copy_rect m=f->copy_rectangle;
+    if(!copy_command(f,1,1,m.source_x,m.source_y,m.width,m.height,m.destination_x,m.destination_y))return 0;
   }
-  uint8_t *used = calloc(n, 1);
-  anykvm_rfx_rect *rects = malloc(n * sizeof(*rects));
-  if (!used || !rects) {
-    free(used);
-    free(rects);
-    return 0;
-  }
-  for (unsigned i = 0; i < n; i++)
-    if (!used[i] && (plan[i] & 255) == 1) {
-      uint32_t color = plan[n + 3 + i] | 0xff000000u;
-      unsigned count = 0;
-      for (unsigned j = i; j < n; j++)
-        if (!used[j] && (plan[j] & 255) == 1 &&
-            (plan[n + 3 + j] | 0xff000000u) == color) {
-          used[j] = 1;
-          unsigned x = j % cols * 64, y = j / cols * 64,
-                   w = f->input.width - x < 64 ? f->input.width - x : 64,
-                   h = f->input.height - y < 64 ? f->input.height - y : 64;
-          if (count && rects[count - 1].y == y &&
-              rects[count - 1].height == h &&
-              rects[count - 1].x + rects[count - 1].width == x)
-            rects[count - 1].width += w;
-          else
-            rects[count++] = (anykvm_rfx_rect){x, y, w, h};
-        }
-      uint8_t *p = command(f, 4, 16 + count * 8);
-      if (!p) {
-        free(used);
-        free(rects);
-        return 0;
-      }
-      bk_rfx_packet_u16(p + 8, 1);
-      bk_rfx_packet_u32(p + 10, color);
-      bk_rfx_packet_u16(p + 14, count);
-      for (unsigned j = 0; j < count; j++) {
-        bk_rfx_packet_u16(p + 16 + j * 8, rects[j].x);
-        bk_rfx_packet_u16(p + 18 + j * 8, rects[j].y);
-        bk_rfx_packet_u16(p + 20 + j * 8, rects[j].x + rects[j].width);
-        bk_rfx_packet_u16(p + 22 + j * 8, rects[j].y + rects[j].height);
-      }
+  if(!f->plan.solid)return 1;
+  size_t count=0;
+  bk_rfx_solid_rect *rects=bk_rfx_solid_merge(f->input.width,f->input.height,gpu_solid_read,f,&count);
+  if(!rects)return 0;
+  for(size_t begin=0;begin<count;) {
+    size_t end=begin+1;while(end<count&&rects[end].color==rects[begin].color)end++;
+    uint8_t *p=command(f,4,16+(end-begin)*8);
+    if(!p){free(rects);return 0;}
+    bk_rfx_packet_u16(p+8,1);bk_rfx_packet_u32(p+10,rects[begin].color);
+    bk_rfx_packet_u16(p+14,end-begin);
+    for(size_t i=begin;i<end;i++) {
+      anykvm_rfx_rect a=rects[i].rect;size_t offset=16+(i-begin)*8;
+      bk_rfx_packet_u16(p+offset,a.x);bk_rfx_packet_u16(p+offset+2,a.y);
+      bk_rfx_packet_u16(p+offset+4,a.x+a.width);bk_rfx_packet_u16(p+offset+6,a.y+a.height);
     }
-  free(used);
-  free(rects);
-  return 1;
+    begin=end;
+  }
+  free(rects);return 1;
 }
 static int validate(bk_gpu_stream_frame *f, char *error, size_t cap) {
   const bk_progressive_frame_output *o = f->output;
   unsigned w = f->input.width, h = f->input.height,
            n = ((w + 63) / 64) * ((h + 63) / 64), cols = (w + 63) / 64;
-  if (!o || o->tiles != n || !o->plan || o->plan[n + 1] > n)
+  if (!o || o->ict==2 || o->ict==3 || o->ict<0 || o->ict>6 || o->tiles != n || !o->plan || o->plan[n + 1] > n ||
+      (o->ict && (!f->pool->backend->preprocessing || f->input.nv12)))
     return gpu_error(error, cap, "invalid native GPU frame plan");
   uint8_t *encoded = calloc(n, 1);
   if (!encoded)
     return gpu_error(error, cap, "native GPU plan allocation failed");
   f->plan.pending = o->plan[n + 1];
+  f->plan.copy_rectangles=f->has_copy;
+  f->plan.comparison_total=o->comparison_total;
+  f->plan.comparison_candidates=o->comparison_candidates;
+  f->plan.comparison_actual=o->comparison_actual;
+  f->plan.copy_previous_attempts=o->copy_previous_attempts;
+  f->plan.copy_previous_hits=o->copy_previous_hits;
+  f->plan.motion_non_solid=o->motion_non_solid;
+  f->plan.motion_unchanged=o->motion_unchanged;
+  f->plan.gray_first=o->gray_first;
+  memcpy(f->plan.pass_non_solid,o->pass_non_solid,sizeof(f->plan.pass_non_solid));
+  memcpy(f->plan.dual_pass_non_solid,o->dual_pass_non_solid,sizeof(f->plan.dual_pass_non_solid));
+  memcpy(f->plan.dual_pass_success,o->dual_pass_success,sizeof(f->plan.dual_pass_success));
+  memcpy(f->plan.pass_success,o->pass_success,sizeof(f->plan.pass_success));
   for (unsigned i = 0; i < n; i++) {
     unsigned action = o->plan[i] & 255, quality = (o->plan[i] >> 8) & 255;
     if (o->plan[i] >> 16)
@@ -209,6 +181,11 @@ static int validate(bk_gpu_stream_frame *f, char *error, size_t cap) {
       if (!f->parameters || f->input.words < 12 + (size_t)n * 2 ||
           !(f->parameters[11]&1))
         goto bad;
+      if(o->copy_sources) {
+        f->parameters[12+i*2]=o->copy_sources[i*2];
+        f->parameters[13+i*2]=o->copy_sources[i*2+1];
+      }
+      if(o->plan[n+3+i]&0x08000000u){f->parameters[12+i*2]&=0x7fffffffu;f->plan.trusted_copies++;}
       unsigned sx = f->parameters[12 + i * 2], sy = f->parameters[13 + i * 2],
                dx = i % cols * 64, dy = i / cols * 64;
       if (sx > w || sy > h || w - sx < 64 || h - sy < 64 || w - dx < 64 ||
@@ -216,18 +193,26 @@ static int validate(bk_gpu_stream_frame *f, char *error, size_t cap) {
         goto bad;
       f->plan.copies++;
     } else if (action == 3) {
-      if (quality != 50 && quality != 100)
+      if (quality != 25 && quality != 50 && quality != 100)
         goto bad;
-      unsigned value = o->plan[n + 3 + i];
+      unsigned value = o->plan[n + 3 + i]&0x03000000u;
       f->plan.copy_mismatch += value == 0x02000000;
       f->plan.copy_incomplete += value == 0x01000000;
     } else if (action == 4) {
-      if (quality != 75 && quality != 100)
+      if (quality != 50 && quality != 75 && quality != 100)
         goto bad;
     } else if (action != 0)
       goto bad;
   }
-  for (unsigned stage = 0; stage < 3; stage++) {
+  if(f->plan.copy_previous_hits>f->plan.copies ||
+     f->plan.copy_previous_hits>f->plan.copy_previous_attempts ||
+     f->plan.copy_previous_attempts>n || f->plan.motion_non_solid>n ||
+     f->plan.motion_unchanged>f->plan.motion_non_solid)goto bad;
+  for(unsigned i=0;i<2;i++) {
+    if(f->plan.pass_non_solid[i]>n || f->plan.pass_success[i]>f->plan.pass_non_solid[i])goto bad;
+    if(f->plan.dual_pass_non_solid[i]>f->plan.pass_non_solid[i] || f->plan.dual_pass_success[i]>f->plan.dual_pass_non_solid[i])goto bad;
+  }
+  for (unsigned stage = 0; stage < bk_progressive_pass_count(f->quality); stage++) {
     const bk_progressive_frame_pass *p = &o->passes[stage];
     /* Both UPGRADE passes share the budget admitted for this frame. */
     unsigned limit = stage ? f->refinement_budget - f->plan.upgrades : n;
@@ -238,7 +223,7 @@ static int validate(bk_gpu_stream_frame *f, char *error, size_t cap) {
     for (unsigned i = 0; i < p->count; i++) {
       unsigned id = p->tiles[i],
                expected = (stage ? 4 : 3) |
-                          ((stage ? stage == 1 ? 75 : 100 : f->quality) << 8);
+                          ((stage ? bk_progressive_pass_target(f->quality,stage) : f->quality) << 8);
       if (id >= n || encoded[id] || o->plan[id] != expected)
         goto bad;
       encoded[id] = 1;
@@ -246,7 +231,7 @@ static int validate(bk_gpu_stream_frame *f, char *error, size_t cap) {
         uint32_t length = p->lengths[i * 6 + j],
                  limit = f->pool->backend->preprocessing
                              ? (stage || j      ? 0
-                                : f->input.nv12 ? 6144
+                                : (o->ict==4||o->ict==5) ? sizeof(bk_ict8_planes) : o->ict ? 24576 : f->input.nv12 ? 6144
                                                 : 16384)
                          : stage ? (j % 2 ? 2048 : 4096)
                                  : (j % 2 ? 0 : 32768);
@@ -276,18 +261,53 @@ static int prepare_native(bk_gpu_stream_frame *f, char *error, size_t cap) {
   if (f->failed)
     return gpu_error(error, cap, "native GPU frame failed");
   int status;
+  uint64_t completion_start=rfx_now_ns();
   do {
+    // Callback-backed backends wait only on frame-owned state. Keep the stream
+    // mutex free so subsequent captures can submit while this job completes.
+    if (f->pool->backend->wait) {
+      status = f->pool->backend->wait(f->pool->backend, f->job, &f->output,
+                                      error, cap);
+      break;
+    }
+#if BK_DX10_RFX_PROFILE || BK_DX10_WAIT_PROFILE
+    uint64_t profile_at=rfx_now_ns();
+#endif
     rfx_mutex_lock(&f->pool->mutex);
+#if BK_DX10_RFX_PROFILE || BK_DX10_WAIT_PROFILE
+    f->profile_poll_lock_ns+=rfx_now_ns()-profile_at;profile_at=rfx_now_ns();
+#endif
     status = f->pool->backend->poll(f->pool->backend, f->job, &f->output, error,
                                     cap);
+#if BK_DX10_RFX_PROFILE || BK_DX10_WAIT_PROFILE
+    f->profile_poll_work_ns+=rfx_now_ns()-profile_at;
+#endif
     rfx_mutex_unlock(&f->pool->mutex);
-    if (status == 1)
+    if (status == 1) {
+#if BK_DX10_RFX_PROFILE || BK_DX10_WAIT_PROFILE
+      profile_at=rfx_now_ns();
+#endif
       gpu_pause(f->pool);
+#if BK_DX10_RFX_PROFILE || BK_DX10_WAIT_PROFILE
+      f->profile_poll_pause_ns+=rfx_now_ns()-profile_at;
+#endif
+    }
   } while (status == 1);
   if (status || validate(f, error, cap)) {
     f->failed = 1;
     return -1;
   }
+  f->plan.completion_ns=rfx_now_ns()-completion_start;
+  f->plan.compare_map_ns=f->output->compare_map_ns;
+  f->plan.export_submit_ns=f->output->export_submit_ns;
+  f->plan.pixel_copy_calls=f->output->pixel_copy_calls;
+  f->plan.readback_bytes=f->output->readback_bytes;
+  f->plan.readback_ns=f->output->readback_ns;
+  f->plan.readback_copies=f->output->readback_copies;
+  memcpy(f->plan.gpu_ns,f->output->profile_gpu_ns,sizeof(f->plan.gpu_ns));
+  memcpy(f->plan.gpu_split_ns,f->output->profile_gpu_split_ns,sizeof(f->plan.gpu_split_ns));
+  f->plan.gpu_valid=f->output->profile_gpu_valid;
+  f->plan.gpu_split_valid=f->output->profile_gpu_split_valid;
   rfx_mutex_lock(&f->pool->mutex);
   int poisoned = f->pool->poisoned;
   rfx_mutex_unlock(&f->pool->mutex);
@@ -296,6 +316,11 @@ static int prepare_native(bk_gpu_stream_frame *f, char *error, size_t cap) {
     return gpu_error(error, cap, "native GPU dependency failed");
   }
   if (f->pool->cpu) {
+    // GPU results may be three frames ahead while the CPU keeps its existing
+    // two-frame residency limit. Wait before allocating/admitting the next CPU
+    // frame, and observe GPU shutdown so Close never waits on retained slots.
+    if (bk_rfx_stream_wait_available(f->pool->cpu, &f->pool->admission_cancelled) < 0)
+      return gpu_error(error, cap, "CPU preprocessing admission stopped or cancelled");
     unsigned n = f->output->tiles;
     uint8_t *pairs = malloc(n * 2);
     if (!pairs) {
@@ -307,9 +332,9 @@ static int prepare_native(bk_gpu_stream_frame *f, char *error, size_t cap) {
       pairs[i * 2] = (uint8_t)f->output->plan[i];
       pairs[i * 2 + 1] = (uint8_t)(f->output->plan[i] >> 8);
     }
-    bk_rfx_stream_prepared prepared[3];
+    bk_rfx_stream_prepared prepared[4];
     memset(prepared, 0, sizeof(prepared));
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < (int)bk_progressive_pass_count(f->quality); i++) {
       const bk_progressive_frame_pass *p = &f->output->passes[i];
       prepared[i] = (bk_rfx_stream_prepared){
           p->packed,
@@ -319,16 +344,17 @@ static int prepare_native(bk_gpu_stream_frame *f, char *error, size_t cap) {
           i                   ? ANYKVM_RFX_UPGRADE
           : f->quality == 100 ? ANYKVM_RFX_SIMPLE
                               : ANYKVM_RFX_FIRST,
-          i                   ? 0x100u + i
+          i                   ? bk_progressive_pass_bits(f->quality,i)
           : f->quality == 100 ? 0
-                              : 0x100,
-          f->input.nv12 ? ANYKVM_RFX_NV12 : ANYKVM_RFX_BGRA,
+                              : bk_progressive_pass_bits(f->quality,0),
+          f->output->ict==5 ? ANYKVM_RFX_ICT8_TRANSPOSED : f->output->ict==4 ? ANYKVM_RFX_ICT8_PLANES : f->output->ict ? ANYKVM_RFX_ICT : f->input.nv12 ? ANYKVM_RFX_NV12 : ANYKVM_RFX_BGRA,
           i ? 4 : 3,
-          i ? i == 1 ? 75 : 100 : (unsigned)f->quality};
+          bk_progressive_pass_target(f->quality,i)};
     }
-    f->cpu = bk_rfx_stream_submit_prepared3(
+    f->cpu = bk_rfx_stream_submit_prepared3_copies(
         f->pool->cpu, f->input.width, f->input.height, f->quality, prepared,
-        pairs, f->output->plan + n + 3, f->plan.pending, f->cpu_inputs);
+        pairs, f->output->plan + n + 3, f->plan.pending,
+        f->plan.copies ? f->parameters + 12 : NULL, f->has_copy ? &f->copy_rectangle : NULL, f->cpu_inputs);
     free(pairs);
     if (!f->cpu) {
       f->failed = 1;
@@ -462,152 +488,54 @@ static int native_moves(bk_gpu_stream_frame *f,
   }
   return 0;
 }
-// Capture hints remain advisory. Construct the fitted Tile map here, without
-// exporting GPU decisions or expanding dense motion metadata in Go.
-static int native_damage_moves(bk_gpu_stream_frame *f,
-                               const bk_gpu_stream_input *input, char *error,
-                               size_t cap) {
-  const bk_gpu_damage *d = &input->damage;
-  bk_gpu_stream *pool = f->pool;
-  int w = input->width, h = input->height, sw = d->width, sh = d->height;
-  if (pool->cpu || input->force || !d->present || !d->stream ||
-      d->stream != pool->damage_stream ||
-      d->sequence <= pool->damage_sequence || sw != pool->damage_width ||
-      sh != pool->damage_height || sw < 1 || sh < 1 || sw > 8192 || sh > 8192 ||
-      !f->parameters || f->input.words != 12)
-    return 0;
-  int motion = d->motion_present;
-  size_t source_cols = (sw + 63) / 64;
-  if (motion) {
-    if (!d->offsets || d->motion_previous != pool->damage_sequence ||
-        d->offset_count != source_cols * ((sh + 63) / 64))
-      return 0;
-  } else if (!d->valid || d->coalesced ||
-             d->previous != pool->damage_sequence || !input->moves ||
-             !input->move_count || input->move_count > 64) {
-    return 0;
-  }
-  int fw = w, fh = h;
-  if ((int64_t)sw * h > (int64_t)sh * w)
-    fh = (int64_t)sh * w / sw;
-  else
-    fw = (int64_t)sw * h / sh;
-  if (!fw)
-    fw = 1;
-  if (!fh)
-    fh = 1;
-  int left = (w - fw) / 2, top = (h - fh) / 2;
-  size_t cols = (w + 63) / 64, n = cols * ((h + 63) / 64);
-  uint32_t *map = realloc(f->parameters, (12 + n * 2) * sizeof(*map));
-  if (!map)
-    return gpu_error(error, cap, "native GPU motion-map allocation failed");
-  f->parameters = map;
-  f->input.parameters = map;
-  f->input.words = 12 + n * 2;
-  map[11] = 1;
-  for (size_t i = 0; i < n * 2; i++)
-    map[12 + i] = UINT32_MAX;
-  if (motion) {
-    for (int y = 0; y <= h - 64; y += 64) {
-      for (int x = 0; x <= w - 64; x += 64) {
-        if (x >= left + fw || x + 64 <= left || y >= top + fh || y + 64 <= top)
-          continue;
-        int cx = x + 32, cy = y + 32;
-        if (cx < left)
-          cx = left;
-        if (cx >= left + fw)
-          cx = left + fw - 1;
-        if (cy < top)
-          cy = top;
-        if (cy >= top + fh)
-          cy = top + fh - 1;
-        int sx = (int64_t)(cx - left) * sw / fw;
-        int sy = (int64_t)(cy - top) * sh / fh;
-        bk_gpu_tile_offset delta =
-            d->offsets[(sy / 64) * source_cols + sx / 64];
-        if (delta.dx == INT32_MIN || delta.dy == INT32_MIN)
-          continue;
-        int64_t dx = (int64_t)delta.dx * fw, dy = (int64_t)delta.dy * fh;
-        if (dx % sw || dy % sh)
-          continue;
-        dx /= sw;
-        dy /= sh;
-        if ((!dx && !dy) || x - dx < 0 || y - dy < 0 || x - dx > w - 64 ||
-            y - dy > h - 64)
-          continue;
-        size_t at = 12 + 2 * ((y / 64) * cols + x / 64);
-        map[at] = (uint32_t)(x - dx);
-        map[at + 1] = (uint32_t)(y - dy);
-      }
-    }
-  } else {
-    for (size_t i = 0; i < input->move_count; i++) {
-      const bk_gpu_move *m = &input->moves[i];
-      if (m->width <= 0 || m->height <= 0 || m->width > sw || m->height > sh ||
-          m->source_x < 0 || m->source_y < 0 || m->destination_x < 0 ||
-          m->destination_y < 0 || m->source_x > sw - m->width ||
-          m->destination_x > sw - m->width || m->source_y > sh - m->height ||
-          m->destination_y > sh - m->height ||
-          (m->source_x == m->destination_x && m->source_y == m->destination_y))
-        continue;
-      int values[6] = {m->source_x,      m->source_y, m->destination_x,
-                       m->destination_y, m->width,    m->height},
-          exact = 1;
-      for (int j = 0; j < 6; j++) {
-        int numerator = j % 2 ? fh : fw, denominator = j % 2 ? sh : sw;
-        int64_t value = (int64_t)values[j] * numerator;
-        if (value % denominator)
-          exact = 0;
-        values[j] = value / denominator;
-      }
-      if (!exact)
-        continue;
-      int dx = values[2] + left, dy = values[3] + top;
-      for (int y = (dy + 63) / 64 * 64; y + 64 <= dy + values[5]; y += 64) {
-        for (int x = (dx + 63) / 64 * 64; x + 64 <= dx + values[4]; x += 64) {
-          size_t at = 12 + 2 * ((y / 64) * cols + x / 64);
-          if (map[at] == UINT32_MAX) {
-            map[at] = values[0] + left + x - dx;
-            map[at + 1] = values[1] + top + y - dy;
-          }
-        }
-      }
-    }
-  }
-  return 0;
+// Generate shader work only from this frame's single retained-frame rectangle.
+static int native_damage_copy(bk_gpu_stream_frame *f,const bk_gpu_stream_input *input,char *error,size_t cap) {
+ const bk_gpu_damage *d=&input->damage;bk_gpu_stream *p=f->pool;
+ bk_rfx_damage hint={.stream=d->stream,.sequence=d->sequence,.width=d->width,.height=d->height,
+   .copy_present=d->copy_present,.copy_previous=d->copy_previous,.copy=d->copy};
+ bk_rfx_damage_state state={p->damage_stream,p->damage_sequence,p->damage_width,p->damage_height};
+ if(input->force||!d->present||!f->parameters||f->input.words!=12||!bk_rfx_copy_available(&hint,&state)||
+    !bk_rfx_copy_rectangle(&f->copy_rectangle,&hint,input->width,input->height,input->rotation))return 0;
+ f->has_copy=1;
+ size_t n=((input->width+63)/64)*((input->height+63)/64);
+ uint32_t *map=realloc(f->parameters,(12+n*2)*4);
+ if(!map)return gpu_error(error,cap,"native Copy work allocation failed");
+ f->parameters=map;f->input.parameters=map;f->input.words=12+n*2;map[11]=1;
+ bk_rfx_copy_candidates_rotated(map+12,&hint,input->width,input->height,input->rotation);
+ return 0;
 }
 // Rectangles cover the acquisition interval, including coalesced intervals.
 // The same C geometry policy serves CPU encoding and all GPU backends.
 static int native_damage_rectangles(bk_gpu_stream_frame *f,const bk_gpu_stream_input *input,char *error,size_t cap) {
  const bk_gpu_damage *d=&input->damage;bk_gpu_stream *p=f->pool;
- if(!d->present||!d->valid||input->force||!f->parameters||!(input->handle||input->pixels))return 0;
- bk_rfx_damage_state state={p->damage_stream,p->damage_sequence,p->damage_width,p->damage_height};
- bk_rfx_damage hint={d->stream,d->previous,d->sequence,d->width,d->height,d->valid,d->rects,d->rect_count,
-     (const bk_rfx_damage_move *)input->moves,input->move_count};
- uint32_t *params=f->parameters,n=((input->width+63)/64)*((input->height+63)/64);
- if(d->rect_count==1&&d->rects&&d->rects[0].x0==0&&d->rects[0].y0==0&&d->rects[0].x1==d->width&&d->rects[0].y1==d->height&&!params[6]&&!params[7]&&params[8]==params[4]&&params[9]==params[5])return 0;
- uint8_t *mask=malloc(n);if(!mask)return gpu_error(error,cap,"native damage allocation failed");
- int dw=(input->rotation==90||input->rotation==270)?d->height:d->width,dh=(input->rotation==90||input->rotation==270)?d->width:d->height;
- int fw=input->width,fh=input->height;
- if(dw>0&&dh>0){if((int64_t)dw*fh>(int64_t)dh*fw)fh=(int64_t)dh*fw/dw;else fw=(int64_t)dw*fh/dh;}
- if(fw<1)fw=1;if(fh<1)fh=1;
- int valid=bk_rfx_damage_candidates(mask,&state,&hint,input->width,input->height,input->rotation,
-     (input->width-fw)/2,(input->height-fh)/2,fw,fh,input->force);
- uint32_t count=0;if(valid)for(uint32_t i=0;i<n;i++)count+=mask[i]!=0;
- if(valid&&count<n) {
-  size_t base=f->input.words;uint32_t *next=realloc(f->parameters,(base+1+count)*4);
-  if(!next){free(mask);return gpu_error(error,cap,"native comparison-list allocation failed");}
-  f->parameters=next;f->input.parameters=next;next[11]|=2;next[base]=count;
-  for(uint32_t i=0,j=0;i<n;i++)if(mask[i])next[base+1+j++]=i;
-  f->input.words=base+1+count;
+ if(!d->present||!d->valid||input->force||!f->parameters||!(input->handle||input->pixels)||
+    !p->damage_stream||d->stream!=p->damage_stream||d->previous!=p->damage_sequence||
+    d->width!=p->damage_width||d->height!=p->damage_height||d->rect_count>16384||(d->rect_count&&!d->rects))return 0;
+ bk_rfx_damage hint={.width=d->width,.height=d->height};
+ size_t base=f->input.words;
+ uint32_t *next=realloc(f->parameters,(base+1+d->rect_count*4)*4);
+ if(!next)return gpu_error(error,cap,"native dirty rectangle allocation failed");
+ f->parameters=next;f->input.parameters=next;
+ size_t count=0;
+ for(size_t i=0;i<d->rect_count;i++){
+  bk_rfx_damage_rect r;
+  if(!bk_rfx_damage_map_rectangle(&r,&hint,d->rects[i],input->width,input->height,input->rotation,next[6],next[7],next[8],next[9]))return 0;
+  next[base+1+count*4]=r.x0;next[base+2+count*4]=r.y0;next[base+3+count*4]=r.x1;next[base+4+count*4]=r.y1;count++;
  }
- free(mask);return 0;
+ next[11]|=32;next[base]=count;f->input.words=base+1+count*4;
+ return 0;
+}
+static int native_trusted_copies(bk_gpu_stream_frame *f,const bk_gpu_stream_input *in,char *error,size_t cap) {
+ (void)error;(void)cap;
+ // A single configuration bit selects shader policy. No per-Tile Trusted map.
+ if(in->trust_full_tiles && !in->force && f->has_copy)f->parameters[11]|=4;
+ return 0;
 }
 bk_gpu_stream_frame *bk_gpu_stream_submit(bk_gpu_stream *p,
                                           const bk_gpu_stream_input *input,
                                           int quality, int budget, char *error,
                                           size_t cap) {
-  if (!p || !input || (quality != 50 && quality != 100) || budget < 0 ||
+  if (!p || !input || (quality != 25 && quality != 50 && quality != 100) || budget < 0 ||
       budget > 16384 || input->width < 1 || input->height < 1 ||
       input->width > 8192 || input->height > 8192) {
     gpu_error(error, cap, "invalid native GPU stream input");
@@ -622,7 +550,7 @@ bk_gpu_stream_frame *bk_gpu_stream_submit(bk_gpu_stream *p,
   f->pool = p;
   f->input = *input;
   f->quality = quality;
-  f->refinement_budget = quality == 50 ? (uint32_t)budget : 0;
+  f->refinement_budget = quality < 100 ? (uint32_t)budget : 0;
   if (input->words &&
       (!input->parameters ||
        (input->words != 12 &&
@@ -680,25 +608,46 @@ bk_gpu_stream_frame *bk_gpu_stream_submit(bk_gpu_stream *p,
     free(f);
     return NULL;
   }
+#if BK_DX10_WAIT_PROFILE
+  uint64_t submit_at=rfx_now_ns();
+#endif
   rfx_mutex_lock(&p->mutex);
-  if (native_damage_moves(f, input, error, cap) || native_damage_rectangles(f,input,error,cap)) {
+#if BK_DX10_WAIT_PROFILE
+  f->profile_submit_lock_ns=rfx_now_ns()-submit_at;submit_at=rfx_now_ns();
+#endif
+  if(!input->force&&p->damage_stream&&input->damage.present&&input->damage.copy_present&&
+     (input->damage.stream!=p->damage_stream||input->damage.copy_previous!=p->damage_sequence))f->plan.copy_reference_misses=1;
+  if (native_damage_copy(f, input, error, cap) || native_damage_rectangles(f,input,error,cap) || native_trusted_copies(f,input,error,cap)) {
     rfx_mutex_unlock(&p->mutex);
     free(f->parameters);
     free(f);
     return NULL;
   }
+  if(input->strict_copy_source&&f->parameters)f->parameters[11]|=8;
   f->input.moves = NULL;
   f->input.move_count = 0;
   f->input.damage.rects=NULL;f->input.damage.rect_count=0;
-  f->input.damage.offsets = NULL;
-  f->input.damage.offset_count = 0;
+
   if (!input->handle && !input->pixels)
     f->input.nv12 = p->last_nv12;
   int status = p->closed || p->poisoned
                    ? -1
                    : p->backend->submit(p->backend, &f->input, quality, budget,
                                         &f->job, error, cap);
+  while (status == BK_GPU_SUBMIT_DRAIN && !p->closed && !p->poisoned) {
+    // Release the stream mutex so completion and frame release can progress.
+    rfx_cond_wait(&p->changed, &p->mutex);
+    status = p->closed || p->poisoned
+                 ? -1
+                 : p->backend->submit(p->backend, &f->input, quality, budget,
+                                      &f->job, error, cap);
+  }
+#if BK_DX10_WAIT_PROFILE
+  f->profile_submit_ns=rfx_now_ns()-submit_at;
+#endif
   if (status) {
+    if (p->closed || p->poisoned)
+      gpu_error(error, cap, "native GPU submission cancelled or failed");
     rfx_mutex_unlock(&p->mutex);
     free(f->parameters);
     free(f);
@@ -732,8 +681,17 @@ int bk_gpu_stream_info(bk_gpu_stream_frame *f, bk_gpu_stream_plan *out,
   if (!f || ready(f, error, cap))
     return -1;
   *out = f->plan;
-  out->comparisons =
-      f->parameters ? bk_progressive_surface_comparisons(f->parameters) : 0;
+  if(f->cpu) {
+    bk_rfx_stream_stats stats;
+    const uint8_t *actions,*qualities;const uint32_t *colors;
+    if(!bk_rfx_stream_info(f->cpu,&stats,&actions,&qualities,&colors))return gpu_error(error,cap,"Copy source refinement failed");
+    out->copy_source_refinements=stats.copy_source_refinements;
+    out->gray_encoded=stats.gray_first;
+    out->cpu_queue_ns=stats.started>=stats.submitted?stats.started-stats.submitted:0;
+    out->cpu_analyze_ns=stats.compared>=stats.started?stats.compared-stats.started:0;
+    out->cpu_output_ns=stats.finished>=stats.compared?stats.finished-stats.compared:0;
+  }
+  out->comparisons=f->plan.comparison_actual;
   return 0;
 }
 static void wire_part(bk_gpu_stream_frame *f, const void *data, size_t bytes) {
@@ -746,12 +704,12 @@ static int next_packet_parts(bk_gpu_stream_frame *f, uint32_t frame, int first,
   *done = 0;
   memset(packet, 0, sizeof(*packet));
   unsigned columns = (f->input.width + 63) / 64;
-  while (f->stage < 3 && f->cursor == f->output->passes[f->stage].count) {
+  while (f->stage < bk_progressive_pass_count(f->quality) && f->cursor == f->output->passes[f->stage].count) {
     f->stage++;
     f->cursor = 0;
     f->offset = 0;
   }
-  if (f->stage == 3) {
+  if (f->stage == (int)bk_progressive_pass_count(f->quality)) {
     *done = 1;
     return 0;
   }
@@ -772,8 +730,8 @@ static int next_packet_parts(bk_gpu_stream_frame *f, uint32_t frame, int first,
     if (64 + count * 34 + payload >= 32768)
       break;
   }
-  int layered = f->stage || f->quality == 50;
-  unsigned bits = f->stage ? 0x100 + f->stage : f->quality == 100 ? 0 : 0x100;
+  int layered = f->stage || f->quality < 100;
+  unsigned bits = bk_progressive_pass_bits(f->quality,f->stage);
   size_t prefix = (first ? 22 : 0) + 12 + 6 + 12 + count * 8 + 5 +
                   (layered ? 16 : 0),
          total = prefix + payload + 6;
@@ -827,7 +785,7 @@ static int next_packet_parts(bk_gpu_stream_frame *f, uint32_t frame, int first,
   f->cursor += count;
   f->offset = offset;
   *done = f->cursor == pass->count;
-  for (int stage = f->stage + 1; stage < 3; stage++)
+  for (int stage = f->stage + 1; stage < bk_progressive_pass_count(f->quality); stage++)
     if (f->output->passes[stage].count)
       *done = 0;
   return 0;
@@ -920,20 +878,37 @@ void bk_gpu_stream_release(bk_gpu_stream_frame *f) {
     return;
   char error[256];
   ready(f, error, sizeof(error));
+#if BK_DX10_WAIT_PROFILE
+  uint64_t release_at=rfx_now_ns(),release_cpu;
+#endif
   if (f->cpu)
     bk_rfx_stream_release(f->cpu);
-  for (int i = 0; i < 3; i++)
+  for (int i = 0; i < (int)bk_progressive_pass_count(f->quality); i++)
     if (f->cpu_inputs[i])
       bk_rfx_stream_input_free(f->cpu_inputs[i]);
   bk_gpu_stream *p = f->pool;
+#if BK_DX10_WAIT_PROFILE
+  release_cpu=rfx_now_ns()-release_at;release_at=rfx_now_ns();
+#endif
   rfx_mutex_lock(&p->mutex);
+#if BK_DX10_WAIT_PROFILE
+  p->profile_last_release[0]=release_cpu;
+  p->profile_last_release[1]=rfx_now_ns()-release_at;release_at=rfx_now_ns();
+#endif
   if (f->job)
     p->backend->release(p->backend, f->job);
+#if BK_DX10_WAIT_PROFILE
+  p->profile_last_release[2]=rfx_now_ns()-release_at;
+#ifdef _WIN32
+  if(p->backend->wait_release)p->backend->wait_release(p->backend,p->profile_last_release+3);
+#endif
+#endif
   bk_gpu_stream_frame **it = &p->frames;
   while (*it && *it != f)
     it = &(*it)->next;
   if (*it)
     *it = f->next;
+  rfx_cond_broadcast(&p->changed);
   rfx_mutex_unlock(&p->mutex);
   free(f->parameters);
   free(f->controls);
@@ -957,7 +932,12 @@ void bk_gpu_stream_stats(bk_gpu_stream *p, char *out, size_t cap) {
   rfx_mutex_unlock(&p->mutex);
 }
 int bk_gpu_stream_tile_limit(bk_gpu_stream *p) {
-  return p ? p->backend->limit : 0;
+  if (!p)
+    return 0;
+  rfx_mutex_lock(&p->mutex);
+  int limit = p->backend->limit;
+  rfx_mutex_unlock(&p->mutex);
+  return limit;
 }
 void bk_gpu_stream_sync(bk_gpu_stream *p) {
   rfx_mutex_lock(&p->mutex);
@@ -966,13 +946,22 @@ void bk_gpu_stream_sync(bk_gpu_stream *p) {
     rfx_cond_wait(&p->changed, &p->mutex);
   rfx_mutex_unlock(&p->mutex);
 }
-void bk_gpu_stream_close(bk_gpu_stream *p) {
+void bk_gpu_stream_cancel(bk_gpu_stream *p) {
   if (!p)
     return;
   rfx_mutex_lock(&p->mutex);
   p->closed = 1;
   rfx_cond_signal(&p->queued);
+  rfx_cond_broadcast(&p->changed);
   rfx_mutex_unlock(&p->mutex);
+  // No GPU mutex is held while entering the CPU pool. Wake admission even
+  // when downstream retains every CPU slot.
+  bk_rfx_stream_cancel_admission(p->cpu, &p->admission_cancelled);
+}
+void bk_gpu_stream_close(bk_gpu_stream *p) {
+  if (!p)
+    return;
+  bk_gpu_stream_cancel(p);
   rfx_thread_join(p->worker, NULL);
   while (p->frames)
     bk_gpu_stream_release(p->frames);

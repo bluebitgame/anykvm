@@ -179,7 +179,17 @@ func TestPreparedNV12RejectedMoveCandidates(t *testing.T) {
 				}
 			}
 			frame, err := analyzer.Analyze(pixels, w, h, PixelNV12, false, []SurfaceMove{move}, FramePreparationOptions{})
-			if err != nil || frame.Decisions[5].Action != action {
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := action
+			if action == TileNone {
+				want = TileEncode
+				if frame.Colors[5] != ProgressiveCopySourceIncomplete {
+					t.Fatal("missing incomplete Copy reason")
+				}
+			}
+			if frame.Decisions[5].Action != want {
 				t.Fatalf("offset=%v action=%v decisions=%v error=%v", offset, action, frame.Decisions, err)
 			}
 			restored, err := frame.Apply(previous, []SurfaceMove{move})

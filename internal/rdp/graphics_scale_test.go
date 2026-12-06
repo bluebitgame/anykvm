@@ -329,8 +329,8 @@ func TestClientScalingNegotiatedFallback(t *testing.T) {
 			wait()
 			if tc.scaled {
 				assertScaledFrame(t, c, conn, 640, 360, 800, 600)
-			} else if conn.surfaceW != 640 || conn.surfaceH != 360 || conn.outputW != 640 || conn.outputH != 360 {
-				t.Fatal("fallback changed source-sized output")
+			} else if conn.surfaceW != 800 || conn.surfaceH != 600 || conn.outputW != 800 || conn.outputH != 600 || conn.scaledMaps != 0 || c.input.contentRect != image.Rect(0, 75, 800, 525) {
+				t.Fatal("fallback did not encode and map the fitted client canvas")
 			}
 			// A static source is requeued on layout change, without new capture damage.
 			c.setOutputSize(200, 200)

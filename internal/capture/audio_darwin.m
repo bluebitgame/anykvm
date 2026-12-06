@@ -5,6 +5,7 @@
 #import <stdlib.h>
 #import <string.h>
 #include "device_types_darwin.h"
+#include <stdint.h>
 
 // --- Audio ring buffer (shared with Go) ---
 // Stores interleaved S16LE PCM produced by the AVFoundation audio tap.
@@ -13,6 +14,18 @@ static uint8_t g_audio_ring[AUDIO_RING_CAP];
 static size_t  g_audio_head = 0; // write pos
 static size_t  g_audio_tail = 0; // read pos
 static pthread_mutex_t g_audio_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static void (*g_audio_notify)(uintptr_t);
+static uintptr_t g_audio_context;
+
+// Serialize detachment with callbacks before Go deletes the registration handle.
+void audio_buf_set_ready(void (*notify)(uintptr_t), uintptr_t context) {
+    pthread_mutex_lock(&g_audio_mutex);
+    g_audio_notify = notify;
+    g_audio_context = context;
+    if (notify && g_audio_head != g_audio_tail) notify(context);
+    pthread_mutex_unlock(&g_audio_mutex);
+}
 
 static size_t audio_ring_used(void) {
     return (g_audio_head - g_audio_tail);
@@ -28,6 +41,7 @@ static void audio_ring_write(const uint8_t *src, size_t len) {
         g_audio_ring[g_audio_head % AUDIO_RING_CAP] = src[i];
         g_audio_head++;
     }
+    if (len && g_audio_notify) g_audio_notify(g_audio_context);
     pthread_mutex_unlock(&g_audio_mutex);
 }
 

@@ -198,13 +198,30 @@ class RuntimeTests(unittest.TestCase):
                 patch.object(runtime.shutil, "which", return_value="tool"), \
                 patch.object(runtime.subprocess, "run") as run:
             env = {"CC": '"/compiler path/clang" --target=aarch64-linux-gnu --sysroot=/sdk',
-                   "CGO_CFLAGS": "-I/sdk/include", "CGO_LDFLAGS": "-L/sdk/lib"}
-            runtime.cmake_build(Path(temporary), Path(temporary) / "prefix", "linux/arm64", env)
+                   "CGO_CFLAGS": "-g -I/sdk/include", "CGO_LDFLAGS": "-L/sdk/lib"}
+            source_dir = Path(temporary)
+            prefix = Path(temporary) / "prefix"
+            runtime.cmake_build(source_dir, prefix, "linux/arm64", env)
             arguments = run.call_args_list[0].args[0]
             self.assertIn("-DCMAKE_C_COMPILER=/compiler path/clang", arguments)
             self.assertIn("-DCMAKE_SYSTEM_PROCESSOR=aarch64", arguments)
-            self.assertIn("-DCMAKE_C_FLAGS=--target=aarch64-linux-gnu --sysroot=/sdk -I/sdk/include", arguments)
+            c_flags = next(arg for arg in arguments if arg.startswith("-DCMAKE_C_FLAGS="))
+            self.assertIn("--target=aarch64-linux-gnu --sysroot=/sdk -I/sdk/include", c_flags)
+            self.assertNotIn(" -g ", " " + c_flags + " ")
+            self.assertIn("-ffile-prefix-map=" + source_dir.as_posix() + "=.", c_flags)
+            self.assertIn("-ffile-prefix-map=" + prefix.as_posix() + "=.", c_flags)
+            self.assertIn("-DCMAKE_SKIP_RPATH=ON", arguments)
+            self.assertIn("-DCMAKE_SHARED_LINKER_FLAGS=-L/sdk/lib -Wl,-s", arguments)
             self.assertNotIn("CC", run.call_args_list[0].kwargs["env"])
+
+    def test_cmake_darwin_sets_rpath_install_name_without_host_prefix(self):
+        with tempfile.TemporaryDirectory() as temporary, \
+                patch.object(runtime.shutil, "which", return_value="tool"), \
+                patch.object(runtime.subprocess, "run") as run:
+            runtime.cmake_build(Path(temporary), Path(temporary) / "prefix", "darwin/arm64", {"CC": "clang"})
+            arguments = run.call_args_list[0].args[0]
+            self.assertIn("-DCMAKE_SKIP_RPATH=ON", arguments)
+            self.assertIn("-DCMAKE_INSTALL_NAME_DIR=@rpath", arguments)
 
     def test_cmake_normalizes_windows_tool_paths(self):
         for arch, cpu in (("amd64", "x86_64"), ("arm64", "aarch64")):

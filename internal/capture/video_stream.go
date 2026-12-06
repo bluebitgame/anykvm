@@ -1,6 +1,23 @@
 package capture
 
-import "anykvm/internal/framerate"
+import (
+	"anykvm/internal/framerate"
+	"errors"
+	"fmt"
+)
+
+// VideoEncodingPolicy is the encoded-video payload budget for one session.
+// Audio, FEC and transport headers require additional network bandwidth.
+type VideoEncodingPolicy struct{ FPS, Bitrate int }
+
+var ErrVideoEncodingUnsupported = errors.New("video encoding control is unavailable")
+
+func (p VideoEncodingPolicy) Validate() error {
+	if p.FPS < 1 || p.FPS > 240 || p.Bitrate < 100 || p.Bitrate > 1000000 {
+		return fmt.Errorf("invalid video encoding policy fps=%d bitrate_kbps=%d", p.FPS, p.Bitrate)
+	}
+	return nil
+}
 
 // VideoStreamOptions are negotiated by the streaming client for the next open.
 // Changing them requires closing and reopening the capture device.
@@ -38,6 +55,12 @@ type VideoBitrateAutoConfigurer interface {
 // Bridge calls it before each Open; nil restores normal Web/VNC capture.
 type GameStreamCaptureConfigurer interface {
 	SetGameStreamCaptureOptions(*VideoStreamOptions)
+}
+
+// GameStreamPassthroughSource supplies already encoded video from its sender.
+// It needs no local encoder, including for explicitly negotiated 4:4:4 video.
+type GameStreamPassthroughSource interface {
+	SupportsGameStreamPassthrough(codec string, chroma444 bool) bool
 }
 
 func (d *ffmpegDevice) SetVideoStreamOptions(o *VideoStreamOptions) { d.streamOptions = o }

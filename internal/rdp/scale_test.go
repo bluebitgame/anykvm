@@ -7,7 +7,81 @@ import (
 
 	"anykvm/internal/bridge"
 	"anykvm/internal/capture"
+	"anykvm/internal/gpuconv"
 )
+
+func TestServerBitmapCanvasMatchesGPUFitAndPointer(t *testing.T) {
+	c := channelTestClient()
+	c.codec = codecProgressive
+	c.setOutputSize(1532, 1007)
+	f := bridge.Frame{Format: capture.FormatRaw, Width: 1440, Height: 900, SourceWidth: 1440, SourceHeight: 900}
+	w, h := c.bitmapOutputSize(f, f.Width, f.Height)
+	if w != 1532 || h != 1007 {
+		t.Fatalf("canvas=%dx%d", w, h)
+	}
+	pixels, output := scaleBitmap(bytes.Repeat([]byte{40, 100, 180, 255}, 1440*900), f, w, h)
+	content := image.Rect(0, 25, 1532, 982)
+	if output.ContentRect != content {
+		t.Fatalf("CPU fit=%v", output.ContentRect)
+	}
+	params, err := gpuconv.SurfaceParameters(&gpuconv.Surface{Width: 1440, Height: 900, SharedTexture: 1}, w, h, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if params[4] != 1532 || params[5] != 1007 || params[6] != 0 || params[7] != 25 || params[8] != 1532 || params[9] != 957 {
+		t.Fatalf("GPU fit=%v", params)
+	}
+	for _, point := range []image.Point{image.Pt(0, 24), image.Pt(0, 25), image.Pt(1531, 981), image.Pt(1531, 982)} {
+		want := []byte{0, 0, 0, 255}
+		if point.In(content) {
+			want = []byte{40, 100, 180, 255}
+		}
+		at := (point.Y*w + point.X) * 4
+		if !bytes.Equal(pixels[at:at+4], want) {
+			t.Fatalf("pixel %v=%v want %v", point, pixels[at:at+4], want)
+		}
+	}
+	conn := &surfaceTestConn{}
+	c.conn = conn
+	if err := c.ensureGraphicsLayout(c.frameLayout(output, w, h, w, h)); err != nil {
+		t.Fatal(err)
+	}
+	if conn.surfaceW != w || conn.surfaceH != h || conn.outputW != w || conn.outputH != h || conn.scaledMaps != 0 {
+		t.Fatal("legacy canvas was scaled on the client")
+	}
+	hid := &mouseRecorder{}
+	c.input.activate(hid)
+	c.frameGeometry(output, w, h)
+	if c.input.w != w || c.input.h != h || c.input.contentRect != content {
+		t.Fatal("pointer geometry differs from encoded pixels")
+	}
+	for _, fast := range []bool{false, true} {
+		for _, sample := range []struct {
+			point image.Point
+			want  [2]int
+		}{
+			{image.Pt(0, 25), [2]int{0, 0}},
+			{image.Pt(766, 503), [2]int{16394, 16384}},
+			{image.Pt(1492, 942), [2]int{31932, 31430}},
+			{image.Pt(1531, 981), [2]int{32767, 32767}},
+			{image.Pt(0, 0), [2]int{0, 0}},
+			{image.Pt(1531, 1006), [2]int{32767, 32767}},
+		} {
+			var err error
+			if fast {
+				err = c.input.fast(join([]byte{4, 0x20}, u16(0x9000), u16(sample.point.X), u16(sample.point.Y)))
+			} else {
+				err = c.input.slow(join(u16(1), u16(0), u32(0), u16(0x8001), u16(0x9000), u16(sample.point.X), u16(sample.point.Y)))
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := hid.positions[len(hid.positions)-1]; got != sample.want {
+				t.Fatalf("raw=%v HID=%v want %v", sample.point, got, sample.want)
+			}
+		}
+	}
+}
 
 func TestBitmapScalingAndPointerUseSameContent(t *testing.T) {
 	for _, tc := range []struct {

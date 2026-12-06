@@ -8,18 +8,24 @@ import "fmt"
 // a Converter Image on its original device, without exporting pixels to Go.
 // macOS borrows an IOSurface-backed BGRA CVPixelBuffer held by the frame lease.
 type Surface struct {
-	Width, Height int
-	NV12          bool // Video-range BT.709; otherwise BGRA.
-	SharedTexture uintptr
-	AdapterLUID   uint64
-	Rotation      int
-	Image         *Image
-	PixelBuffer   uintptr
+	CaptureStream, CaptureSequence uint64 // Identity stamped when immutable pixels are copied.
+	Width, Height                  int
+	NV12                           bool // Video-range BT.709; otherwise BGRA.
+	SharedTexture                  uintptr
+	SharedNTHandle                 bool // Windows NT handle; SharedTexture is owned by the frame lease.
+	AdapterLUID                    uint64
+	AdapterVendorID                uint32
+	Rotation                       int
+	Image                          *Image
+	PixelBuffer                    uintptr
 }
 
 func (s *Surface) Validate() error {
 	if s == nil {
 		return fmt.Errorf("invalid immutable GPU surface")
+	}
+	if s.SharedNTHandle && (s.SharedTexture == 0 || uint64(^uintptr(0)) < uint64(1)<<63) {
+		return fmt.Errorf("NT shared GPU texture requires a 64-bit Windows handle")
 	}
 	backings := 0
 	if s.SharedTexture != 0 {
@@ -37,6 +43,15 @@ func (s *Surface) Validate() error {
 		return fmt.Errorf("invalid immutable GPU surface")
 	}
 	return nil
+}
+
+// D3DSharedHandle tags NT handles only at the native D3D ABI boundary. The
+// public descriptor retains the actual handle for DuplicateHandle/CloseHandle.
+func (s *Surface) D3DSharedHandle() uintptr {
+	if s.SharedNTHandle {
+		return uintptr(uint64(s.SharedTexture) | (uint64(1) << 63))
+	}
+	return s.SharedTexture
 }
 
 // SurfaceParameters is the shared surface shader's 12-word ABI. Integer fitting

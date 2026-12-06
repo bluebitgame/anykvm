@@ -12,10 +12,12 @@ struct bk_vendor_encoder {
     void *backend;
     const uint8_t *input;
     uintptr_t texture_handle;
-    int rotation;
+    int rotation, picture_qp, caller_priority;
     uint8_t *output;
     size_t output_size;
     int stop, force, result;
+    int command, completion_wait;
+    uint64_t frame_id;
     void *volatile phase;
     char error[512];
 };
@@ -184,6 +186,14 @@ static int bk_vendor_initialize(bk_vendor_encoder *e) {
 // Encoding, Direct3D and COM releases stay on the owning MTA thread.
 static DWORD WINAPI bk_vendor_worker(void *opaque) {
     bk_vendor_encoder *e = opaque;
+    // Match QsvMft's caller-relative policy; ordinary callers stay unchanged.
+    if (e->api == &bk_qsv_api && GetPriorityClass(GetCurrentProcess()) != REALTIME_PRIORITY_CLASS &&
+        (e->caller_priority == THREAD_PRIORITY_ABOVE_NORMAL || e->caller_priority == THREAD_PRIORITY_HIGHEST ||
+         e->caller_priority == THREAD_PRIORITY_TIME_CRITICAL)) {
+        int previous = GetThreadPriority(GetCurrentThread());
+        if (previous != THREAD_PRIORITY_ERROR_RETURN && previous < e->caller_priority)
+            SetThreadPriority(GetCurrentThread(), e->caller_priority);
+    }
     HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     e->result = -1;
     if (SUCCEEDED(hr)) {
@@ -192,7 +202,9 @@ static DWORD WINAPI bk_vendor_worker(void *opaque) {
             char failures[sizeof(e->error)];
             snprintf(failures, sizeof(failures), "modern QSV: %.150s", e->error);
             const bk_vendor_api *fallbacks[] = {&bk_qsv_compat_api, &bk_qsv_legacy_api};
-            for (unsigned n = 0; n < sizeof(fallbacks) / sizeof(*fallbacks); ++n) {
+            // Desktop textures must never fall through to system-memory QSV.
+            unsigned count = (e->options.adapter_set || e->options.cqp || e->options.target_usage != 7) ? 1 : sizeof(fallbacks) / sizeof(*fallbacks);
+            for (unsigned n = 0; n < count; ++n) {
                 if (e->backend) e->api->close(e->backend);
                 e->backend = NULL;
                 free(e->output);
@@ -215,7 +227,13 @@ static DWORD WINAPI bk_vendor_worker(void *opaque) {
             WaitForSingleObject(e->request, INFINITE);
             if (e->stop)
                 break;
-            if (e->texture_handle) {
+            if (e->api == &bk_qsv_api || e->api == &bk_qsv_compat_api)
+                bk_qsv_picture_qp(e->backend, e->picture_qp);
+            if(e->command==1) {
+                e->result=bk_qsv_async_submit(e->backend,e->texture_handle,e->rotation,e->force,e->picture_qp,e->frame_id,e->error,sizeof(e->error));
+            } else if(e->command==2) {
+                e->result=bk_qsv_async_receive(e->backend,e->completion_wait,&e->frame_id,&e->timing,&e->output,&e->output_size,e->error,sizeof(e->error));
+            } else if (e->texture_handle) {
                 e->result = e->api->encode_texture
                                 ? e->api->encode_texture(e->backend, e->texture_handle, e->rotation, e->force,
                                                          &e->output, &e->output_size, e->error, sizeof(e->error))
@@ -236,7 +254,7 @@ static DWORD WINAPI bk_vendor_worker(void *opaque) {
 }
 
 bk_vendor_encoder *bk_vendor_open(int vendor, int width, int height, int num, int den, int bitrate,
-                                  int codec, int adapter_set, uint64_t luid, int timing, int low_latency, char *error, size_t capacity) {
+                                  int codec, int adapter_set, uint64_t luid, int timing, int low_latency, int legacy_qsv_rdp, int cqp, int target_usage, int qp, char *error, size_t capacity) {
     if (vendor < 0 || vendor > 2 || width < 2 || height < 2 || width > 8192 || height > 8192 ||
         width % 2 || height % 2 || num <= 0 || den <= 0 || bitrate <= 0 || bitrate > 1000000 ||
         (codec != 0 && codec != 1 && codec != 2 && !((codec == 3 || codec == 4) && vendor == 0))) {
@@ -251,7 +269,11 @@ bk_vendor_encoder *bk_vendor_open(int vendor, int width, int height, int num, in
     const bk_vendor_api *apis[] = {&bk_nvenc_api, &bk_amf_api, &bk_qsv_api};
     e->api = apis[vendor];
     e->options = (bk_vendor_options){.width=width, .height=height, .num=num, .den=den,
-        .bitrate=bitrate, .codec=codec, .adapter_set=adapter_set, .luid=luid, .low_latency=low_latency};
+        .bitrate=bitrate, .codec=codec, .adapter_set=adapter_set, .luid=luid, .low_latency=low_latency,
+        .legacy_qsv_rdp=legacy_qsv_rdp, .full_range=vendor==2 && legacy_qsv_rdp && codec==0,
+        .cqp=cqp, .target_usage=target_usage, .qp=qp};
+    e->picture_qp = -1;
+    e->caller_priority = GetThreadPriority(GetCurrentThread());
     e->options.phase = &e->phase;
     bk_vendor_phase(&e->options, "opening encoder");
     if (timing) e->options.timing = &e->timing;
@@ -303,7 +325,7 @@ int bk_vendor_encode(bk_vendor_encoder *e, const uint8_t *input, size_t size, in
     return 0;
 }
 
-int bk_vendor_encode_texture(bk_vendor_encoder *e, uintptr_t handle, int rotation, int force,
+int bk_vendor_encode_texture(bk_vendor_encoder *e, uintptr_t handle, int rotation, int force, int qp,
                              uint8_t **output, size_t *length, char *error, size_t capacity) {
     if (!e->api->encode_texture) {
         snprintf(error, capacity, "encoder does not accept shared D3D11 textures");
@@ -312,6 +334,7 @@ int bk_vendor_encode_texture(bk_vendor_encoder *e, uintptr_t handle, int rotatio
     free(e->output);
     e->output = NULL;
     e->output_size = 0;
+    e->picture_qp = qp;
     e->texture_handle = handle;
     memset(&e->timing, 0, sizeof(e->timing));
     e->rotation = rotation;
@@ -335,6 +358,29 @@ const uint8_t *bk_vendor_probe(bk_vendor_encoder *e, size_t *size) {
     return e->output;
 }
 
+int bk_vendor_async_submit(bk_vendor_encoder *e,uintptr_t handle,int rotation,int force,int qp,uint64_t id,char *error,size_t capacity) {
+    if(e->api!=&bk_qsv_compat_api){snprintf(error,capacity,"QSV GPU backend required");return -1;}
+    e->picture_qp=qp; e->command=1;e->texture_handle=handle;e->rotation=rotation;e->force=force;e->frame_id=id;
+    SetEvent(e->request);bk_vendor_wait(e,e->done,"async submit");
+    e->command=0;e->texture_handle=0;
+    if(e->result<0)snprintf(error,capacity,"%s",e->error);
+    return e->result;
+}
+int bk_vendor_async_receive(bk_vendor_encoder *e,int wait,uint64_t *id,bk_vendor_timing *timing,uint8_t **output,size_t *size,char *error,size_t capacity) {
+    if(e->api!=&bk_qsv_compat_api){snprintf(error,capacity,"QSV GPU backend required");return -1;}
+    free(e->output);e->output=NULL;e->output_size=0;
+    e->command=2;e->completion_wait=wait;
+    SetEvent(e->request);bk_vendor_wait(e,e->done,"async receive");e->command=0;
+    if(e->result<0)snprintf(error,capacity,"%s",e->error);
+    if(e->result==0){*id=e->frame_id;*timing=e->timing;*output=e->output;*size=e->output_size;e->output=NULL;e->output_size=0;}
+    return e->result;
+}
+
+void bk_vendor_qsv_map_stats(bk_vendor_encoder *e, int64_t *calls, int64_t *ticks, int64_t *maximum) {
+    *calls = *ticks = *maximum = 0;
+    if (e && (e->api == &bk_qsv_api || e->api == &bk_qsv_compat_api))
+        bk_qsv_map_stats(e->backend, calls, ticks, maximum);
+}
 int bk_vendor_legacy_qsv(bk_vendor_encoder *e) {
     return e && e->api == &bk_qsv_legacy_api;
 }

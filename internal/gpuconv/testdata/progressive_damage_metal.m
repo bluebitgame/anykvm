@@ -24,7 +24,7 @@ static void checkDamage(NSData *shader,NSData *surface,int immutable,uint rotati
             CVPixelBufferUnlockBaseAddress(next,0);CVPixelBufferUnlockBaseAddress(image,kCVPixelBufferLock_ReadOnly);CFRelease(image);image=next;
             pitch=newPitch;
         }
-        bk_rfx_damage_rect r={32,32,33,33};bk_rfx_damage damage={9,step,step+1,sw,sh,1,step==1||step==3?&r:NULL,step==1||step==3?1u:0u,NULL,0};
+        bk_rfx_damage_rect r={32,32,33,33};bk_rfx_damage damage={.stream=9,.previous=step,.sequence=step+1,.width=sw,.height=sh,.valid=1,.rects=step==1||step==3?&r:NULL,.rect_count=step==1||step==3?1u:0u};
         if(step==1||step==3){CVPixelBufferLockBaseAddress(image,0);pixels=CVPixelBufferGetBaseAddress(image);pitch=CVPixelBufferGetBytesPerRow(image);pixels[32*pitch+32*4]^=0x7f;CVPixelBufferUnlockBaseAddress(image,0);}
         uint8_t *mask=calloc(n,1);uint32_t *hint=calloc(13+n,4);memcpy(hint,base,48);size_t words=12;
         if(step>0&&step<4) {

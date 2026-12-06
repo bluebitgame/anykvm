@@ -440,6 +440,63 @@ func (d *directCapture) SupportsGameStreamAV1() bool  { return true }
 
 type hevcOnlyCapture struct{ directCapture }
 
+type passthroughHEVCCapture struct{ scopedCapture }
+
+func (*passthroughHEVCCapture) SupportsGameStreamHEVC() bool { return true }
+func (*passthroughHEVCCapture) SupportsGameStreamPassthrough(codec string, chroma444 bool) bool {
+	return codec == "hevc"
+}
+
+func TestGameStreamHEVCPassthroughNeedsNoHostEncoder(t *testing.T) {
+	for _, chroma444 := range []bool{false, true} {
+		dev := &passthroughHEVCCapture{}
+		b := NewBridge([]*MachineSession{{Capture: dev}}, "alt", 30, 0, 0)
+		if !b.SupportsGameStreamHEVC(0) || !b.SupportsGameStream444(0, "hevc") || b.SupportsGameStream444(0, "h264") {
+			t.Fatal("encoded source depended on the host 444 encoder")
+		}
+		if err := b.Start(); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.StartGameStream(0, capture.VideoStreamOptions{Codec: "hevc", Chroma444: chroma444, Width: 64, Height: 48, FPS: 30}); err != nil {
+			b.Stop()
+			t.Fatal(err)
+		}
+		dev.waitForRead(t)
+		if !dev.gameStream || b.GameStreamCanEncodePlaceholder() {
+			t.Error("passthrough capture attempted a local waiting-picture encoder")
+		}
+		b.StopGameStream()
+		b.Stop()
+	}
+}
+
+type failingPassthroughHEVCCapture struct{ passthroughHEVCCapture }
+
+func (*failingPassthroughHEVCCapture) OpenWithFormat(int, int, int) error {
+	return errors.New("upstream did not confirm HEVC")
+}
+
+func TestGameStreamHEVCPassthroughStartupFailureDoesNotPublishPixels(t *testing.T) {
+	dev := &failingPassthroughHEVCCapture{}
+	b := NewBridge([]*MachineSession{{Capture: dev}}, "alt", 30, 0, 0)
+	sink := &nativeResizeSink{frames: make(chan Frame, 4)}
+	b.SetGameStream(sink, nil)
+	if err := b.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer b.Stop()
+	if err := b.StartGameStream(0, capture.VideoStreamOptions{Codec: "hevc", Width: 64, Height: 48, FPS: 30}); err == nil {
+		t.Fatal("HEVC startup failure was hidden from GameStream")
+	}
+	if len(sink.frames) != 0 || b.capturing {
+		t.Fatal("failed passthrough attempted a local black-picture encoder")
+	}
+	b.StopGameStream()
+	if b.consumers != 0 || b.gsVideo != nil {
+		t.Fatal("failed GameStream startup leaked its reserved consumer")
+	}
+}
+
 func (*hevcOnlyCapture) SupportsVideoCodec(codec string) bool {
 	return codec == "hevc" || codec == "rawvideo" || codec == ""
 }
@@ -719,35 +776,6 @@ func TestBrowserAV1Fallback(t *testing.T) {
 	}
 }
 
-type hevcProbeCapture struct {
-	blockingCapture
-	supported bool
-	probes    int
-}
-
-func (d *hevcProbeCapture) SupportsVideoCodec(codec string) bool {
-	if codec == "hevc" {
-		d.probes++
-		return d.supported
-	}
-	return true
-}
-
-func TestBrowserHEVCProbeAndFallback(t *testing.T) {
-	for _, hardware := range []bool{false, true} {
-		dev := &hevcProbeCapture{supported: hardware}
-		b := NewBridge([]*MachineSession{{Capture: dev}}, "alt", 30, 0, 0)
-		b.SetVideoCodecs(true, false, false)
-		if dev.probes != 0 || b.videoCodec != "h264" {
-			t.Fatal("disabled HEVC probed hardware or changed H.264")
-		}
-		b.SetVideoCodecs(true, true, false)
-		if dev.probes != 1 || (b.videoCodec == "hevc") != hardware || (!hardware && b.videoCodec != "h264") {
-			t.Fatalf("hardware=%v probes=%d codec=%s", hardware, dev.probes, b.videoCodec)
-		}
-	}
-}
-
 type optionalCodecProbeCapture struct {
 	blockingCapture
 	available bool
@@ -776,7 +804,14 @@ func TestBrowserOptionalCodecProbesFollowWants(t *testing.T) {
 				if len(dev.probes) != 0 {
 					t.Fatal("bridge startup probed optional codecs")
 				}
+				b.SetVideoCodecs(true, false, false)
+				if len(dev.probes) != 0 || b.videoCodec != "h264" {
+					t.Fatal("disabled optional codecs probed hardware or changed H.264")
+				}
 				b.SetVideoCodecs(true, hevc, av1)
+				if hevc && !av1 && dev.probes["hevc"] != 1 {
+					t.Fatalf("HEVC-only request probed hardware %d times, want 1", dev.probes["hevc"])
+				}
 				if !hevc && dev.probes["hevc"] != 0 || !av1 && dev.probes["av1"] != 0 {
 					t.Fatalf("disabled codec probed: hevc=%v av1=%v probes=%v", hevc, av1, dev.probes)
 				}

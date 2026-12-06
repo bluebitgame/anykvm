@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-func TestRDPOutputSizeAllowsReductionButNeverEnlarges(t *testing.T) {
+func TestRDPBitmapCanvasUpscalesWithoutChangingNativeVideoPolicy(t *testing.T) {
 	c := &client{}
 	for _, tc := range []struct{ requestW, requestH, wantW, wantH int }{
 		{2560, 1440, 1920, 1080},
@@ -20,7 +20,7 @@ func TestRDPOutputSizeAllowsReductionButNeverEnlarges(t *testing.T) {
 			f := bridge.Frame{Width: 1920, Height: 1080, SourceWidth: 1920, SourceHeight: 1080, Format: format, PreserveSource: true}
 			w, h := c.bitmapOutputSize(f, f.Width, f.Height)
 			vw, vh := c.videoOutputSize(f)
-			if w != tc.wantW || h != tc.wantH || vw != w || vh != h {
+			if w != tc.requestW || h != tc.requestH || vw != tc.wantW || vh != tc.wantH {
 				t.Fatalf("format=%v request=%dx%d got bitmap=%dx%d video=%dx%d", format, tc.requestW, tc.requestH, w, h, vw, vh)
 			}
 		}
@@ -33,10 +33,10 @@ func TestRDPOutputSizeAllowsReductionButNeverEnlarges(t *testing.T) {
 	if v.waitingForCaptureSize(f) {
 		t.Fatal("waiting for an impossible upscale")
 	}
-	// A previously reduced canvas is not enlarged while capture reopens.
+	// Bitmap output can fit a smaller source into the requested larger canvas.
 	f.Width, f.Height = 1280, 720
-	if w, h := c.bitmapOutputSize(f, f.Width, f.Height); w != 1280 || h != 720 {
-		t.Fatal("enlarged an old frame")
+	if w, h := c.bitmapOutputSize(f, f.Width, f.Height); w != 2560 || h != 1440 {
+		t.Fatal("bitmap did not retain the requested canvas")
 	}
 }
 

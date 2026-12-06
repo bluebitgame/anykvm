@@ -3,6 +3,8 @@
 #include "progressive_quality.h"
 #include "progressive_stream.h"
 #include "progressive_packet.h"
+#include "progressive_solid.h"
+#include "progressive_copy.h"
 #include "progressive_thread.h"
 #include <stdatomic.h>
 #include <stdio.h>
@@ -15,6 +17,7 @@
 #define GROUP 8
 #define TARGET 1400
 #define ACT_SOLID 1
+#define ACT_COPY 2
 #define ACT_FIRST 3
 #define ACT_UPGRADE 4
 struct bk_rfx_stream_input {
@@ -41,6 +44,7 @@ typedef struct {
   bk_rfx_stream_input *source;
   size_t indices[GROUP];
   int format;
+  uint8_t grayscale[GROUP];
   tile_view tiles[GROUP];
   buffer *storage[GROUP];
   int stores;
@@ -59,8 +63,8 @@ struct bk_rfx_stream_frame {
   uint32_t *prepared_ids;
   size_t prepared_count;
   int prepared_three;
-  bk_rfx_stream_prepared prep[3];
-  bk_rfx_stream_input *sources[3];
+  bk_rfx_stream_prepared prep[4];
+  bk_rfx_stream_input *sources[4];
   uint32_t provided_pending;
   rfx_mutex_t mutex;
   rfx_cond_t changed;
@@ -72,6 +76,9 @@ struct bk_rfx_stream_frame {
   int analyzed, done, new_pixels;
   bk_rfx_damage damage;
   uint8_t *damage_tiles;
+  uint32_t *copy_sources;
+  int has_copy;
+  bk_rfx_copy_rect copy_rectangle;
   packet *head, *tail, *leased, *staged_head, *staged_tail;
   unsigned staged_count;
   bk_rfx_stream_span *spans;
@@ -86,7 +93,7 @@ typedef struct {
 } worker;
 struct bk_rfx_stream_pool {
   rfx_mutex_t mutex;
-  rfx_cond_t work, queued;
+  rfx_cond_t work, queued, available;
   rfx_thread_t coordinator;
   worker workers[4];
   int count, quant, priority, stop, workers_stop, resident, poisoned;
@@ -225,6 +232,58 @@ static int solid_nv12(const uint8_t *a, int w, int h, int x, int y, int tw,
         return 0;
   return 1;
 }
+static int copy_pixels_equal(bk_rfx_stream_frame *f, int sx, int sy, int dx, int dy) {
+  const uint8_t *old=f->pool->previous->pixels,*pixels=f->input->pixels;
+  int w=f->w;
+  if(f->format==ANYKVM_RFX_BGRA)
+    return same_bgr(old+((size_t)sy*w+sx)*4,pixels+((size_t)dy*w+dx)*4,w*4,64,64);
+  // NV12 translations must preserve the chroma sample grid.
+  if((sx|sy)&1)return 0;
+  for(int y=0;y<64;y++)
+    if(memcmp(old+(size_t)(sy+y)*w+sx,pixels+(size_t)(dy+y)*w+dx,64))return 0;
+  int stride=((w+1)/2)*2;size_t base=(size_t)w*f->h;
+  for(int y=0;y<32;y++)
+    if(memcmp(old+base+(size_t)(sy/2+y)*stride+sx,pixels+base+(size_t)(dy/2+y)*stride+dx,64))return 0;
+  return 1;
+}
+static int prepare_copies(bk_rfx_stream_frame *f) {
+  bk_rfx_stream_pool *p=f->pool;
+  if(f->prepared||!f->new_pixels||f->force||f->w<64||f->h<64||!p->previous)return 1;
+  int ordinary=bk_rfx_copy_available(&f->damage,&p->damage_state);
+  bk_rfx_damage rectangles=f->damage;
+  int trust=f->damage.trust_full_tiles&&(ordinary||bk_rfx_copy_available(&rectangles,&p->damage_state));
+  if(!ordinary&&!trust)return 1;
+  f->has_copy=bk_rfx_copy_rectangle(&f->copy_rectangle,&f->damage,f->w,f->h,0);
+  if(!f->has_copy)return 1;
+  size_t n=p->tile_count;int cols=(f->w+63)/64;
+  f->copy_sources=malloc(n*2*sizeof(*f->copy_sources));
+  if(!f->copy_sources)return 0;
+  if(ordinary)bk_rfx_copy_candidates(f->copy_sources,&f->damage,f->w,f->h);
+  else memset(f->copy_sources,255,n*8);
+  if(trust) {
+    uint32_t *trusted=malloc(n*8);if(!trusted)return 0;
+    if(bk_rfx_trusted_candidates(trusted,&f->damage,&p->damage_state,f->w,f->h,0))for(size_t i=0;i<n;i++)if(trusted[i*2]!=UINT32_MAX&&(!f->damage_tiles||f->damage_tiles[i])) {
+      f->copy_sources[i*2]=trusted[i*2];f->copy_sources[i*2+1]=trusted[i*2+1];
+      f->actions[i]=ACT_COPY;f->colors[i]=0x08000000u;
+    }
+    free(trusted);
+  }
+  // Validate every source against the old quality state before any destination
+  // changes it. MaxCompression may complete 75% sources before the snapshot.
+  for(size_t i=0;i<n;i++) {
+	if(f->colors[i]&0x08000000u)continue;
+	if(f->damage_tiles && !f->damage_tiles[i])continue;
+    uint32_t sx=f->copy_sources[i*2],sy=f->copy_sources[i*2+1];
+    if(sx==UINT32_MAX||sx>(unsigned)f->w-64||sy>(unsigned)f->h-64)continue;
+    int complete=1;
+    for(unsigned y=sy/64;y<=(sy+63)/64;y++)for(unsigned x=sx/64;x<=(sx+63)/64;x++)
+      if((p->levels[y*cols+x]!=100 && !(f->quality==25 && p->levels[y*cols+x]==75 && p->cache))||p->difference[y*cols+x])complete=0;
+    if(!complete||!copy_pixels_equal(f,sx,sy,(int)(i%cols)*64,(int)(i/cols)*64))continue;
+    f->actions[i]=ACT_COPY;
+  }
+  return 1;
+}
+static int complete_copy_sources(bk_rfx_stream_frame *f);
 static int analyze(bk_rfx_stream_frame *f) {
   bk_rfx_stream_pool *p = f->pool;
   if (!f->prepared && !f->input->pixels) {
@@ -258,7 +317,7 @@ static int analyze(bk_rfx_stream_frame *f) {
     input_release(p->previous);
     p->previous = NULL;
   }
-  if (f->quality == 50 && !p->cache) {
+  if (f->quality < 100 && !p->cache) {
     p->cache_count = (size_t)n * COEFF;
     p->cache = calloc(p->cache_count, sizeof(int16_t));
     if (!p->cache)
@@ -277,22 +336,37 @@ static int analyze(bk_rfx_stream_frame *f) {
     if(!f->damage_tiles)return 0;
     if(!bk_rfx_damage_candidates(f->damage_tiles,&p->damage_state,&f->damage,f->w,f->h,0,(f->w-fw)/2,(f->h-fh)/2,fw,fh,f->force)) {free(f->damage_tiles);f->damage_tiles=NULL;}
   }
+  if(!f->prepared && f->new_pixels) {
+    f->stats.comparison_total=n;
+    for(int id=0;id<n;id++)if(!f->damage_tiles||f->damage_tiles[id])f->stats.comparison_candidates++;
+  }
   if (!f->prepared_three) {
     f->actions = calloc(n, 1);
     f->targets = calloc(n, 1);
     f->colors = calloc(n, sizeof(uint32_t));
   }
-  f->groups = calloc(((size_t)n + GROUP - 1) / GROUP + 3, sizeof(group));
+  f->groups = calloc(((size_t)n + GROUP - 1) / GROUP + 4, sizeof(group));
   if (!f->actions || !f->targets || !f->colors || !f->groups)
     return 0;
+  if(!prepare_copies(f))return 0;
+  f->stats.copy_rectangles=f->has_copy;
+  if(!f->prepared_three && f->quality==25 && !complete_copy_sources(f))return 0;
   if (f->prepared_three) {
-    for (int pass = 0; pass < 3; pass++) {
+    if(!complete_copy_sources(f))return 0;
+    // Check all old sources before any destination or refinement changes state.
+    for (int id = 0; id < n; id++) if (f->actions[id] == ACT_COPY && !(f->colors[id]&0x08000000u)) {
+      unsigned sx=f->copy_sources[id*2],sy=f->copy_sources[id*2+1];
+      for(unsigned y=sy/64;y<=(sy+63)/64;y++)
+        for(unsigned x=sx/64;x<=(sx+63)/64;x++)
+          if(p->levels[y*cols+x]!=100 || p->difference[y*cols+x])return 0;
+    }
+    for (int pass = 0; pass < (int)bk_progressive_pass_count(f->quality); pass++) {
       bk_rfx_stream_prepared *d = &f->prep[pass];
       group *g = NULL;
       for (size_t i = 0; i < d->count; i++) {
         unsigned id = d->ids[i];
         if (d->pass == ANYKVM_RFX_UPGRADE &&
-            p->levels[id] != (d->bits == 0x101 ? 50 : 75))
+            p->levels[id] != bk_progressive_previous_quality(d->bits))
           return 0;
         if (!g || g->count == GROUP) {
           g = &f->groups[f->groups_count++];
@@ -302,19 +376,28 @@ static int analyze(bk_rfx_stream_frame *f) {
           g->format = d->format;
         }
         int x = id % cols * 64, y = id / cols * 64;
+        g->grayscale[g->count]=d->pass!=ANYKVM_RFX_UPGRADE &&
+            (d->format==ANYKVM_RFX_BGRA||d->format==ANYKVM_RFX_ICT8_PLANES||d->format==ANYKVM_RFX_ICT8_TRANSPOSED) &&
+            (f->colors[id]&BK_PROGRESSIVE_FIRST_GRAY)!=0;
+        f->stats.gray_first+=g->grayscale[g->count];
         g->indices[g->count] = i;
         g->ids[g->count] = id;
         g->rects[g->count++] = (anykvm_rfx_rect){
             x, y, f->w - x < 64 ? f->w - x : 64, f->h - y < 64 ? f->h - y : 64};
-        p->levels[id] = d->bits == 0x100 ? 50 : d->bits == 0x101 ? 75 : 100;
+        p->levels[id] = bk_progressive_pass_quality(d->bits);
         f->stats.encoded++;
       }
     }
     f->stats.pending = f->provided_pending;
     for (int id = 0; id < n; id++)
-      if (f->actions[id] == ACT_SOLID) {
+      if (f->actions[id] == ACT_SOLID || f->actions[id] == ACT_COPY) {
         p->levels[id] = 100;
-        f->stats.solid++;
+        p->difference[id] = 0;
+        if (f->actions[id] == ACT_COPY) {
+          f->stats.copies++;
+          if(f->colors[id]&0x08000000u)f->stats.trusted_copies++;
+          if(p->cache)memset(p->cache+(size_t)id*COEFF,0,COEFF*sizeof(*p->cache));
+        } else f->stats.solid++;
       }
   } else {
     if (f->prepared) {
@@ -324,21 +407,29 @@ static int analyze(bk_rfx_stream_frame *f) {
           return 0;
         f->actions[id] =
             f->prepared_pass == ANYKVM_RFX_UPGRADE ? ACT_UPGRADE : ACT_FIRST;
-        f->targets[id] = f->prepared_bits == 0x101                        ? 75
-                         : f->prepared_bits == 0x102 || !f->prepared_bits ? 100
-                                                                          : 50;
+        f->targets[id] = bk_progressive_pass_quality(f->prepared_bits);
       }
     } else
       for (int id = 0; id < n; id++) {
+        if(f->actions[id]==ACT_COPY&&(f->colors[id]&0x08000000u)) {
+          p->levels[id]=100;p->difference[id]=0;f->stats.copies++;f->stats.trusted_copies++;
+          if(f->stats.comparison_candidates)f->stats.comparison_candidates--;
+          continue;
+        }
+        if(f->new_pixels&&(!f->damage_tiles||f->damage_tiles[id]))f->stats.comparison_actual++;
+        int copy_candidate=f->actions[id]==ACT_COPY;
+        if(copy_candidate){p->levels[id]=100;p->difference[id]=0;f->stats.copies++;continue;}
+        f->actions[id]=0;
         int x = id % cols * 64, y = id / cols * 64,
             tw = f->w - x < 64 ? f->w - x : 64,
             th = f->h - y < 64 ? f->h - y : 64;
         const uint8_t *src =
             f->input->pixels +
             ((size_t)y * f->w + x) * (f->format == ANYKVM_RFX_NV12 ? 1 : 4);
-        int changed = f->force || !p->previous || reset;
+        int changed = f->force || !p->previous || reset ||
+            (f->has_copy && f->copy_sources && f->copy_sources[id*2]!=UINT32_MAX);
         int delta = 0;
-        if(!changed&&f->damage_tiles&&!f->damage_tiles[id])delta=p->difference[id];
+        if(!changed&&(!f->new_pixels||(f->damage_tiles&&!f->damage_tiles[id])))delta=p->difference[id];
         else if (!changed) {
           f->stats.compared_tiles++;
           const uint8_t *old =
@@ -374,18 +465,27 @@ static int analyze(bk_rfx_stream_frame *f) {
             f->actions[id] = ACT_SOLID;
             p->levels[id] = 100;
             f->stats.solid++;
+          } else if(copy_candidate) {
+            f->actions[id]=ACT_COPY;
+            p->levels[id]=100;
+            f->stats.copies++;
           } else {
             f->actions[id] = ACT_FIRST;
             f->targets[id] = f->quality;
           }
-        } else if (p->levels[id] == 50 || p->levels[id] == 75) {
+        } else if(copy_candidate&&p->levels[id]!=100) {
+          // Copy can complete an unchanged partial-quality destination. Stale
+          // destination coefficients remain unreachable until a new FIRST.
+          f->actions[id]=ACT_COPY;p->levels[id]=100;p->difference[id]=0;
+          f->stats.copies++;
+        } else if (p->levels[id] == 25 || p->levels[id] == 50 || p->levels[id] == 75) {
           f->actions[id] = ACT_UPGRADE;
-          f->targets[id] = p->levels[id] == 50 ? 75 : 100;
+          f->targets[id] = p->levels[id] + 25;
         }
       }
     int budget = f->quality == 100 ? 0 : f->budget;
-    for (int pass = 0; pass < 3; pass++) {
-      int target = pass == 0 ? f->quality : pass == 1 ? 75 : 100;
+    for (int pass = 0; pass < (int)bk_progressive_pass_count(f->quality); pass++) {
+      int target = bk_progressive_pass_target(f->quality,pass);
       int start = pass ? p->cursor : 0;
       group *g = NULL;
       for (int j = 0; j < n; j++) {
@@ -396,10 +496,10 @@ static int analyze(bk_rfx_stream_frame *f) {
         if (!g || g->count == GROUP) {
           g = &f->groups[f->groups_count++];
           g->pass = pass               ? ANYKVM_RFX_UPGRADE
-                    : f->quality == 50 ? ANYKVM_RFX_FIRST
+                    : f->quality < 100 ? ANYKVM_RFX_FIRST
                                        : ANYKVM_RFX_SIMPLE;
-          g->bits = pass               ? pass == 1 ? 0x101 : 0x102
-                    : f->quality == 50 ? 0x100
+          g->bits = pass               ? bk_progressive_pass_bits(f->quality,pass)
+                    : f->quality < 100 ? bk_progressive_pass_bits(f->quality,0)
                                        : 0;
         }
         int x = id % cols * 64, y = id / cols * 64;
@@ -415,7 +515,7 @@ static int analyze(bk_rfx_stream_frame *f) {
       }
     }
     for (int id = 0; id < n; id++) {
-      if (p->levels[id] == 50 || p->levels[id] == 75)
+      if (p->levels[id] == 25 || p->levels[id] == 50 || p->levels[id] == 75)
         f->stats.pending++;
       if (f->actions[id] == ACT_UPGRADE && p->levels[id] != f->targets[id]) {
         f->actions[id] = 0;
@@ -496,13 +596,14 @@ static int execute(worker *w, bk_rfx_stream_frame *f, group *g) {
     }
     anykvm_rfx_rect rect = {0, 0, 64, 64};
     int16_t *cache = g->bits ? p->cache + (size_t)g->ids[i] * COEFF : NULL;
-    size_t tile_bytes = g->format == ANYKVM_RFX_NV12 ? 6144 : 16384;
+    size_t tile_bytes = bk_rfx_input_tile_bytes(g->format);
     bk_rfx_stream_input *source = f->prepared_three ? g->source : f->input;
     const uint8_t *src = g->pass == ANYKVM_RFX_UPGRADE
                              ? NULL
                              : source->pixels + index * tile_bytes;
     ok =
-        bk_rfx_run_tiles(w->codec, src, src ? tile_bytes : 0, g->format, 64, 64,
+        bk_rfx_run_tiles(w->codec, src, src ? tile_bytes : 0,
+                         g->format|(g->grayscale[i]?ANYKVM_RFX_GRAYSCALE:0), 64, 64,
                          &rect, 1, g->pass, g->bits, cache, cache ? COEFF : 0,
                          &out, &bytes, error, sizeof(error));
     if (!ok)
@@ -608,6 +709,51 @@ static void commit_packets(bk_rfx_stream_frame *f) {
   rfx_mutex_unlock(&f->mutex);
 }
 static unsigned clamp8(int x) { return x < 0 ? 0 : x > 255 ? 255 : x; }
+// The previous frame's workers have finished. Complete only verified Copy
+// sources before new FIRST jobs can overwrite their coefficient caches.
+static int complete_copy_sources(bk_rfx_stream_frame *f) {
+  bk_rfx_stream_pool *p=f->pool;
+  size_t n=p->tile_count;unsigned cols=(f->w+63)/64;
+  int have_copy=0;for(size_t i=0;i<n;i++)have_copy|=f->actions[i]==ACT_COPY&&!(f->colors[i]&0x08000000u);
+  if(!have_copy)return 1;
+  uint8_t *needed=calloc(n,1);if(!needed)return 0;
+  for(size_t i=0;i<n;i++)if(f->actions[i]==ACT_COPY && !(f->colors[i]&0x08000000u)) {
+    if(!f->copy_sources){free(needed);return 0;}
+    unsigned sx=f->copy_sources[i*2],sy=f->copy_sources[i*2+1];
+    for(unsigned y=sy/64;y<=(sy+63)/64;y++)for(unsigned x=sx/64;x<=(sx+63)/64;x++) {
+      size_t id=y*cols+x;
+      if(p->difference[id] || (f->quality==25 && p->levels[id]<75) || (p->levels[id]!=25 && p->levels[id]!=50 && p->levels[id]!=75 && p->levels[id]!=100)) {free(needed);return 0;}
+      if(p->levels[id]!=100)needed[id]=1;
+    }
+  }
+  for(size_t i=0;i<n;i++)if(needed[i])f->stats.copy_source_refinements++;
+  if(f->stats.copy_source_refinements&&!p->cache){free(needed);return 0;}
+  for(unsigned stage=1;stage<bk_progressive_pass_count(f->quality);stage++) {
+    tile_view tiles[GROUP];buffer *storage[GROUP];int count=0,ok=1;
+    for(size_t id=0;id<n;id++)if(needed[id]&&p->levels[id]==(f->quality==25?stage*25:stage==1?50:75)) {
+      const uint8_t *out=NULL;size_t bytes=0;char error[512];
+      anykvm_rfx_rect rect={0,0,64,64};
+      if(!bk_rfx_run_tiles(p->workers[0].codec,NULL,0,f->format,64,64,&rect,1,
+          ANYKVM_RFX_UPGRADE,bk_progressive_pass_bits(f->quality,stage),p->cache+id*COEFF,COEFF,&out,&bytes,error,sizeof(error))) {ok=0;break;}
+      buffer *b=get_buffer(p);if(!b){ok=0;break;}
+      bk_rfx_exchange_output(p->workers[0].codec,&b->data,&b->cap);
+      w16(b->data+9,id%cols);w16(b->data+11,id/cols);
+      storage[count]=b;tiles[count++]=(tile_view){b->data,bytes,(uint32_t)id};
+      p->levels[id]=bk_progressive_pass_target(f->quality,stage);
+      if(count==GROUP) {
+        ok=publish(f,tiles,count,ANYKVM_RFX_UPGRADE,bk_progressive_pass_bits(f->quality,stage));
+        commit_packets(f);
+        for(int i=0;i<count;i++)put_buffer(p,storage[i]);count=0;
+        if(!ok)break;
+      }
+    }
+    if(ok&&count)ok=publish(f,tiles,count,ANYKVM_RFX_UPGRADE,bk_progressive_pass_bits(f->quality,stage));
+    commit_packets(f);
+    for(int i=0;i<count;i++)put_buffer(p,storage[i]);
+    if(!ok){free(needed);return 0;}
+  }
+  free(needed);return 1;
+}
 static uint32_t solid_color(bk_rfx_stream_frame *f, size_t id) {
   uint32_t c = f->colors[id];
   if (f->format == ANYKVM_RFX_NV12) {
@@ -619,76 +765,43 @@ static uint32_t solid_color(bk_rfx_stream_frame *f, size_t id) {
   }
   return c | 0xff000000;
 }
+static int pack_copies(bk_rfx_stream_frame *f) {
+  if(!f->has_copy)return 1;
+  packet *q=calloc(1,sizeof(*q));if(!q)return 0;
+  q->data=calloc(22+26,1);if(!q->data){free(q);return 0;}
+  bk_rfx_copy_rect m=f->copy_rectangle;
+  q->kind=1;q->bytes=26;
+  bk_rfx_packet_copy(q->data+22,1,1,m.source_x,m.source_y,m.width,m.height,m.destination_x,m.destination_y);
+  f->staged_head=f->staged_tail=q;f->staged_count=1;commit_packets(f);return 1;
+}
+static int stream_solid_read(void *owner,size_t id,uint32_t *color) {
+  bk_rfx_stream_frame *f=owner;
+  if(f->actions[id]!=ACT_SOLID)return 0;
+  *color=solid_color(f,id);return 1;
+}
 static int pack_solids(bk_rfx_stream_frame *f) {
-  if (!f->stats.solid)
-    return 1;
-  size_t n = f->stats.tiles;
-  uint8_t *used = calloc(n, 1);
-  anykvm_rfx_rect *rects = malloc(n * sizeof(*rects));
-  if (!used || !rects) {
-    free(used);
-    free(rects);
-    return 0;
+  if(!f->stats.solid)return 1;
+  size_t count=0;
+  bk_rfx_solid_rect *rects=bk_rfx_solid_merge(f->w,f->h,stream_solid_read,f,&count);
+  if(!rects)return 0;
+  for(size_t begin=0;begin<count;) {
+    size_t end=begin+1;while(end<count&&rects[end].color==rects[begin].color)end++;
+    packet *q=calloc(1,sizeof(*q));
+    if(!q){free(rects);return 0;}
+    q->bytes=16+(end-begin)*8;q->data=calloc(q->bytes+22,1);
+    if(!q->data){free(q);free(rects);return 0;}
+    q->kind=1;uint8_t *d=q->data+22;
+    w16(d,4);w16(d+2,0);w32(d+4,q->bytes);w16(d+8,1);
+    w32(d+10,rects[begin].color);w16(d+14,end-begin);
+    for(size_t i=begin;i<end;i++) {
+      anykvm_rfx_rect a=rects[i].rect;size_t offset=16+(i-begin)*8;
+      w16(d+offset,a.x);w16(d+offset+2,a.y);
+      w16(d+offset+4,a.x+a.width);w16(d+offset+6,a.y+a.height);
+    }
+    if(f->staged_tail)f->staged_tail->next=q;else f->staged_head=q;
+    f->staged_tail=q;f->staged_count++;begin=end;
   }
-  unsigned cols = (f->w + 63) / 64;
-  for (size_t id = 0; id < n; id++) {
-    if (used[id] || f->actions[id] != ACT_SOLID)
-      continue;
-    uint32_t color = solid_color(f, id);
-    size_t count = 0;
-    for (size_t j = id; j < n; j++) {
-      if (f->actions[j] != ACT_SOLID || used[j] || solid_color(f, j) != color)
-        continue;
-      used[j] = 1;
-      unsigned x = j % cols * 64, y = j / cols * 64;
-      anykvm_rfx_rect r = {x, y, f->w - x < 64 ? f->w - x : 64,
-                           f->h - y < 64 ? f->h - y : 64};
-      if (count && rects[count - 1].y == r.y &&
-          rects[count - 1].height == r.height &&
-          rects[count - 1].x + rects[count - 1].width == r.x)
-        rects[count - 1].width += r.width;
-      else
-        rects[count++] = r;
-    }
-    packet *q = calloc(1, sizeof(*q));
-    if (!q) {
-      free(used);
-      free(rects);
-      return 0;
-    }
-    q->bytes = 16 + count * 8;
-    q->data = calloc(q->bytes + 22, 1);
-    if (!q->data) {
-      free(q);
-      free(used);
-      free(rects);
-      return 0;
-    }
-    q->kind = 1;
-    uint8_t *d = q->data + 22;
-    w16(d, 4);
-    w16(d + 2, 0);
-    w32(d + 4, q->bytes);
-    w16(d + 8, 1);
-    w32(d + 10, color);
-    w16(d + 14, count);
-    for (size_t j = 0; j < count; j++) {
-      w16(d + 16 + j * 8, rects[j].x);
-      w16(d + 18 + j * 8, rects[j].y);
-      w16(d + 20 + j * 8, rects[j].x + rects[j].width);
-      w16(d + 22 + j * 8, rects[j].y + rects[j].height);
-    }
-    if (f->staged_tail)
-      f->staged_tail->next = q;
-    else
-      f->staged_head = q;
-    f->staged_tail = q;
-    f->staged_count++;
-  }
-  free(used);
-  free(rects);
-  commit_packets(f);
-  return 1;
+  free(rects);commit_packets(f);return 1;
 }
 static int pack_frame(bk_rfx_stream_frame *f) {
   tile_view pending[GROUP];
@@ -756,7 +869,7 @@ static void *coordinate(void *arg) {
       f->stats.error = 1;
     rfx_cond_broadcast(&f->changed);
     rfx_mutex_unlock(&f->mutex);
-    if (ok && !pack_solids(f)) {
+    if (ok && (!pack_copies(f) || !pack_solids(f))) {
       fail(f);
       ok = 0;
     }
@@ -779,7 +892,7 @@ static void *coordinate(void *arg) {
       for (int j = 0; j < f->groups[g].stores; j++)
         put_buffer(p, f->groups[g].storage[j]);
     if (f->prepared_three) {
-      for (int i = 0; i < 3; i++) {
+      for (int i = 0; i < 4; i++) {
         input_release(f->sources[i]);
         f->sources[i] = NULL;
       }
@@ -789,11 +902,14 @@ static void *coordinate(void *arg) {
     rfx_mutex_lock(&f->mutex);
     f->stats.finished = now_ns();
     f->done = 1;
-    if (f->stats.error)
-      p->poisoned = 1;
+    int failed = f->stats.error;
     rfx_cond_broadcast(&f->changed);
     rfx_mutex_unlock(&f->mutex);
     rfx_mutex_lock(&p->mutex);
+    if (failed) {
+      p->poisoned = 1;
+      rfx_cond_broadcast(&p->available);
+    }
   }
   input_release(p->previous);
   p->previous = NULL;
@@ -812,6 +928,7 @@ bk_rfx_stream_pool *bk_rfx_stream_open(int count, int simd, int quant,
   rfx_mutex_init(&p->mutex, NULL);
   rfx_cond_init(&p->work, NULL);
   rfx_cond_init(&p->queued, NULL);
+  rfx_cond_init(&p->available, NULL);
   for (int i = 0; i < count; i++) {
     worker *w = &p->workers[i];
     w->pool = p;
@@ -840,6 +957,7 @@ bad:
       bk_rfx_close(p->workers[i].codec);
   rfx_cond_destroy(&p->work);
   rfx_cond_destroy(&p->queued);
+  rfx_cond_destroy(&p->available);
   rfx_mutex_destroy(&p->mutex);
   free(p);
   return NULL;
@@ -850,9 +968,9 @@ submit(bk_rfx_stream_pool *p, const uint8_t *pixels, size_t bytes, int w, int h,
        int pass, unsigned bits, int format, const uint32_t *ids, size_t count,
        bk_rfx_stream_input **input, const bk_rfx_damage *damage, int enqueue) {
   if (!p || w < 1 || h < 1 || w > 8192 || h > 8192 ||
-      w * (size_t)h > 16 * 1024 * 1024 || (quality != 50 && quality != 100) ||
+      w * (size_t)h > 16 * 1024 * 1024 || (quality != 25 && quality != 50 && quality != 100) ||
       budget < 0 || budget > 16384 || tolerance < 0 || tolerance > 765 ||
-      format < 0 || format > 1 || (format == ANYKVM_RFX_NV12 && tolerance) ||
+      format < 0 || format == 3 || format > (prepared ? ANYKVM_RFX_ICT8_TRANSPOSED : ANYKVM_RFX_NV12) || (format == ANYKVM_RFX_NV12 && tolerance) ||
       bytes != (prepared ? count * 16384
                 : pixels
                     ? (format == ANYKVM_RFX_NV12
@@ -863,7 +981,7 @@ submit(bk_rfx_stream_pool *p, const uint8_t *pixels, size_t bytes, int w, int h,
   bk_rfx_stream_frame *f = calloc(1, sizeof(*f));
   bk_rfx_stream_input *i = calloc(1, sizeof(*i));
   if (!f || !i) {
-    if(f){free((void *)f->damage.rects);free((void *)f->damage.moves);free(f->damage_tiles);}
+    if(f){free((void *)f->damage.rects);free(f->damage_tiles);free(f->copy_sources);}
     free(f);
     free(i);
     return NULL;
@@ -889,7 +1007,7 @@ submit(bk_rfx_stream_pool *p, const uint8_t *pixels, size_t bytes, int w, int h,
     f->prepared_ids = malloc(count * sizeof(uint32_t));
     if (!f->prepared_ids) {
       free(i);
-      free((void *)f->damage.rects);free((void *)f->damage.moves);free(f->damage_tiles);
+      free((void *)f->damage.rects);free(f->damage_tiles);free(f->copy_sources);
   free(f);
       return NULL;
     }
@@ -897,10 +1015,9 @@ submit(bk_rfx_stream_pool *p, const uint8_t *pixels, size_t bytes, int w, int h,
   }
   f->new_pixels=pixels!=NULL;
   if(damage&&pixels) {
-    f->damage=*damage;f->damage.rects=NULL;f->damage.moves=NULL;
-    if(damage->rect_count<=16384&&damage->move_count<=64&&(!damage->rect_count||damage->rects)&&(!damage->move_count||damage->moves)) {
+    f->damage=*damage;f->damage.rects=NULL;
+    if(damage->rect_count<=16384&&(!damage->rect_count||damage->rects)) {
       if(damage->rect_count){f->damage.rects=malloc(damage->rect_count*sizeof(*damage->rects));if(f->damage.rects)memcpy((void *)f->damage.rects,damage->rects,damage->rect_count*sizeof(*damage->rects));else f->damage.valid=0;}
-      if(damage->move_count){f->damage.moves=malloc(damage->move_count*sizeof(*damage->moves));if(f->damage.moves)memcpy((void *)f->damage.moves,damage->moves,damage->move_count*sizeof(*damage->moves));else f->damage.valid=0;}
     } else f->damage.valid=0;
   }
   rfx_mutex_init(&f->mutex, NULL);
@@ -915,7 +1032,7 @@ submit(bk_rfx_stream_pool *p, const uint8_t *pixels, size_t bytes, int w, int h,
     rfx_mutex_destroy(&f->mutex);
     rfx_cond_destroy(&f->changed);
     free(f->prepared_ids);
-    free((void *)f->damage.rects);free((void *)f->damage.moves);free(f->damage_tiles);
+    free((void *)f->damage.rects);free(f->damage_tiles);free(f->copy_sources);
   free(f);
     free(i);
     return NULL;
@@ -930,6 +1047,32 @@ submit(bk_rfx_stream_pool *p, const uint8_t *pixels, size_t bytes, int w, int h,
   rfx_mutex_unlock(&p->mutex);
   *input = i;
   return f;
+}
+int bk_rfx_stream_available(bk_rfx_stream_pool *p) {
+  if (!p) return -1;
+  rfx_mutex_lock(&p->mutex);
+  int status = p->stop || p->poisoned ? -1 : p->resident < 2;
+  rfx_mutex_unlock(&p->mutex);
+  return status;
+}
+// The ordered GPU producer waits on the same mutex that protects residency.
+// The cancellation token belongs to this producer and is protected by the CPU
+// pool mutex. Cancelling it leaves other producers and queued CPU work intact.
+int bk_rfx_stream_wait_available(bk_rfx_stream_pool *p, const int *cancelled) {
+  if (!p) return -1;
+  rfx_mutex_lock(&p->mutex);
+  while (p->resident >= 2 && !p->stop && !p->poisoned && !(cancelled && *cancelled))
+    rfx_cond_wait(&p->available, &p->mutex);
+  int status = p->stop || p->poisoned || (cancelled && *cancelled) ? -1 : 1;
+  rfx_mutex_unlock(&p->mutex);
+  return status;
+}
+void bk_rfx_stream_cancel_admission(bk_rfx_stream_pool *p, int *cancelled) {
+  if (!p || !cancelled) return;
+  rfx_mutex_lock(&p->mutex);
+  *cancelled = 1;
+  rfx_cond_broadcast(&p->available);
+  rfx_mutex_unlock(&p->mutex);
 }
 bk_rfx_stream_frame *bk_rfx_stream_submit(bk_rfx_stream_pool *p,
                                           const uint8_t *pixels, size_t bytes,
@@ -955,6 +1098,14 @@ bk_rfx_stream_submit_prepared3(bk_rfx_stream_pool *p, int w, int h, int quality,
                                const bk_rfx_stream_prepared *prep,
                                const uint8_t *decisions, const uint32_t *colors,
                                uint32_t pending, bk_rfx_stream_input **inputs) {
+  return bk_rfx_stream_submit_prepared3_copies(p,w,h,quality,prep,decisions,colors,pending,NULL,NULL,inputs);
+}
+bk_rfx_stream_frame *
+bk_rfx_stream_submit_prepared3_copies(bk_rfx_stream_pool *p, int w, int h, int quality,
+                               const bk_rfx_stream_prepared *prep,
+                               const uint8_t *decisions, const uint32_t *colors,
+                               uint32_t pending, const uint32_t *copy_sources, const bk_rfx_copy_rect *copy_rectangle,
+                               bk_rfx_stream_input **inputs) {
   if (!prep || !decisions || !colors)
     return NULL;
   size_t n = ((w + 63) / 64) * (size_t)((h + 63) / 64);
@@ -964,6 +1115,7 @@ bk_rfx_stream_submit_prepared3(bk_rfx_stream_pool *p, int w, int h, int quality,
   if (!f)
     return NULL;
   f->prepared_three = 1;
+  if(copy_rectangle){f->has_copy=1;f->copy_rectangle=*copy_rectangle;}
   f->provided_pending = pending;
   f->sources[0] = f->input;
   f->actions = calloc(n, 1);
@@ -973,43 +1125,53 @@ bk_rfx_stream_submit_prepared3(bk_rfx_stream_pool *p, int w, int h, int quality,
   if (!f->actions || !f->targets || !f->colors || !seen)
     goto bad;
   memcpy(f->colors, colors, n * sizeof(uint32_t));
+  if(copy_sources) {
+    f->copy_sources=malloc(n*2*sizeof(uint32_t));
+    if(!f->copy_sources)goto bad;
+    memcpy(f->copy_sources,copy_sources,n*2*sizeof(uint32_t));
+  }
   for (size_t i = 0; i < n; i++) {
     f->actions[i] = decisions[i * 2];
     f->targets[i] = decisions[i * 2 + 1];
-    if (f->actions[i] == 2 || f->actions[i] > ACT_UPGRADE ||
-        (f->actions[i] <= ACT_SOLID && f->targets[i] != 0) ||
+    if (f->actions[i] == ACT_COPY) {
+      unsigned dx=(i%((w+63)/64))*64,dy=(i/((w+63)/64))*64;
+      if(!copy_sources || w<64 || h<64 || dx>(unsigned)w-64 || dy>(unsigned)h-64 ||
+         copy_sources[i*2]>(unsigned)w-64 || copy_sources[i*2+1]>(unsigned)h-64)goto bad;
+    }
+    if (f->actions[i] > ACT_UPGRADE ||
+        (f->actions[i] <= ACT_COPY && f->targets[i] != 0) ||
         (f->actions[i] == ACT_FIRST && f->targets[i] != quality) ||
-        (f->actions[i] == ACT_UPGRADE && f->targets[i] != 75 &&
+        (f->actions[i] == ACT_UPGRADE && f->targets[i] != 50 && f->targets[i] != 75 &&
          f->targets[i] != 100))
       goto bad;
   }
-  for (int j = 0; j < 3; j++) {
+  for (int j = 0; j < (int)bk_progressive_pass_count(quality); j++) {
     bk_rfx_stream_prepared translated = prep[j];
     if (translated.action == ACT_FIRST && translated.quality == 100) {
       translated.pass = ANYKVM_RFX_SIMPLE;
       translated.bits = 0;
-    } else if (translated.action == ACT_FIRST && translated.quality == 50) {
+    } else if (translated.action == ACT_FIRST && (translated.quality == 25 || translated.quality == 50)) {
       translated.pass = ANYKVM_RFX_FIRST;
-      translated.bits = 0x100;
+      translated.bits = bk_progressive_pass_bits(quality,0);
     } else if (translated.action == ACT_UPGRADE &&
-               (translated.quality == 75 || translated.quality == 100)) {
+               (translated.quality == 50 || translated.quality == 75 || translated.quality == 100)) {
       translated.pass = ANYKVM_RFX_UPGRADE;
-      translated.bits = translated.quality == 75 ? 0x101 : 0x102;
+      translated.bits = translated.quality == 50 ? 0x105 : translated.quality == 75 ? 0x101 : 0x102;
     } else
       goto bad;
     const bk_rfx_stream_prepared *d = &translated;
-    if (d->count > n || d->format < 0 || d->format > 1 || d->pass < 0 ||
+    if (d->count > n || d->format < 0 || d->format == 3 || d->format > ANYKVM_RFX_ICT8_TRANSPOSED || d->pass < 0 ||
         d->pass > 2)
       goto bad;
     size_t expected =
         d->pass == ANYKVM_RFX_UPGRADE
             ? 0
-            : d->count * (d->format == ANYKVM_RFX_NV12 ? 6144 : 16384);
+            : d->count * bk_rfx_input_tile_bytes(d->format);
     if (d->bytes != expected || (expected && !d->data) || (d->count && !d->ids))
       goto bad;
     if (d->count &&
-        ((d->pass == 0 && d->bits) || (d->pass == 1 && d->bits != 0x100) ||
-         (d->pass == 2 && (d->bits != 0x101 && d->bits != 0x102))))
+        ((d->pass == 0 && d->bits) || (d->pass == 1 && d->bits != 0x100 && d->bits != 0x104) ||
+         (d->pass == 2 && (d->bits != 0x105 && d->bits != 0x101 && d->bits != 0x102))))
       goto bad;
     if (j) {
       f->sources[j] = calloc(1, sizeof(bk_rfx_stream_input));
@@ -1053,14 +1215,14 @@ bk_rfx_stream_submit_prepared3(bk_rfx_stream_pool *p, int w, int h, int quality,
   else
     p->head = f;
   p->tail = f;
-  for (int j = 0; j < 3; j++)
+  for (int j = 0; j < (int)bk_progressive_pass_count(quality); j++)
     inputs[j] = f->sources[j];
   rfx_cond_signal(&p->queued);
   rfx_mutex_unlock(&p->mutex);
   return f;
 bad:
   free(seen);
-  for (int j = 0; j < 3; j++) {
+  for (int j = 0; j < (int)bk_progressive_pass_count(quality); j++) {
     free((void *)f->prep[j].ids);
     free(f->sources[j]);
   }
@@ -1069,7 +1231,7 @@ bad:
   free(f->colors);
   rfx_cond_destroy(&f->changed);
   rfx_mutex_destroy(&f->mutex);
-  free((void *)f->damage.rects);free((void *)f->damage.moves);free(f->damage_tiles);
+  free((void *)f->damage.rects);free(f->damage_tiles);free(f->copy_sources);
   free(f);
   return NULL;
 }
@@ -1170,9 +1332,10 @@ void bk_rfx_stream_release(bk_rfx_stream_frame *f) {
   }
   rfx_mutex_lock(&f->pool->mutex);
   f->pool->resident--;
+  rfx_cond_broadcast(&f->pool->available);
   rfx_mutex_unlock(&f->pool->mutex);
   free(f->prepared_ids);
-  for (int j = 0; j < 3; j++)
+  for (int j = 0; j < 4; j++)
     free((void *)f->prep[j].ids);
   free(f->actions);
   free(f->targets);
@@ -1183,7 +1346,7 @@ void bk_rfx_stream_release(bk_rfx_stream_frame *f) {
   free(f->spans);
   rfx_cond_destroy(&f->changed);
   rfx_mutex_destroy(&f->mutex);
-  free((void *)f->damage.rects);free((void *)f->damage.moves);free(f->damage_tiles);
+  free((void *)f->damage.rects);free(f->damage_tiles);free(f->copy_sources);
   free(f);
 }
 void bk_rfx_stream_stop(bk_rfx_stream_pool *p) {
@@ -1192,6 +1355,7 @@ void bk_rfx_stream_stop(bk_rfx_stream_pool *p) {
   rfx_mutex_lock(&p->mutex);
   p->stop = 1;
   rfx_cond_broadcast(&p->queued);
+  rfx_cond_broadcast(&p->available);
   rfx_mutex_unlock(&p->mutex);
   rfx_thread_join(p->coordinator, NULL);
   rfx_mutex_lock(&p->mutex);
@@ -1217,6 +1381,7 @@ void bk_rfx_stream_close(bk_rfx_stream_pool *p) {
   free(p->cache);
   rfx_cond_destroy(&p->work);
   rfx_cond_destroy(&p->queued);
+  rfx_cond_destroy(&p->available);
   rfx_mutex_destroy(&p->mutex);
   free(p);
 }

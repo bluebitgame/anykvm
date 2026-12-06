@@ -23,15 +23,18 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 )
 
 type wireReply struct {
+	Hostname    string `xml:"hostname"`
 	Code        int    `xml:"status_code,attr"`
 	Paired      string `xml:"paired"`
 	PairStatus  string `xml:"PairStatus"`
+	AppVersion  string `xml:"appversion"`
 	Certificate string `xml:"plaincert"`
 	Challenge   string `xml:"challengeresponse"`
 	Secret      string `xml:"pairingsecret"`
@@ -241,7 +244,7 @@ func pairClient(t *testing.T, s *Server) *pairingClient {
 func TestPairingPersistenceAndAuthorization(t *testing.T) {
 	s := testServer(t)
 	info := getReply(t, http.DefaultClient, plainURL(s), "/serverinfo", nil)
-	if info.Code != 200 || info.ID == "" || info.PairStatus != "0" {
+	if info.Code != 200 || info.ID == "" || info.PairStatus != "0" || info.AppVersion != "7.1.431.-1" {
 		t.Fatalf("serverinfo: %+v", info)
 	}
 	c := pairClient(t, s)
@@ -313,7 +316,8 @@ func TestPairingPersistenceAndAuthorization(t *testing.T) {
 		t.Fatalf("revocation not persisted: %v", err)
 	}
 	stat, err := os.Stat(cfg.StateFile)
-	if err != nil || stat.Mode().Perm()&0077 != 0 {
+	// Windows protects identity files through ACLs, not POSIX mode bits.
+	if err != nil || (runtime.GOOS != "windows" && stat.Mode().Perm()&0077 != 0) {
 		t.Fatalf("identity permissions: %v, %v", stat, err)
 	}
 }

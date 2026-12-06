@@ -3,6 +3,7 @@ package app
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -16,10 +17,16 @@ func TestGameStreamStatePaths(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defaultState := filepath.Join(filepath.Dir(executable), "state.json")
+	if runtime.GOOS == "linux" {
+		base := t.TempDir()
+		t.Setenv("XDG_DATA_HOME", base)
+		defaultState = filepath.Join(base, "anykvm/state.json")
+	}
 	for _, tc := range []struct {
 		name, state, want string
 	}{
-		{"default", "", filepath.Join(filepath.Dir(executable), "state.json")},
+		{"default", "", defaultState},
 		{"relative", "build/test/state.json", "build/test/state.json"},
 		{"absolute", filepath.Join(t.TempDir(), "state.json"), ""},
 	} {
@@ -65,6 +72,7 @@ func TestGameStreamConfig(t *testing.T) {
 func TestGameStreamYAMLRoundTrip(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.GameStream.Addr = ":47989"
+	cfg.GameStream.Mode = "singleport"
 	cfg.GameStream.State = "/tmp/gamestream-state.json"
 	cfg.GameStream.PacingMbps = 200
 	cfg.GameStream.Codecs.HEVC = true
@@ -81,9 +89,52 @@ func TestGameStreamYAMLRoundTrip(t *testing.T) {
 	if got.GameStream.ClientOS[fp] != "macos" {
 		t.Fatalf("client OS override lost in YAML round trip: %v", got.GameStream.ClientOS)
 	}
+	if got.GameStream.Mode != "singleport" {
+		t.Fatal("GameStream mode lost in YAML")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]any
+	if err := yaml.Unmarshal(data, &fields); err != nil {
+		t.Fatal(err)
+	}
+	gameStream := fields["gamestream"].(map[string]any)
+	if gameStream["mode"] != "singleport" {
+		t.Fatal("gamestream.mode was not saved")
+	}
+	if _, exists := gameStream["port_mode"]; exists {
+		t.Fatal("obsolete GameStream key was saved")
+	}
 	g, err := gamestreamConfig(got, false)
-	if err != nil || g.ClientOS[fp] != "macos" {
+	if err != nil || g.ClientOS[fp] != "macos" || !g.SinglePort || g.HTTPSAddr != cfg.GameStream.Addr {
 		t.Fatalf("client OS override lost in runtime config: %v, %v", g.ClientOS, err)
+	}
+}
+
+func TestGameStreamModes(t *testing.T) {
+	for _, tc := range []struct {
+		mode, addr string
+		valid      bool
+	}{
+		{"", ":47989", true}, {"multiport", ":47989", true},
+		{"singleport", ":1", true}, {"singleport", "[::1]:65535", true},
+		{"singleport", ":0", false}, {"singleport", ":65536", false},
+		{"multiport", ":65535", false}, {"unknown", ":47989", false},
+		{"standard", ":47989", false}, {"single", ":47989", false},
+	} {
+		t.Run(tc.mode+tc.addr, func(t *testing.T) {
+			cfg := DefaultConfig()
+			cfg.GameStream.Addr, cfg.GameStream.Mode = tc.addr, tc.mode
+			g, err := gamestreamConfig(cfg, false)
+			if (err == nil) != tc.valid {
+				t.Fatalf("valid=%t, err=%v", tc.valid, err)
+			}
+			if err == nil && g.SinglePort != (tc.mode == "singleport") {
+				t.Fatal("wrong runtime mode")
+			}
+		})
 	}
 }
 

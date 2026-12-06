@@ -48,6 +48,11 @@ targets:
 
 IPv6 addresses use brackets, for example `spice://[2001:db8::10]:5900`.
 
+The Web settings Target editor exposes Password after Source and Mode. SPICE
+does not use a username. An unchanged or empty password field keeps the saved
+value; `password_env` remains available through YAML as an alternative. Save &
+Apply updates authentication for subsequent opens without restarting the service.
+
 Remote TCP capture follows guest resolution changes and uses the configured
 maximum FPS. No render node is required for this connection.
 

@@ -16,10 +16,10 @@ func TestGPUSurfaceFrameOwnershipAndRouting(t *testing.T) {
 	if retained.Surface == nil || retained.Buffer == nil || len(retained.Data) != 0 || freed.Load() != 0 {
 		t.Fatal("surface reference was copied as empty pixel data")
 	}
-	rdp, web, viewer := &takeoverServer{}, &takeoverServer{}, &takeoverServer{}
-	b := &Bridge{rdpSrv: rdp, wsSrv: web, viewerSrv: viewer}
+	rdp, gs, web, viewer := &takeoverServer{}, &takeoverServer{}, &takeoverServer{}, &takeoverServer{}
+	b := &Bridge{rdpSrv: rdp, gsSrv: gs, wsSrv: web, viewerSrv: viewer}
 	b.pushFrame(retained, nil)
-	if len(rdp.frames) != 1 || rdp.frames[0].Surface != retained.Surface || len(web.frames) != 0 || len(viewer.frames) != 0 {
+	if len(rdp.frames) != 1 || rdp.frames[0].Surface != retained.Surface || len(gs.frames) != 1 || gs.frames[0].Surface != retained.Surface || len(web.frames) != 0 || len(viewer.frames) != 0 {
 		t.Fatal("GPU frame reached a byte-only consumer")
 	}
 	retained.Release()

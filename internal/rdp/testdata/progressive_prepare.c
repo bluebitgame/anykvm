@@ -1,7 +1,9 @@
+#include "binary_stdio.h"
 /* Exercise narrowing and FIRST preparation without the transform masking errors. */
 #include "../progressive_native.c"
 
 int main(void) {
+    if (!binary_stdio()) return 90;
     char error[256];
     rfx_encoder *e = bk_rfx_open(error, sizeof(error));
     if (!e) return 1;

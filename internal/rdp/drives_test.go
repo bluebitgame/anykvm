@@ -20,6 +20,7 @@ import (
 // Requests cross the real MCS/static-channel framing before this peer sees them.
 type drivePeer struct {
 	t        *testing.T
+	minor    int
 	c        *client
 	conn     *pointerRecordingConn
 	root     string
@@ -45,11 +46,16 @@ func newDrivePeer(t *testing.T, permissions uint8) *drivePeer {
 }
 
 func newDrivePeerWithMount(t *testing.T, permissions uint8, autoMount bool, mounter driveMounter) *drivePeer {
+	return newDrivePeerVersion(t, permissions, autoMount, mounter, 12)
+}
+
+func newDrivePeerVersion(t *testing.T, permissions uint8, autoMount bool, mounter driveMounter, minor int) *drivePeer {
 	t.Helper()
 	conn := &pointerRecordingConn{packets: make(chan []byte, 4096)}
 	c := &client{s: &Server{cfg: Config{Username: "user", Password: "secret", DriveRedirection: DriveRedirectionOptions{Permissions: permissions, AutoMount: autoMount}}}, conn: conn, done: make(chan struct{}), data: clientData{drives: 1006}, logonSessionID: 7}
 	c.drives.mounter = mounter
 	p := &drivePeer{t: t, c: c, conn: conn, root: t.TempDir(), files: make(map[uint32]*peerDriveFile), failure: make(chan error, 1), stopped: make(chan struct{})}
+	p.minor = minor
 	if err := os.WriteFile(filepath.Join(p.root, "你好.txt"), []byte("hello client"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -150,7 +156,7 @@ func (p *drivePeer) process(message []byte) error {
 	body := message[4:]
 	switch kind {
 	case driveAnnounce:
-		if err := p.incoming(driveConfirm, body); err != nil {
+		if err := p.incoming(driveConfirm, join(u16(1), u16(p.minor), body[4:])); err != nil {
 			return err
 		}
 		return p.incoming(driveName, join(u32(1), u32(0), u32(10), driveWide("test", true)))
@@ -160,8 +166,10 @@ func (p *drivePeer) process(message []byte) error {
 		}
 	case driveConfirm:
 		general := join(u16(1), u16(44), u32(2), make([]byte, 20), u32(7), make([]byte, 12))
-		if err := p.incoming(driveClientCaps, join(u16(2), u16(0), general, u16(4), u16(8), u32(2))); err != nil {
-			return err
+		if p.minor >= 5 {
+			if err := p.incoming(driveClientCaps, join(u16(2), u16(0), general, u16(4), u16(8), u32(2))); err != nil {
+				return err
+			}
 		}
 		return p.incoming(driveDevices, join(u32(1), u32(8), u32(42), []byte{'C', 0, 0, 0, 0, 0, 0, 0}, u32(0)))
 	case driveLoggedOn, driveReply:
@@ -234,7 +242,7 @@ func (p *drivePeer) io(id, major, minor uint32, body []byte) ([]byte, uint32, er
 		if info, err := os.Stat(name); err == nil && info.IsDir() {
 			flag = os.O_RDONLY
 		}
-		opened, err := os.OpenFile(name, flag, 0600)
+		opened, err := openDrivePeerFile(name, flag, 0600)
 		if err != nil {
 			return fail(err)
 		}
@@ -275,7 +283,7 @@ func (p *drivePeer) io(id, major, minor uint32, body []byte) ([]byte, uint32, er
 			if info.IsDir() {
 				attrs = 0x10
 			}
-			if info.Mode()&os.ModeSymlink != 0 {
+			if info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
 				attrs |= 0x400
 			}
 			le.PutUint32(data[32:], attrs)
@@ -349,7 +357,7 @@ func (p *drivePeer) io(id, major, minor uint32, body []byte) ([]byte, uint32, er
 		if info.IsDir() {
 			attrs = 0x10
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
+		if info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
 			attrs |= 0x400
 		}
 		le.PutUint32(data[56:], attrs)
@@ -572,9 +580,7 @@ func TestDriveLocalPathsAndDisconnect(t *testing.T) {
 			t.Fatal("unsafe backend path", name, err)
 		}
 	}
-	if err := os.Symlink(filepath.Join(p.root, "你好.txt"), filepath.Join(p.root, "link")); err != nil {
-		t.Fatal(err)
-	}
+	createDirectoryLink(t, t.TempDir(), filepath.Join(p.root, "link"))
 	if _, err := fsys.Stat(context.Background(), "/c/link"); !errors.Is(err, fs.ErrPermission) {
 		t.Fatal("reparse link accepted", err)
 	}
@@ -589,14 +595,17 @@ func TestDriveValidation(t *testing.T) {
 	if err := (DriveRedirectionOptions{Permissions: 4}).Validate(); err == nil {
 		t.Fatal("invalid permissions accepted")
 	}
-	for _, permissions := range []uint8{0} {
+	for _, tc := range []struct {
+		permissions uint8
+		channel     uint16
+	}{{0, 1006}, {3, 0}} {
 		conn := &pointerRecordingConn{packets: make(chan []byte, 8)}
-		c := &client{s: &Server{cfg: Config{DriveRedirection: DriveRedirectionOptions{Permissions: permissions}}}, conn: conn, data: clientData{drives: 1006}}
+		c := &client{s: &Server{cfg: Config{DriveRedirection: DriveRedirectionOptions{Permissions: tc.permissions}}}, conn: conn, data: clientData{drives: tc.channel}}
 		if err := c.startDrives(); err != nil {
 			t.Fatal(err)
 		}
 		if len(conn.packets) != 0 {
-			t.Fatal("disabled drive sent data")
+			t.Fatal("disabled or absent drive channel sent data")
 		}
 	}
 }
@@ -787,9 +796,7 @@ func TestDriveMovePreflightAndAncestors(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(outside, "secret"), []byte("secret"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(outside, filepath.Join(p.root, "linkdir")); err != nil {
-		t.Fatal(err)
-	}
+	createDirectoryLink(t, outside, filepath.Join(p.root, "linkdir"))
 	fsys := &driveFS{c: p.c}
 	if _, err := fsys.Stat(context.Background(), "/c/linkdir/secret"); !errors.Is(err, fs.ErrPermission) {
 		t.Fatal("symlink ancestor followed", err)
@@ -843,7 +850,7 @@ func TestDriveSessionAddressReconnect(t *testing.T) {
 	second.c.drives.mu.Lock()
 	next := second.c.drives.url
 	second.c.drives.mu.Unlock()
-	if !strings.HasPrefix(next, "http://127.0.0.1:") {
+	if !strings.HasPrefix(next, "http://localhost:") {
 		t.Fatalf("expected loopback endpoint: %s", next)
 	}
 	client := http.Client{Timeout: time.Second}
@@ -869,12 +876,18 @@ func TestDriveRejectsBrowserCrossSite(t *testing.T) {
 	p.c.drives.mu.Lock()
 	endpoint := p.c.drives.url
 	p.c.drives.mu.Unlock()
+	authority := strings.TrimPrefix(strings.TrimSuffix(endpoint, "/"), "http://")
+	numeric := strings.Replace(authority, "localhost", "127.0.0.1", 1)
 	for _, tc := range []struct {
 		host, origin, site string
 		want               int
 	}{
 		{"", "", "", 200},
 		{"", strings.TrimSuffix(endpoint, "/"), "same-origin", 200},
+		{strings.ToUpper(authority), "http://" + authority, "same-origin", 200},
+		{numeric, "http://" + numeric, "same-origin", 200},
+		{authority, "http://" + numeric, "", 403},
+		{strings.Replace(authority, "localhost", "localhost.evil.example", 1), "", "", 403},
 		{"evil.example", "", "", 403},
 		{"", "https://evil.example", "", 403},
 		{"", "null", "", 403},

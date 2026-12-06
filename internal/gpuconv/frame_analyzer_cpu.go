@@ -5,6 +5,7 @@ import (
 	"anykvm/internal/pixelops"
 	"bytes"
 	"fmt"
+	"image"
 )
 
 // CPUFrameAnalyzer implements the same plan ABI, source-quality rule and
@@ -47,7 +48,7 @@ func (a *CPUFrameAnalyzer) AnalyzeOwned(pixels []byte, owner *framebuf.Buffer, w
 	if first == 0 {
 		first = 100
 	}
-	if first != 50 && first != 100 {
+	if first != 25 && first != 50 && first != 100 {
 		return f, fmt.Errorf("unsupported CPU initial quality")
 	}
 	if first == 100 {
@@ -61,8 +62,22 @@ func (a *CPUFrameAnalyzer) AnalyzeOwned(pixels []byte, owner *framebuf.Buffer, w
 	if pixels == nil && (reset || force || len(a.pixels) != f.PixelBytes() || len(moves) != 0) {
 		return f, fmt.Errorf("invalid CPU idle frame")
 	}
-	byID := make(map[int]SurfaceMove, len(moves))
-	for _, m := range moves {
+	moves = MergeSurfaceMoves(moves, o.TrustedCopies)
+	f.CopySources = moves
+	trustedTiles, err := SurfaceCopyTiles(o.TrustedCopies, w, h)
+	if err != nil {
+		return f, err
+	}
+	trusted := make(map[int]bool, len(trustedTiles))
+	for _, m := range trustedTiles {
+		trusted[m.DestinationY/64*cols+m.DestinationX/64] = true
+	}
+	moveTiles, err := SurfaceCopyTiles(moves, w, h)
+	if err != nil {
+		return f, err
+	}
+	byID := make(map[int]SurfaceMove, len(moveTiles))
+	for _, m := range moveTiles {
 		if m.Width != 64 || m.Height != 64 || m.DestinationX < 0 || m.DestinationY < 0 || m.DestinationX%64 != 0 || m.DestinationY%64 != 0 || m.SourceX < 0 || m.SourceY < 0 || m.SourceX+64 > w || m.SourceY+64 > h || m.DestinationX+64 > w || m.DestinationY+64 > h {
 			return f, fmt.Errorf("invalid CPU move hint")
 		}
@@ -71,6 +86,13 @@ func (a *CPUFrameAnalyzer) AnalyzeOwned(pixels []byte, owner *framebuf.Buffer, w
 			return f, fmt.Errorf("duplicate CPU move hint")
 		}
 		byID[id] = m
+	}
+	if o.FilterRectangles && !force {
+		for _, r := range o.DirtyRectangles {
+			if r.Empty() || !r.In(image.Rect(0, 0, w, h)) {
+				return f, fmt.Errorf("invalid CPU comparison rectangle")
+			}
+		}
 	}
 	if reset {
 		a.quality = make([]ProgressiveQuality, n)
@@ -82,13 +104,51 @@ func (a *CPUFrameAnalyzer) AnalyzeOwned(pixels []byte, owner *framebuf.Buffer, w
 		clear(a.quality)
 		a.cursor = 0
 	}
+	var candidates []bool
+	if o.FilterRectangles && !force {
+		candidates = make([]bool, n)
+		for _, r := range o.DirtyRectangles {
+			for y := r.Min.Y / 64; y < (r.Max.Y+63)/64; y++ {
+				for x := r.Min.X / 64; x < (r.Max.X+63)/64; x++ {
+					candidates[y*cols+x] = true
+				}
+			}
+		}
+	} else if o.FilterCandidates && !force {
+		candidates = make([]bool, n)
+		for _, id := range o.CandidateTiles {
+			if int(id) >= n {
+				candidates = nil // Malformed advisory metadata requires full comparison.
+				break
+			}
+			candidates[id] = true
+		}
+	}
 	var differences []uint16
+	if pixels != nil {
+		f.Comparison.Total = uint32(n)
+		if candidates == nil {
+			f.Comparison.Candidates = uint32(n)
+		} else {
+			for _, included := range candidates {
+				if included {
+					f.Comparison.Candidates++
+				}
+			}
+		}
+	}
 	if pixels != nil && o.PixelTolerance != 0 {
 		differences = make([]uint16, n)
+		if !force {
+			copy(differences, a.difference)
+		}
 	}
 	f.Decisions = make([]TileDecision, n)
 	f.Colors = make([]uint32, n)
 	refine := func(q ProgressiveQuality) TileDecision {
+		if q == 25 {
+			return TileDecision{TileRefine, 50}
+		}
 		if q == 50 {
 			return TileDecision{TileRefine, 75}
 		}
@@ -98,8 +158,17 @@ func (a *CPUFrameAnalyzer) AnalyzeOwned(pixels []byte, owner *framebuf.Buffer, w
 		return TileDecision{}
 	}
 	for i, q := range a.quality {
+		if pixels != nil && !force && trusted[i] && (candidates == nil || candidates[i]) {
+			f.Decisions[i] = TileDecision{Action: TileCopy}
+			f.Colors[i] = ProgressiveTrustedCopy
+			if f.Comparison.Candidates > 0 {
+				f.Comparison.Candidates--
+			}
+			continue
+		}
 		d := refine(q)
-		if pixels != nil {
+		if pixels != nil && (candidates == nil || candidates[i]) {
+			f.Comparison.Actual++
 			x, y := i%cols*64, i/cols*64
 			tw, th := min(64, w-x), min(64, h-y)
 			sx, sy := x, y
@@ -124,7 +193,7 @@ func (a *CPUFrameAnalyzer) AnalyzeOwned(pixels []byte, owner *framebuf.Buffer, w
 			if moved {
 				tolerance = 0
 			}
-			changed := force || len(a.pixels) != len(pixels)
+			changed := force || incomplete || len(a.pixels) != len(pixels)
 			if !changed {
 				if tolerance == 0 {
 					changed = !equalFrameTile(a.pixels, pixels, w, h, sx, sy, x, y, tw, th, format, 0)
@@ -178,7 +247,11 @@ func (a *CPUFrameAnalyzer) AnalyzeOwned(pixels []byte, owner *framebuf.Buffer, w
 		}
 	}
 	budget := o.RefinementBudget
-	for pass, target := range []ProgressiveQuality{first, 75, 100} {
+	targets := []ProgressiveQuality{first, 75, 100}
+	if first == 25 {
+		targets = []ProgressiveQuality{first, 50, 75, 100}
+	}
+	for pass, target := range targets {
 		action := TileEncode
 		if pass != 0 {
 			action = TileRefine
@@ -216,7 +289,7 @@ func (a *CPUFrameAnalyzer) AnalyzeOwned(pixels []byte, owner *framebuf.Buffer, w
 				f.Decisions[i] = TileDecision{}
 			}
 		}
-		if a.quality[i] == 50 || a.quality[i] == 75 {
+		if a.quality[i] == 25 || a.quality[i] == 50 || a.quality[i] == 75 {
 			f.Pending++
 		}
 	}

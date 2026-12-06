@@ -11,6 +11,7 @@ import (
 
 	"anykvm/internal/bridge"
 	"anykvm/internal/capture"
+	"anykvm/internal/videodec"
 )
 
 type stalledInputHID struct {
@@ -196,6 +197,11 @@ func TestInputQueueDisconnectWaitsForInjectionAndReleasesKeys(t *testing.T) {
 }
 
 func TestInputQueueTLSReceiverACKDuringNativeStall(t *testing.T) {
+	decoder, err := videodec.NewH264()
+	if err != nil {
+		t.Skip("H.264 decoder unavailable", err)
+	}
+	decoder.Close()
 	h := &stalledInputHID{entered: make(chan struct{}), release: make(chan struct{}), events: make(chan string, 16)}
 	server, err := NewServer(Config{Addr: "127.0.0.1:0", Username: "test", Password: "test", Codec: "h264", HID: h, DisableClipboard: true, TLSConfig: &tls.Config{Certificates: []tls.Certificate{testNLACertificate(t)}}})
 	if err != nil {
@@ -207,7 +213,7 @@ func TestInputQueueTLSReceiverACKDuringNativeStall(t *testing.T) {
 	var release sync.Once
 	unblock := func() { release.Do(func() { close(h.release) }) }
 	t.Cleanup(func() { unblock(); server.Close() })
-	device, _ := NewSource("rdp://test:test@"+server.Addr().String(), SourceOptions{Security: "tls", InsecureSkipVerify: true, Timeout: 3 * time.Second})
+	device, _ := NewSource("rdp://"+server.Addr().String(), SourceOptions{Username: "test", Password: "test", Security: "tls", InsecureSkipVerify: true, Timeout: 3 * time.Second})
 	source := device.(*SourceClient)
 	if err := source.OpenWithFormat(64, 48, 60); err != nil {
 		t.Fatal(err)

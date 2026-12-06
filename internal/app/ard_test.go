@@ -49,9 +49,12 @@ func TestARDConfigAndSourceSelection(t *testing.T) {
 	if err := SaveConfig(path, cfg); err != nil {
 		t.Fatal(err)
 	}
-	info, _ := os.Stat(path)
-	if info.Mode().Perm() != 0600 {
-		t.Fatal("saved upstream password is world-readable")
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != privateConfigFileMode(t) {
+		t.Fatal("saved upstream password does not have private-file mode")
 	}
 	m.Video.Source = "ard://user:secret@mac"
 	cfg.Targets[0] = m

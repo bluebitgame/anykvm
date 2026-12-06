@@ -1,6 +1,9 @@
 package rdp
 
-import "fmt"
+import (
+	"fmt"
+	"slices"
+)
 
 // ZGFX shares the MS-RDPEGFX token grammar with RDP8 Lite, with a larger
 // 2,500,000-byte history and 65,535-byte segments. Functional token values
@@ -14,29 +17,74 @@ type zgfxDecoder struct {
 
 var zgfxExtra = []liteToken{{6, 45, 15, 22176, false}, {7, 92, 18, 54944, false}, {7, 93, 20, 317088, false}, {8, 188, 20, 1365664, false}, {8, 189, 21, 2414240, false}}
 
-func (d *zgfxDecoder) record(v byte) { d.history[d.cursor] = v; d.cursor = (d.cursor + 1) % zgfxWindow }
-func zgfxToken(b *liteBits) (liteToken, int, error) {
-	prefix := 0
-	for width := 1; width <= 8; width++ {
-		v, e := b.read(1)
-		if e != nil {
-			return liteToken{}, 0, e
-		}
-		prefix = prefix<<1 | v
-		if width == 1 && prefix == 0 {
-			v, e = b.read(8)
-			return liteToken{literal: true}, v, e
-		}
-		for _, tokens := range [][]liteToken{liteTokens[:], zgfxExtra} {
-			for _, t := range tokens {
-				if t.width == width && t.prefix == prefix {
-					v, e = b.read(t.extra)
-					return t, t.base + v, e
-				}
+func (d *zgfxDecoder) record(v byte) {
+	d.history[d.cursor] = v
+	d.cursor++
+	if d.cursor == zgfxWindow {
+		d.cursor = 0
+	}
+}
+
+// A segment is smaller than the dictionary: at most one wrap is needed.
+func (d *zgfxDecoder) recordBytes(p []byte) {
+	n := copy(d.history[d.cursor:], p)
+	d.cursor += n
+	if d.cursor == zgfxWindow {
+		d.cursor = copy(d.history, p[n:])
+	}
+}
+
+var zgfxPrefixes = func() (table [256]liteToken) {
+	for i := 0; i < 128; i++ {
+		table[i] = liteToken{width: 1, extra: 8, literal: true}
+	}
+	for _, tokens := range [][]liteToken{liteTokens[:], zgfxExtra} {
+		for _, t := range tokens {
+			for i := t.prefix << uint(8-t.width); i < (t.prefix+1)<<uint(8-t.width); i++ {
+				table[i] = t
 			}
 		}
 	}
-	return liteToken{}, 0, errProtocol
+	return
+}()
+
+func zgfxToken(b *liteBits) (liteToken, int, error) {
+	available := min(8, b.end-b.pos)
+	if available <= 0 {
+		return liteToken{}, 0, errProtocol
+	}
+	prefix, err := b.read(available)
+	if err != nil {
+		return liteToken{}, 0, err
+	}
+	t := zgfxPrefixes[prefix<<uint(8-available)]
+	if t.width == 0 || t.width > available {
+		return liteToken{}, 0, errProtocol
+	}
+	b.pos -= available - t.width
+	v, err := b.read(t.extra)
+	return t, t.base + v, err
+}
+
+// Copy the initial dictionary pattern before modifying history, then repeat
+// from the output. Go's bulk copy handles overlapping matches without a
+// dictionary lookup, modulo or append for every output byte.
+func (d *zgfxDecoder) appendMatch(out []byte, distance, count int) []byte {
+	start := len(out)
+	out = slices.Grow(out, count)[:start+count]
+	p := out[start:]
+	pos := d.cursor - distance
+	if pos < 0 {
+		pos += zgfxWindow
+	}
+	seed := min(distance, count)
+	n := copy(p[:seed], d.history[pos:])
+	copy(p[n:seed], d.history[:seed-n])
+	for n = seed; n < count; {
+		n += copy(p[n:], p[:n])
+	}
+	d.recordBytes(p)
+	return out
 }
 func (d *zgfxDecoder) segment(p []byte) ([]byte, error) {
 	return d.appendSegment(nil, p)
@@ -58,9 +106,7 @@ func (d *zgfxDecoder) appendSegment(out, p []byte) ([]byte, error) {
 		if len(p) > 65535 {
 			return nil, errProtocol
 		}
-		for _, v := range p {
-			d.record(v)
-		}
+		d.recordBytes(p)
 		if out == nil {
 			return p, nil
 		}
@@ -95,10 +141,9 @@ func (d *zgfxDecoder) appendSegment(out, p []byte) ([]byte, error) {
 			if n > 65535-(len(out)-start) || bits.pos > bits.end || n*8 > bits.end-bits.pos {
 				return nil, errProtocol
 			}
-			for _, v := range bits.data[bits.pos/8 : bits.pos/8+n] {
-				out = append(out, v)
-				d.record(v)
-			}
+			run := bits.data[bits.pos/8 : bits.pos/8+n]
+			out = append(out, run...)
+			d.recordBytes(run)
 			bits.pos += n * 8
 			continue
 		}
@@ -134,11 +179,7 @@ func (d *zgfxDecoder) appendSegment(out, p []byte) ([]byte, error) {
 		if count > 65535-(len(out)-start) {
 			return nil, errProtocol
 		}
-		for i := 0; i < count; i++ {
-			v := d.history[(d.cursor-value+zgfxWindow)%zgfxWindow]
-			out = append(out, v)
-			d.record(v)
-		}
+		out = d.appendMatch(out, value, count)
 	}
 	return out, nil
 }

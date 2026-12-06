@@ -27,6 +27,16 @@ static int g_frame_count;
 static pthread_mutex_t g_frame_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_frame_condition = PTHREAD_COND_INITIALIZER;
 
+static void (*g_frame_notify)(uintptr_t);
+static uintptr_t g_frame_context;
+void frame_buf_set_ready(void (*notify)(uintptr_t), uintptr_t context) {
+    pthread_mutex_lock(&g_frame_mutex);
+    g_frame_notify = notify;
+    g_frame_context = context;
+    if (notify && (g_frame_sample || g_frame_closed)) notify(context);
+    pthread_mutex_unlock(&g_frame_mutex);
+}
+
 static int64_t capture_host_ns(void) {
     return CMTimeConvertScale(CMClockGetTime(CMClockGetHostTimeClock()), NSEC_PER_SEC, kCMTimeRoundingMethod_Default).value;
 }
@@ -41,7 +51,8 @@ void frame_buf_store_sample(CMSampleBufferRef sample) {
         // Device PTS may use a different clock (notably USB iOS mirrors).
         g_frame_arrival = capture_host_ns();
         g_frame_count++;
-        pthread_cond_signal(&g_frame_condition);
+        pthread_cond_broadcast(&g_frame_condition);
+        if (g_frame_notify) g_frame_notify(g_frame_context);
     } else { CFRelease(sample); old = NULL; }
     pthread_mutex_unlock(&g_frame_mutex);
     if (old) CFRelease(old);
@@ -85,6 +96,7 @@ void frame_buf_reset(void) {
 void frame_buf_destroy(void) {
     pthread_mutex_lock(&g_frame_mutex);
     g_frame_closed = 1;
+    if (g_frame_notify) g_frame_notify(g_frame_context);
     if (g_frame_sample) CFRelease(g_frame_sample);
     g_frame_sample = NULL;
     pthread_cond_broadcast(&g_frame_condition);
@@ -95,6 +107,21 @@ int frame_buf_count(void) {
     int count = g_frame_count;
     pthread_mutex_unlock(&g_frame_mutex);
     return count;
+}
+// Wait for the first callback without consuming the latest sample. Relative
+// waits use the host clock and retain the original timeout across spurious wakes.
+int frame_buf_wait_count(int base, int wait_ms) {
+    int64_t deadline = capture_host_ns() + (int64_t)wait_ms * NSEC_PER_MSEC;
+    pthread_mutex_lock(&g_frame_mutex);
+    while (g_frame_count <= base && !g_frame_closed) {
+        int64_t remaining = deadline - capture_host_ns();
+        if (remaining <= 0) break;
+        struct timespec relative = {remaining / NSEC_PER_SEC, remaining % NSEC_PER_SEC};
+        pthread_cond_timedwait_relative_np(&g_frame_condition, &g_frame_mutex, &relative);
+    }
+    int arrived = g_frame_count > base;
+    pthread_mutex_unlock(&g_frame_mutex);
+    return arrived;
 }
 void capture_sample_release(void *sample) { if (sample) CFRelease(sample); }
 void *capture_sample_pixel(void *sample) { return (void *)CMSampleBufferGetImageBuffer(sample); }

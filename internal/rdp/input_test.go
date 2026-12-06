@@ -167,6 +167,13 @@ func (h *compositionHID) KeyDown(code uint8) error {
 	if !h.held[code] && code == 0x2a && len(h.value) > 0 {
 		h.value = h.value[:len(h.value)-1]
 	}
+	if !h.held[code] && code >= 0x04 && code <= 0x1d {
+		r := rune('a') + rune(code-0x04)
+		if h.held[0xe1] || h.held[0xe5] {
+			r -= 'a' - 'A'
+		}
+		h.value = append(h.value, r)
+	}
 	h.held[code] = true
 	return h.keyRecorder.KeyDown(code)
 }
@@ -177,55 +184,58 @@ func (h *compositionHID) KeyRelease(code uint8) error {
 }
 
 func TestMobileCompositionReplacement(t *testing.T) {
-	for _, fast := range []bool{false, true} {
-		for _, fixture := range []struct{ composing, committed string }{
-			{"nihao", "你好"}, {"kanji", "漢字"}, {"emoji", "😀"},
-		} {
-			t.Run(fmt.Sprintf("fast=%t/%s", fast, fixture.committed), func(t *testing.T) {
-				h := &compositionHID{value: []rune("prefix ")}
-				var i inputState
-				i.activate(h)
-				sendText := func(text string) {
-					units := utf16.Encode([]rune(text))
-					for _, release := range []bool{false, true} {
+	for _, force := range []bool{false, true} {
+		for _, fast := range []bool{false, true} {
+			for _, fixture := range []struct{ composing, committed string }{
+				{"fullwidth", "\uff21\uff01\uff0c"},
+				{"nihao", "你好"}, {"kanji", "漢字"}, {"emoji", "😀"},
+			} {
+				t.Run(fmt.Sprintf("force=%t/fast=%t/%s", force, fast, fixture.committed), func(t *testing.T) {
+					h := &compositionHID{value: []rune("prefix ")}
+					i := inputState{forceUnicodeScancodes: force}
+					i.activate(h)
+					sendText := func(text string) {
+						units := utf16.Encode([]rune(text))
+						for _, release := range []bool{false, true} {
+							var err error
+							if fast {
+								err = i.fast(fastUnicode(units, release))
+							} else {
+								err = i.slow(slowUnicode(units, release))
+							}
+							if err != nil {
+								t.Fatal(err)
+							}
+						}
+					}
+					key := func(scan, flags uint16) {
 						var err error
 						if fast {
-							err = i.fast(fastUnicode(units, release))
+							header := byte(0)
+							if flags&0x8000 != 0 {
+								header = 1
+							}
+							err = i.fast([]byte{4, header, byte(scan)})
 						} else {
-							err = i.slow(slowUnicode(units, release))
+							err = i.slow(join(u16(1), u16(0), u32(0), u16(4), u16(int(flags)), u16(int(scan)), u16(0)))
 						}
 						if err != nil {
 							t.Fatal(err)
 						}
 					}
-				}
-				key := func(scan, flags uint16) {
-					var err error
-					if fast {
-						header := byte(0)
-						if flags&0x8000 != 0 {
-							header = 1
-						}
-						err = i.fast([]byte{4, header, byte(scan)})
-					} else {
-						err = i.slow(join(u16(1), u16(0), u32(0), u16(4), u16(int(flags)), u16(int(scan)), u16(0)))
+					sendText(fixture.composing)
+					// Repeated downs with one final up are valid scancode input.
+					for range []rune(fixture.composing) {
+						key(0x0e, 0)
 					}
-					if err != nil {
-						t.Fatal(err)
+					key(0x0e, 0x8000)
+					sendText(fixture.committed)
+					if got, want := string(h.value), "prefix "+fixture.committed; got != want {
+						t.Fatalf("replacement=%q want=%q", got, want)
 					}
-				}
-				sendText(fixture.composing)
-				// Repeated downs with one final up are valid scancode input.
-				for range []rune(fixture.composing) {
-					key(0x0e, 0)
-				}
-				key(0x0e, 0x8000)
-				sendText(fixture.committed)
-				if got, want := string(h.value), "prefix "+fixture.committed; got != want {
-					t.Fatalf("replacement=%q want=%q", got, want)
-				}
-				i.release()
-			})
+					i.release()
+				})
+			}
 		}
 	}
 }

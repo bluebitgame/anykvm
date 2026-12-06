@@ -36,7 +36,7 @@ func TestVNCClientWakeOnLAN(t *testing.T) {
 		}
 		started <- srv.Start()
 	}()
-	client, err := NewVNCClient("vnc://" + address)
+	client, err := NewVNCClient("vnc://"+address, SourceOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
