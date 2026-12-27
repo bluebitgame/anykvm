@@ -23,6 +23,54 @@ func TestLoadConfigMissingFile(t *testing.T) {
 	}
 }
 
+func TestDefaultVideoSource(t *testing.T) {
+	want := ""
+	if runtime.GOOS == "darwin" {
+		want = "screen:auto"
+	}
+	if got := DefaultConfig().Targets[0].Video.Source; got != want {
+		t.Fatalf("initial video source = %q, want %q", got, want)
+	}
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	for _, key := range []string{"targets", "machines"} {
+		data := key + `:
+  - name: Default
+  - name: Empty
+    video: {source: ""}
+  - name: Physical
+    video: {source: screen}
+  - name: Fixed
+    video: {source: "screen:1"}
+  - name: Virtual
+    video: {source: "screen:virtual"}
+  - name: Camera
+    video: {source: "0"}
+`
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		for _, stage := range []string{"load", "reload after Web save"} {
+			cfg, err := LoadConfig(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var sources []string
+			for _, target := range cfg.Targets {
+				sources = append(sources, target.Video.Source)
+			}
+			expected := []string{want, want, "screen", "screen:1", "screen:virtual", "0"}
+			if !reflect.DeepEqual(sources, expected) {
+				t.Fatalf("%s %s: sources = %q, want %q", key, stage, sources, expected)
+			}
+			if stage == "load" {
+				if err := SaveWebConfig(path, cfg); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+}
+
 func TestWebBufferFramesConfig(t *testing.T) {
 	for _, tc := range []struct {
 		name, yaml string

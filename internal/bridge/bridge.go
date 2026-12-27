@@ -634,7 +634,7 @@ func (b *Bridge) ReplaceMachines(machines []*MachineSession) error {
 	}
 	virtualRemaining := false
 	for _, m := range machines {
-		virtualRemaining = virtualRemaining || capture.IsVirtualDesktop(m.Capture)
+		virtualRemaining = virtualRemaining || capture.CanUseVirtualDesktop(m.Capture)
 	}
 	if !virtualRemaining {
 		b.releaseSharedDesktopLocked()
@@ -1491,7 +1491,19 @@ func (b *Bridge) tryStartCaptureLocked(placeholder bool) error {
 			w, h = profile.Width, profile.Height
 		}
 	}
+	if selector, ok := dev.(capture.DesktopSelector); ok {
+		if err := selector.SelectDesktop(); err != nil {
+			logging.Basicf("bridge: select desktop for %q: %v", m.Name, err)
+			if placeholder {
+				b.mu.Lock()
+				b.pushFallbackLocked()
+				b.mu.Unlock()
+			}
+			return err
+		}
+	}
 	virtualDesktop := capture.IsVirtualDesktop(dev)
+	followClient := m.followsClientDesktop(virtualDesktop)
 	desktopConfig, hasDesktopConfig := dev.(capture.DesktopConfigurer)
 	desktopOpener, combinedDesktopOpen := dev.(capture.DesktopCaptureOpener)
 	combinedDesktopOpen = combinedDesktopOpen && virtualDesktop && hasDesktopConfig
@@ -1525,9 +1537,9 @@ func (b *Bridge) tryStartCaptureLocked(placeholder bool) error {
 		scaled.SetOutputSize(ow, oh)
 	}
 	if desktop, ok := dev.(capture.DesktopConfigurer); ok {
-		if outputRequest != nil && (m.AutoResolution || virtualDesktop && b.gsVideo != nil) {
+		if outputRequest != nil && (followClient || virtualDesktop && b.gsVideo != nil) {
 			request := *outputRequest
-			if virtualDesktop && !m.AutoResolution && m.CapW > 0 && m.CapH > 0 {
+			if virtualDesktop && !followClient && m.CapW > 0 && m.CapH > 0 {
 				request.Width, request.Height = m.CapW, m.CapH
 			}
 			if m.FPS > 0 && (request.RefreshRate <= 0 || request.RefreshRate > m.FPS) {

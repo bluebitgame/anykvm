@@ -48,6 +48,8 @@ import (
 type screenDevice struct {
 	mu                      sync.Mutex // protects the native handle against Capture/Close races
 	index                   int
+	autoDisplay             func(excluded uint32) (int, uint32, error) // non-nil for screen:auto
+	physicalID              uint32                                     // pinned for one automatic session, including codec restarts
 	session                 unsafe.Pointer
 	audioGeneration         uint64
 	ready                   chan struct{}
@@ -114,7 +116,11 @@ func ListScreens() []Screen {
 }
 
 func newScreenDevice(id string) Device {
-	return &screenDevice{index: screenIndex(id), virtual: IsVirtualScreenDevice(id), decodeImage: true}
+	d := &screenDevice{index: screenIndex(id), virtual: IsVirtualScreenDevice(id), decodeImage: true}
+	if IsAutoScreenDevice(id) {
+		d.autoDisplay = findPhysicalDisplay
+	}
+	return d
 }
 
 func (d *screenDevice) screenSelector() string {
@@ -124,7 +130,15 @@ func (d *screenDevice) screenSelector() string {
 	return fmt.Sprintf("screen:%d", d.index)
 }
 
-func (d *screenDevice) IsVirtualDesktop() bool { return d.virtual }
+func (d *screenDevice) IsVirtualDesktop() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.virtual
+}
+
+func (d *screenDevice) CanUseVirtualDesktop() bool {
+	return d.autoDisplay != nil || d.IsVirtualDesktop()
+}
 
 // SetJPEGRegions defers VNC JPEG encoding until after candidate tile comparison.
 func (d *screenDevice) SetJPEGRegions(v bool) {
@@ -187,8 +201,8 @@ func (d *screenDevice) SetOutputSize(w, h int) {
 func (d *screenDevice) SetOutputScale(scale float64) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.virtual && scale != 0 && scale != 1 {
-		return fmt.Errorf("screen:virtual does not scale output; select a desktop resolution with video.mode")
+	if (d.virtual || d.autoDisplay != nil) && scale != 0 && scale != 1 {
+		return fmt.Errorf("virtual desktops do not scale output; select a desktop resolution with video.mode")
 	}
 	d.outputScale = scale
 	return nil
@@ -307,6 +321,9 @@ func (d *screenDevice) OpenWithDesktopSize(requested *DesktopSize, w, h, fps int
 	defer d.mu.Unlock()
 	if d.session != nil {
 		return fmt.Errorf("ScreenCaptureKit: device already open")
+	}
+	if err := d.selectDesktopLocked(); err != nil {
+		return err
 	}
 	if requested != nil {
 		if !d.virtual {

@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 
 	"anykvm/internal/airplay"
 	"anykvm/internal/ard"
@@ -232,7 +233,19 @@ func (cfg *TargetConfig) UnmarshalYAML(node *yaml.Node) error {
 	cfg.HID.WheelScale = 1
 	cfg.HID.Device = "auto"
 	cfg.Audio.Source = "auto"
-	return node.Decode((*plain)(cfg))
+	if err := node.Decode((*plain)(cfg)); err != nil {
+		return err
+	}
+	// Web saves omit defaults, and older configurations wrote an empty source.
+	cfg.Video.Source = videoSourceOrDefault(cfg.Video.Source)
+	return nil
+}
+
+func videoSourceOrDefault(source string) string {
+	if runtime.GOOS == "darwin" && source == "" {
+		return "screen:auto"
+	}
+	return source
 }
 
 // VideoConfig defines the video capture source.
@@ -335,7 +348,7 @@ func DefaultConfig() Config {
 		},
 		Targets: []TargetConfig{{
 			Name:  "Default",
-			Video: VideoConfig{CursorRendering: "client"},
+			Video: VideoConfig{Source: videoSourceOrDefault(""), CursorRendering: "client"},
 			HID:   HIDConfig{Device: "auto", MouseMode: "absolute", WheelScale: 1},
 			Audio: AudioConfig{Source: "auto"},
 		}},
@@ -617,8 +630,8 @@ func validateConfig(cfg Config) error {
 		if mode.Scale != 1 && !capture.IsScreenDevice(machine.Video.Source) {
 			return fmt.Errorf("target %q video.mode: proportional scaling requires a local screen source", machine.Name)
 		}
-		if mode.Scale != 1 && capture.IsVirtualScreenDevice(machine.Video.Source) {
-			return fmt.Errorf("target %q video.mode: screen:virtual does not scale output; select a desktop resolution", machine.Name)
+		if mode.Scale != 1 && (capture.IsVirtualScreenDevice(machine.Video.Source) || capture.IsAutoScreenDevice(machine.Video.Source)) {
+			return fmt.Errorf("target %q video.mode: %s does not scale output; select a desktop resolution", machine.Name, machine.Video.Source)
 		}
 		if err := validateAirPlayMachine(machine); err != nil {
 			return err

@@ -31,6 +31,21 @@ type DesktopConfigurer interface {
 	DesktopDisplayID() uint32
 }
 
+// DesktopSelector resolves a session's display before the bridge applies
+// physical output limits or requests a virtual desktop mode.
+type DesktopSelector interface {
+	SelectDesktop() error
+}
+
+// CanUseVirtualDesktop includes idle automatic targets that may reuse a display
+// on their next connection, even when they last captured a physical screen.
+func CanUseVirtualDesktop(device Device) bool {
+	if source, ok := device.(interface{ CanUseVirtualDesktop() bool }); ok {
+		return source.CanUseVirtualDesktop()
+	}
+	return IsVirtualDesktop(device)
+}
+
 // DesktopCaptureOpener combines a requested mode change with capture startup.
 // A virtual source can prepare its encoder while the display is being created.
 // Nil preserves the configured/current desktop mode.
