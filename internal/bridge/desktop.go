@@ -6,6 +6,12 @@ import (
 	"fmt"
 )
 
+// screen:auto starts with physical screen policy. Its virtual fallback follows
+// client geometry unless the target specifies a fixed desktop size.
+func (m *MachineSession) followsClientDesktop(virtual bool) bool {
+	return m.AutoResolution || (virtual && m.CapW == 0 && m.CapH == 0)
+}
+
 func (m *MachineSession) outputLimit(frame *capture.Frame) (int, int) {
 	if capture.IsVirtualDesktop(m.Capture) || frame.Format == capture.FormatRDPGFX || frame.Format == capture.FormatWebRemoteFX {
 		return 0, 0
@@ -63,9 +69,11 @@ func (b *Bridge) ResizeRDPDesktopWithOptions(size capture.DesktopSize) error {
 	dev := b.activeDevice()
 	_, local := dev.(capture.DesktopConfigurer)
 	_, scaled := dev.(capture.OutputSizeConfigurer)
-	scaled = scaled && !capture.IsVirtualDesktop(dev)
+	virtual := capture.IsVirtualDesktop(dev)
+	scaled = scaled && !virtual
+	followClient := m != nil && local && m.followsClientDesktop(virtual)
 	outputChanged := b.desktopSize == nil || b.desktopSize.Width != size.Width || b.desktopSize.Height != size.Height
-	if m == nil || (!m.AutoResolution || !local) && (!scaled || !outputChanged) {
+	if m == nil || !followClient && (!scaled || !outputChanged) {
 		b.desktopSize = &size
 		return nil
 	}
@@ -73,7 +81,7 @@ func (b *Bridge) ResizeRDPDesktopWithOptions(size capture.DesktopSize) error {
 	// first Display Control request. Keep its live texture/encoder when that
 	// request merely adopts the already-emitted dimensions. RDP can still reset
 	// its surfaces and request an IDR without tearing down desktop duplication.
-	if scaled && (!m.AutoResolution || !local) && b.run != nil &&
+	if scaled && !followClient && b.run != nil &&
 		b.run.outputSize.Load() == uint64(uint32(size.Width))<<32|uint64(uint32(size.Height)) {
 		b.desktopSize = &size
 		return nil

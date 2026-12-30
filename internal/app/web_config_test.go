@@ -15,6 +15,34 @@ import (
 	"anykvm/internal/rdp"
 )
 
+func TestWebConfigApplyEmptyVideoSource(t *testing.T) {
+	cfg := DefaultConfig()
+	want := cfg.Targets[0].Video.Source
+	cfg.Targets[0].Video.Source = "screen:1"
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	var applied Config
+	handler := newWebConfigHandler(path, cfg, func(previous, next Config) configSaveResult {
+		applied = next
+		return configSaveResult{}
+	})
+	body := `{"Targets":[{"Name":"Default","Video":{"Source":""}},{"Name":"Second","Video":{"Source":"screen:0"}}]}`
+	req := httptest.NewRequest(http.MethodPut, "/api/config.json?apply=1", strings.NewReader(body))
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, req)
+	if response.Code != http.StatusOK {
+		t.Fatal(response.Body.String())
+	}
+	reloaded, err := LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, got := range []Config{applied, reloaded} {
+		if len(got.Targets) != 2 || got.Targets[0].Video.Source != want || got.Targets[1].Video.Source != "screen:0" {
+			t.Fatalf("inconsistent target sources: %+v", got.Targets)
+		}
+	}
+}
+
 func TestWebConfigYAMLReturnsFileVerbatim(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.Web.HTTP = ":8080"

@@ -50,7 +50,7 @@ func TestFirstRunConfig(t *testing.T) {
 		cfg.VNC.Addr != "" || cfg.Web.HTTPS != "" || cfg.RDP.Addr != "" || cfg.GameStream.Addr != "" {
 		t.Fatal("first run must enable only password-free Web on 127.0.0.1:8080")
 	}
-	if len(cfg.Targets) != 1 || cfg.Targets[0].Video.Source != "screen" || cfg.Targets[0].HID.Device != "auto" || cfg.Targets[0].Audio.Source != "auto" {
+	if len(cfg.Targets) != 1 || cfg.Targets[0].Video.Source != defaultVideoSource() || cfg.Targets[0].HID.Device != "auto" || cfg.Targets[0].Audio.Source != "auto" {
 		t.Fatal("first-run reference must include the default machine")
 	}
 	data, err := os.ReadFile(path)

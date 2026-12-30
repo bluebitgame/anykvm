@@ -27,11 +27,11 @@ func (d *screenDevice) SetCaptureMode(value string) error {
 	if mode.PixelFormat != "" {
 		return fmt.Errorf("capture format selection is unavailable for ScreenCaptureKit")
 	}
-	if d.virtual && (mode.Width > 8192 || mode.Height > 8192 || mode.Width == 1 || mode.Height == 1 || mode.FPS > 240) {
-		return fmt.Errorf("CGVirtualDisplay: dimensions must be 2..8192 and frame rate at most 240 Hz")
-	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if (d.virtual || d.autoDisplay != nil) && (mode.Width > 8192 || mode.Height > 8192 || mode.Width == 1 || mode.Height == 1 || mode.FPS > 240) {
+		return fmt.Errorf("CGVirtualDisplay: dimensions must be 2..8192 and frame rate at most 240 Hz")
+	}
 	if d.virtualDisplay != nil {
 		return fmt.Errorf("CGVirtualDisplay: cannot configure mode while the desktop is allocated")
 	}
@@ -131,6 +131,9 @@ func (d *screenDevice) displayIDLocked() uint32 {
 			return 0
 		}
 		return d.virtualDisplay.id
+	}
+	if d.autoDisplay != nil {
+		return d.physicalID
 	}
 	return physicalScreenDisplayID(d.index)
 }

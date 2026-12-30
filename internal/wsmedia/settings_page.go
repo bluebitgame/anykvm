@@ -15,7 +15,7 @@ func SettingsPageForPlatform(platform string) string {
 		page = strings.Replace(page, windowsDesktopEffectsSetting, "", 1)
 	}
 	if platform == "darwin" {
-		return page
+		return strings.Replace(page, "Video: {Source: 'screen',", "Video: {Source: 'screen:auto',", 1)
 	}
 	page = strings.Replace(page, virtualDisplayMirrorSetting, "", 1)
 	if platform != "windows" {

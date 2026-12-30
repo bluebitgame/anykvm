@@ -65,6 +65,34 @@ If H.264 initialization fails with `-12902`, AnyKVM retries without low-latency
 rate control. You can disable **General → Encoder → Low latency** and reconnect.
 Hardware encoding remains required for the native screen video path.
 
+### Automatic display selection on macOS
+
+`screen:auto` is the macOS default for new targets and for an omitted or
+empty `video.source`. An explicit source such as `screen:0` or `screen:virtual`
+keeps its original behavior.
+
+```yaml
+targets:
+  - name: Default
+    video:
+      source: screen:auto
+    hid:
+      device: auto
+```
+
+When capture starts for a new session, AnyKVM selects the active physical
+main display, or the first active physical display if the main display is
+virtual. If none is active, it uses the [virtual desktop](#macos-virtual-desktop)
+and its normal reuse and cleanup settings. An enumeration error stops startup.
+The selection stays fixed across codec and size changes. After attaching or
+removing a monitor, reconnect to select again. The log records the choice as
+`capture: screen:auto selected screen:0` or `capture: screen:auto selected screen:virtual`.
+
+Leave `video.mode` empty or use `auto` to let RDP set the virtual resolution
+and DPI. On a physical screen RDP scales the video and leaves the desktop
+unchanged. A fixed mode limits physical output and sets the virtual desktop
+resolution. Proportional modes such as `0.5` are unsupported with `screen:auto`.
+
 ## Windows virtual desktop
 
 `video.source: screen:virtual` requires the separately built and installed

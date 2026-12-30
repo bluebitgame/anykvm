@@ -840,3 +840,45 @@ func TestConfiguredVideoBitratesRemainProtocolSpecific(t *testing.T) {
 		t.Fatal("server bitrate overrode GameStream's client profile")
 	}
 }
+
+type autoDesktopCapture struct {
+	outputDesktopCapture
+	headless, virtual bool
+}
+
+func (d *autoDesktopCapture) SelectDesktop() error {
+	d.virtual = d.headless
+	return nil
+}
+func (d *autoDesktopCapture) IsVirtualDesktop() bool { return d.virtual }
+
+func TestRDPAutoScreenReconnect(t *testing.T) {
+	dev := &autoDesktopCapture{}
+	b := NewBridge([]*MachineSession{{Capture: dev}}, "alt", 0, 0, 0)
+	if err := b.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer b.Stop()
+	for _, headless := range []bool{false, true, false} {
+		dev.headless = headless
+		dev.requests = nil
+		initial := capture.DesktopSize{Width: 1920, Height: 1080, ScalePercent: 150}
+		resized := capture.DesktopSize{Width: 2560, Height: 1440, ScalePercent: 200}
+		if err := b.TryStartRDPWithDesktop("h264", initial); err != nil {
+			t.Fatal(err)
+		}
+		dev.waitForRead(t)
+		if err := b.ResizeRDPDesktopWithOptions(resized); err != nil {
+			t.Fatal(err)
+		}
+		dev.waitForRead(t)
+		if headless {
+			if dev.downscaleOnly || dev.outputW != 0 || len(dev.requests) != 2 || dev.requests[0] != initial || dev.requests[1] != resized {
+				t.Fatalf("virtual desktop did not follow client: %+v", dev.requests)
+			}
+		} else if !dev.downscaleOnly || dev.outputW != resized.Width || len(dev.requests) != 0 {
+			t.Fatal("physical screen must scale capture only")
+		}
+		b.OnClientDisconnected()
+	}
+}

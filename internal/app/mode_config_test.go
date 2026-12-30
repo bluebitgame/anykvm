@@ -6,6 +6,7 @@ import (
 	"gopkg.in/yaml.v3"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -34,6 +35,30 @@ func TestVideoModeConfig(t *testing.T) {
 	cfg.Targets[0].Video.Mode = "1920x1080@60:invalid"
 	if err := validateConfig(cfg); err == nil {
 		t.Fatal("invalid mode accepted")
+	}
+}
+
+func TestAutoScreenConfig(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Targets[0].Video = VideoConfig{Source: "screen:auto", Mode: "auto"}
+	err := validateConfig(cfg)
+	if runtime.GOOS != "darwin" {
+		if err == nil || !strings.Contains(err.Error(), "requires macOS") {
+			t.Fatalf("unsupported automatic display accepted: %v", err)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Targets[0].HID.Device = ""
+	m := buildMachines(cfg)[0]
+	if m.AutoResolution || !capture.CanUseVirtualDesktop(m.Capture) || capture.IsVirtualDesktop(m.Capture) {
+		t.Fatal("automatic target must defer desktop sizing and selection until capture starts")
+	}
+	cfg.Targets[0].Video.Mode = "0.5"
+	if err := validateConfig(cfg); err == nil {
+		t.Fatal("accepted proportional scaling for automatic virtual fallback")
 	}
 }
 

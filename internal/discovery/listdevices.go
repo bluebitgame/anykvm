@@ -30,6 +30,9 @@ func ConfigDevices() map[string][]DeviceOption {
 
 func discoverDevices(includeIOS bool) map[string][]DeviceOption {
 	video := screenOptions(capture.ListScreens())
+	if runtime.GOOS == "darwin" {
+		video = appendOption(video, "screen:auto", "Auto (physical display first, virtual if none)")
+	}
 	if capture.VirtualDisplayAvailable() {
 		label := "Virtual display (CGVirtualDisplay)"
 		if runtime.GOOS == "windows" {

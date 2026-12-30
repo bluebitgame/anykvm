@@ -5,6 +5,15 @@ import (
 	"testing"
 )
 
+func TestNewTargetVideoSource(t *testing.T) {
+	for platform, want := range map[string]string{"darwin": "screen:auto", "windows": "screen", "linux": "screen"} {
+		page := SettingsPageForPlatform(platform)
+		if !strings.Contains(page, "Video: {Source: '"+want+"',") {
+			t.Fatalf("%s new target missing video source %q", platform, want)
+		}
+	}
+}
+
 func TestAutoShortcutMappingInPreferences(t *testing.T) {
 	for _, platform := range []string{"windows", "darwin", "linux"} {
 		page := SettingsPageForPlatform(platform)

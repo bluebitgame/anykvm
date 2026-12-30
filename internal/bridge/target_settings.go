@@ -81,7 +81,7 @@ func (b *Bridge) applyPendingMachines() {
 	}
 	virtualRemaining := false
 	for _, m := range next {
-		virtualRemaining = virtualRemaining || capture.IsVirtualDesktop(m.Capture)
+		virtualRemaining = virtualRemaining || capture.CanUseVirtualDesktop(m.Capture)
 	}
 	if !virtualRemaining {
 		b.releaseSharedDesktopLocked()
