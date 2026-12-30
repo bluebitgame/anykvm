@@ -7,7 +7,9 @@ import (
 	"errors"
 	"log"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"anykvm/internal/logging"
 )
@@ -33,43 +35,85 @@ func TestVirtualDisplayRestoreFailureLoggedWithoutInfo(t *testing.T) {
 }
 
 type fakeVirtualDesktop struct {
+	mu                           sync.Mutex
 	mode, idle                   DesktopSize
 	prepares, restores, releases int
+	abandons                     int
 	prepareError, restoreError   error
+	physicalPresent              bool
+	deferWhenNoPhysical          bool
 }
 
 func (f *fakeVirtualDesktop) current() (displayMode, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	return displayMode{width: f.mode.Width, height: f.mode.Height, pixelWidth: f.mode.Width, pixelHeight: f.mode.Height, refreshRate: float64(f.mode.RefreshRate)}, nil
 }
-func (f *fakeVirtualDesktop) set(size DesktopSize, _ int) error { f.mode = size; return nil }
+func (f *fakeVirtualDesktop) set(size DesktopSize, _ int) error {
+	f.mu.Lock()
+	f.mode = size
+	f.mu.Unlock()
+	return nil
+}
 func (f *fakeVirtualDesktop) prepare(size DesktopSize, hidpi int) error {
+	f.mu.Lock()
 	f.prepares++
 	f.idle = f.mode
-	if f.prepareError != nil {
-		return f.prepareError
+	err := f.prepareError
+	f.mu.Unlock()
+	if err != nil {
+		return err
 	}
 	return f.set(size, hidpi)
 }
 func (f *fakeVirtualDesktop) activate() error { return nil }
-func (f *fakeVirtualDesktop) restore() (bool, string, error) {
+func (f *fakeVirtualDesktop) restore() (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.restores++
 	if f.restoreError != nil {
-		return false, "", f.restoreError
+		return false, f.restoreError
 	}
-	f.mode = f.idle
-	return true, "", nil
+	if f.deferWhenNoPhysical && !f.physicalPresent {
+		return true, nil
+	}
+	return false, nil
 }
-func (f *fakeVirtualDesktop) release() { f.releases++ }
+func (f *fakeVirtualDesktop) hasPhysicalDisplay() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.physicalPresent
+}
+func (f *fakeVirtualDesktop) abandon() {
+	f.mu.Lock()
+	f.abandons++
+	f.mu.Unlock()
+}
+func (f *fakeVirtualDesktop) release() {
+	f.mu.Lock()
+	f.releases++
+	f.mu.Unlock()
+}
 
 func fakeSharedVirtualDisplay(t *testing.T) (*fakeVirtualDesktop, *int) {
 	t.Helper()
-	backend := &fakeVirtualDesktop{idle: DesktopSize{Width: 1280, Height: 800, RefreshRate: 60, ScalePercent: 100}}
+	backend := &fakeVirtualDesktop{
+		idle:                DesktopSize{Width: 1280, Height: 800, RefreshRate: 60, ScalePercent: 100},
+		physicalPresent:     true,
+		deferWhenNoPhysical: true,
+	}
 	creates := new(int)
 	virtualDisplayLifecycle.Lock()
 	oldSession, oldOwner, oldCreate := virtualDisplayLifecycle.session, virtualDisplayLifecycle.owner, virtualDisplayLifecycle.create
-	oldReuse := virtualDisplayLifecycle.reuse
+	oldMirror := virtualDisplayLifecycle.mirror
+	oldRestoreFailed, oldAwaiting := virtualDisplayLifecycle.restoreFailed, virtualDisplayLifecycle.awaitingPhysical
+	oldWatchHook := virtualDisplayLifecycle.watchHook
+	stopPhysicalDisplayWatcherLocked()
 	virtualDisplayLifecycle.session, virtualDisplayLifecycle.owner = nil, nil
-	virtualDisplayLifecycle.reuse = true // Existing lease tests opt in to retention.
+	virtualDisplayLifecycle.mirror = false
+	virtualDisplayLifecycle.restoreFailed = false
+	virtualDisplayLifecycle.awaitingPhysical = false
+	virtualDisplayLifecycle.watchHook = func(bool) {}
 	virtualDisplayLifecycle.create = func(size DesktopSize, hidpi int) (*virtualDisplaySession, error) {
 		*creates++
 		backend.set(size, hidpi)
@@ -78,16 +122,18 @@ func fakeSharedVirtualDisplay(t *testing.T) (*fakeVirtualDesktop, *int) {
 	virtualDisplayLifecycle.Unlock()
 	t.Cleanup(func() {
 		virtualDisplayLifecycle.Lock()
+		stopPhysicalDisplayWatcherLocked()
 		virtualDisplayLifecycle.session, virtualDisplayLifecycle.owner, virtualDisplayLifecycle.create = oldSession, oldOwner, oldCreate
-		virtualDisplayLifecycle.reuse = oldReuse
+		virtualDisplayLifecycle.mirror = oldMirror
+		virtualDisplayLifecycle.restoreFailed, virtualDisplayLifecycle.awaitingPhysical = oldRestoreFailed, oldAwaiting
+		virtualDisplayLifecycle.watchHook = oldWatchHook
 		virtualDisplayLifecycle.Unlock()
 	})
 	return backend, creates
 }
 
-func TestVirtualDisplayDisconnectReleasesWithoutReuse(t *testing.T) {
+func TestVirtualDisplayDisconnectReleasesWithPhysicalDisplay(t *testing.T) {
 	backend, creates := fakeSharedVirtualDisplay(t)
-	SetVirtualDisplayReuse(false)
 	d := NewDevice("screen:virtual").(*screenDevice)
 	for i := 1; i <= 2; i++ {
 		if d.DesktopDisplayID() == 0 {
@@ -102,29 +148,8 @@ func TestVirtualDisplayDisconnectReleasesWithoutReuse(t *testing.T) {
 	}
 }
 
-func TestVirtualDisplayReuseChangeDuringAndAfterSession(t *testing.T) {
+func TestVirtualDisplayRestoreFailurePreventsDisposal(t *testing.T) {
 	backend, _ := fakeSharedVirtualDisplay(t)
-	d := NewDevice("screen:virtual").(*screenDevice)
-	if d.DesktopDisplayID() == 0 {
-		t.Fatal("display acquisition failed")
-	}
-	SetVirtualDisplayReuse(false)
-	if backend.releases != 0 || virtualDisplayLifecycle.owner != d {
-		t.Fatal("changing policy disposed the active desktop")
-	}
-	SetVirtualDisplayReuse(true)
-	if err := d.RestoreDesktopSize(); err != nil || backend.releases != 0 {
-		t.Fatalf("enabled reuse did not retain the idle desktop: %v", err)
-	}
-	SetVirtualDisplayReuse(false)
-	if backend.releases != 1 || virtualDisplayLifecycle.session != nil {
-		t.Fatal("disabling reuse did not immediately dispose the idle desktop")
-	}
-}
-
-func TestVirtualDisplayRestoreFailurePreventsDisposalWithoutReuse(t *testing.T) {
-	backend, _ := fakeSharedVirtualDisplay(t)
-	SetVirtualDisplayReuse(false)
 	d := NewDevice("screen:virtual").(*screenDevice)
 	if d.DesktopDisplayID() == 0 {
 		t.Fatal("display acquisition failed")
@@ -139,11 +164,11 @@ func TestVirtualDisplayRestoreFailurePreventsDisposalWithoutReuse(t *testing.T) 
 	}
 }
 
-func TestVirtualDisplaySharedAcrossTargetsAndReconnect(t *testing.T) {
+func TestVirtualDisplaySharedAcrossTargetsAndReconnectWhenHeadless(t *testing.T) {
 	backend, creates := fakeSharedVirtualDisplay(t)
+	backend.physicalPresent = false
 	a := NewDevice("screen:virtual").(*screenDevice)
 	b := NewDevice("screen:virtual").(*screenDevice)
-	idle := backend.idle
 	for i, d := range []*screenDevice{a, b, a, b} {
 		request := DesktopSize{Width: 1920 + i*100, Height: 1080, RefreshRate: 60, ScalePercent: 100}
 		actual, err := d.SetDesktopSize(request)
@@ -161,20 +186,17 @@ func TestVirtualDisplaySharedAcrossTargetsAndReconnect(t *testing.T) {
 		if err := d.ReleaseDesktop(); err != nil {
 			t.Fatal(err)
 		}
-		if d.virtualDisplay != nil || virtualDisplayLifecycle.owner != nil || virtualDisplayLifecycle.session == nil || backend.releases != 0 {
-			t.Fatal("target detach disposed the reusable desktop or kept its lease")
-		}
-		if backend.mode != idle {
-			t.Fatalf("ARD idle mode not restored: %+v", backend.mode)
+		if d.virtualDisplay != nil || virtualDisplayLifecycle.owner != nil || virtualDisplayLifecycle.session == nil || backend.releases != 0 || !virtualDisplayLifecycle.awaitingPhysical {
+			t.Fatal("headless detach did not retain reusable desktop")
 		}
 	}
-	if *creates != 1 || backend.prepares != 3 {
+	if *creates != 1 || backend.prepares != 0 {
 		t.Fatalf("creates=%d prepares=%d", *creates, backend.prepares)
 	}
 	if err := ReleaseSharedVirtualDisplay(); err != nil {
 		t.Fatal(err)
 	}
-	if backend.releases != 1 || virtualDisplayLifecycle.session != nil {
+	if backend.releases != 1 || backend.abandons != 1 || virtualDisplayLifecycle.session != nil {
 		t.Fatal("final disposal did not release shared resources")
 	}
 	if err := ReleaseSharedVirtualDisplay(); err != nil || backend.releases != 1 {
@@ -184,6 +206,7 @@ func TestVirtualDisplaySharedAcrossTargetsAndReconnect(t *testing.T) {
 
 func TestVirtualDisplaySharedLeaseRejectsConcurrentTarget(t *testing.T) {
 	backend, creates := fakeSharedVirtualDisplay(t)
+	backend.physicalPresent = false
 	a := NewDevice("screen:virtual").(*screenDevice)
 	b := NewDevice("screen:virtual").(*screenDevice)
 	if a.DesktopDisplayID() != 123456 {
@@ -205,13 +228,11 @@ func TestVirtualDisplaySharedLeaseRejectsConcurrentTarget(t *testing.T) {
 	if err := a.ReleaseDesktop(); err != nil {
 		t.Fatal(err)
 	}
-	// Changes made by ARD between sessions become the next idle baseline.
-	backend.mode = DesktopSize{Width: 1600, Height: 900, RefreshRate: 60, ScalePercent: 100}
 	if b.DesktopDisplayID() != 123456 || *creates != 1 {
-		t.Fatal("next target did not reuse released lease")
+		t.Fatal("next target did not reuse retained headless lease")
 	}
-	if err := b.ReleaseDesktop(); err != nil || backend.mode.Width != 1600 {
-		t.Fatalf("new idle baseline lost: %+v %v", backend.mode, err)
+	if err := b.ReleaseDesktop(); err != nil {
+		t.Fatal(err)
 	}
 	if err := ReleaseSharedVirtualDisplay(); err != nil {
 		t.Fatal(err)
@@ -244,13 +265,14 @@ func TestVirtualDisplayRestoreFailureKeepsSharedOwner(t *testing.T) {
 	if err := d.ReleaseDesktop(); err != nil {
 		t.Fatalf("restore retry failed: %v", err)
 	}
-	if err := ReleaseSharedVirtualDisplay(); err != nil || backend.releases != 1 {
-		t.Fatalf("final disposal failed: %v", err)
+	if backend.releases != 1 || virtualDisplayLifecycle.session != nil {
+		t.Fatalf("restore retry did not release resources: releases=%d", backend.releases)
 	}
 }
 
 func TestVirtualDisplayReuseFailureRestoresSharedDesktop(t *testing.T) {
 	backend, creates := fakeSharedVirtualDisplay(t)
+	backend.physicalPresent = false
 	d := NewDevice("screen:virtual").(*screenDevice)
 	if d.DesktopDisplayID() == 0 {
 		t.Fatal("acquire failed")
@@ -258,10 +280,12 @@ func TestVirtualDisplayReuseFailureRestoresSharedDesktop(t *testing.T) {
 	if err := d.ReleaseDesktop(); err != nil {
 		t.Fatal(err)
 	}
+	// Physical display returns before reconnect; prepare fails and rollback also fails.
+	backend.physicalPresent = true
 	backend.prepareError = errors.New("configuration rejected")
 	backend.restoreError = errors.New("rollback rejected")
-	if _, err := d.SetDesktopSize(d.virtualDefaultSize()); !errors.Is(err, backend.prepareError) {
-		t.Fatalf("reuse error lost: %v", err)
+	if _, err := d.SetDesktopSize(d.virtualDefaultSize()); !errors.Is(err, backend.restoreError) {
+		t.Fatalf("restore error lost: %v", err)
 	}
 	if d.virtualDisplay == nil || virtualDisplayLifecycle.owner != d {
 		t.Fatal("failed rollback lost cleanup lease")
@@ -270,14 +294,152 @@ func TestVirtualDisplayReuseFailureRestoresSharedDesktop(t *testing.T) {
 	if err := d.ReleaseDesktop(); err != nil {
 		t.Fatal(err)
 	}
-	if d.DesktopDisplayID() != 123456 || *creates != 1 {
-		t.Fatal("retry created another display")
+	if backend.releases != 1 || *creates != 1 {
+		t.Fatalf("cleanup after physical return did not release: releases=%d creates=%d", backend.releases, *creates)
 	}
-	if err := d.ReleaseDesktop(); err != nil {
+}
+
+func TestVirtualDisplayMirrorChangeAppliesToNextSession(t *testing.T) {
+	_, _ = fakeSharedVirtualDisplay(t)
+	d := NewDevice("screen:virtual").(*screenDevice)
+	if d.DesktopDisplayID() == 0 {
+		t.Fatal("display acquisition failed")
+	}
+	if d.virtualDisplay.mirror {
+		t.Fatal("mirror mode defaulted to enabled")
+	}
+	SetVirtualDisplayMirror(true)
+	if d.virtualDisplay.mirror {
+		t.Fatal("changing mirror policy altered active session")
+	}
+	if err := d.RestoreDesktopSize(); err != nil {
 		t.Fatal(err)
 	}
-	if err := ReleaseSharedVirtualDisplay(); err != nil {
+	if d.DesktopDisplayID() == 0 {
+		t.Fatal("reconnect acquisition failed")
+	}
+	if !d.virtualDisplay.mirror {
+		t.Fatal("new session did not adopt mirror mode")
+	}
+	SetVirtualDisplayMirror(false)
+	if !d.virtualDisplay.mirror {
+		t.Fatal("disabling mirror policy altered active session")
+	}
+	if err := d.RestoreDesktopSize(); err != nil {
 		t.Fatal(err)
+	}
+	if d.DesktopDisplayID() == 0 || d.virtualDisplay.mirror {
+		t.Fatal("next session did not return to exclusive mode")
+	}
+	if err := d.RestoreDesktopSize(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestVirtualDisplayDeferredRestoreUntilPhysicalReturns(t *testing.T) {
+	backend, creates := fakeSharedVirtualDisplay(t)
+	var watchMu sync.Mutex
+	watching := false
+	virtualDisplayLifecycle.Lock()
+	virtualDisplayLifecycle.watchHook = func(active bool) {
+		watchMu.Lock()
+		watching = active
+		watchMu.Unlock()
+	}
+	virtualDisplayLifecycle.Unlock()
+
+	d := NewDevice("screen:virtual").(*screenDevice)
+	if d.DesktopDisplayID() == 0 {
+		t.Fatal("display acquisition failed")
+	}
+	backend.mu.Lock()
+	backend.deferWhenNoPhysical = true
+	backend.physicalPresent = false
+	backend.mu.Unlock()
+
+	// Disconnect with no physical displays defers restoration and keeps the virtual display alive.
+	if err := d.RestoreDesktopSize(); err != nil {
+		t.Fatalf("deferred disconnect failed: %v", err)
+	}
+	if backend.releases != 0 || virtualDisplayLifecycle.session == nil || virtualDisplayLifecycle.owner != nil || !virtualDisplayLifecycle.awaitingPhysical {
+		t.Fatalf("expected deferred idle session: releases=%d owner=%v awaiting=%t", backend.releases, virtualDisplayLifecycle.owner, virtualDisplayLifecycle.awaitingPhysical)
+	}
+	watchMu.Lock()
+	if !watching {
+		watchMu.Unlock()
+		t.Fatal("physical display watcher was not armed")
+	}
+	watchMu.Unlock()
+
+	// A new connection while physical displays remain absent reuses the virtual display without overwriting the saved snapshot.
+	other := NewDevice("screen:virtual").(*screenDevice)
+	if other.DesktopDisplayID() != 123456 || *creates != 1 || backend.prepares != 0 {
+		t.Fatalf("reconnect did not preserve deferred snapshot: id=%d creates=%d prepares=%d", other.DesktopDisplayID(), *creates, backend.prepares)
+	}
+	if err := other.RestoreDesktopSize(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Physical display returns and triggers the CoreGraphics reconfiguration callback.
+	backend.mu.Lock()
+	backend.physicalPresent = true
+	backend.mu.Unlock()
+	goVirtualDisplayReconfigured()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		backend.mu.Lock()
+		released := backend.releases
+		backend.mu.Unlock()
+		if released == 1 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	backend.mu.Lock()
+	released := backend.releases
+	backend.mu.Unlock()
+	virtualDisplayLifecycle.Lock()
+	stillAwaiting := virtualDisplayLifecycle.awaitingPhysical
+	session := virtualDisplayLifecycle.session
+	virtualDisplayLifecycle.Unlock()
+	if released != 1 || stillAwaiting || session != nil {
+		t.Fatalf("deferred restore did not release after physical display returned: releases=%d awaiting=%t session=%v", released, stillAwaiting, session)
+	}
+}
+
+func TestVirtualDisplayRestoreFailureRecoveredByNextTarget(t *testing.T) {
+	backend, creates := fakeSharedVirtualDisplay(t)
+	a := NewDevice("screen:virtual").(*screenDevice)
+	b := NewDevice("screen:virtual").(*screenDevice)
+	if a.DesktopDisplayID() == 0 {
+		t.Fatal("acquire failed")
+	}
+	backend.restoreError = errors.New("transient restore failure")
+	if err := a.ReleaseDesktop(); err == nil {
+		t.Fatal("expected restore failure")
+	}
+	// While restore still fails, another target cannot steal the lease.
+	if b.DesktopDisplayID() != 0 {
+		t.Fatal("target acquired lease while restore still failed")
+	}
+	if err := b.ReleaseDesktop(); err != nil {
+		t.Fatal(err)
+	}
+	// Once the transient restore failure clears, another target recovers the lease instead of deadlocking.
+	backend.restoreError = nil
+	if b.DesktopDisplayID() != 123456 || *creates != 1 {
+		t.Fatalf("next target failed to recover stale lease: id=%d creates=%d err=%v", b.DesktopDisplayID(), *creates, b.virtualCreateError)
+	}
+	// Late cleanup of the old target must not disturb the new active owner.
+	if err := a.ReleaseDesktop(); err != nil || virtualDisplayLifecycle.owner != b {
+		t.Fatalf("stale target cleanup touched new owner: err=%v owner=%v", err, virtualDisplayLifecycle.owner)
+	}
+	if err := b.ReleaseDesktop(); err != nil {
+		t.Fatal(err)
+	}
+	if err := ReleaseSharedVirtualDisplay(); err != nil || backend.releases != 1 {
+		t.Fatalf("final disposal failed: err=%v releases=%d", err, backend.releases)
 	}
 }
 

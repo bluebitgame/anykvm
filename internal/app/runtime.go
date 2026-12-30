@@ -38,7 +38,7 @@ func runConfiguredApplication(opts *serverOptions, configPath string, cfg Config
 	configureLocalEncoding(cfg)
 	rdp.SetDebugTrustCopy(cfg.DebugTrustCopy)
 	log.Printf("AnyKVM: debug_trust_copy=%t reduce_visual_effects=%t trusted_copy=%t", cfg.DebugTrustCopy, cfg.ReduceVisualEffects, cfg.DebugTrustCopy && cfg.ReduceVisualEffects)
-	capture.SetVirtualDisplayReuse(cfg.ReuseVirtualDisplay)
+	capture.SetVirtualDisplayMirror(cfg.MirrorVirtualDisplay)
 	capture.SetReduceTransparency(cfg.ReduceVisualEffects)
 	capture.SetWindowsDesktopEffects(cfg.DisableClearType, cfg.ReduceVisualEffects)
 	defer capture.SetReduceTransparency(false)
@@ -258,9 +258,9 @@ func runConfiguredApplication(opts *serverOptions, configPath string, cfg Config
 					bridgeSession.SetDefaultTargets(next.VNC.DefaultTarget, next.RDP.DefaultTarget)
 					result.Applied = append(result.Applied, "Default targets (new connections)")
 				}
-				if previous.ReuseVirtualDisplay != next.ReuseVirtualDisplay {
-					capture.SetVirtualDisplayReuse(next.ReuseVirtualDisplay)
-					result.Applied = append(result.Applied, "Virtual display reuse")
+				if previous.MirrorVirtualDisplay != next.MirrorVirtualDisplay {
+					capture.SetVirtualDisplayMirror(next.MirrorVirtualDisplay)
+					result.Applied = append(result.Applied, "Virtual display mirror mode (new connections)")
 				}
 				if previous.DisableClearType != next.DisableClearType || previous.ReduceVisualEffects != next.ReduceVisualEffects {
 					capture.SetWindowsDesktopEffects(next.DisableClearType, next.ReduceVisualEffects)

@@ -19,3 +19,7 @@ void bk_screen_cancel_preparation(void *preparation);
 // consumed by open, after takeover has finished, or released on startup failure.
 void *bk_screen_begin_enumeration(void);
 void bk_screen_cancel_enumeration(void *enumeration);
+
+void *bk_screen_cancel_new(void);
+void bk_screen_cancel_trigger(void *cancel);
+void bk_screen_cancel_free(void *cancel);

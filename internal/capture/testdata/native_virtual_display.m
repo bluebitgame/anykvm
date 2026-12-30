@@ -67,6 +67,7 @@ static FixtureMode overwritten_mode;
 // Display topology is tested separately with all CoreGraphics calls mocked.
 int bk_virtual_desktop_available(void) { return 1; }
 int bk_mainloop_active(void) { return 1; }
+void bk_virtual_desktop_mark_retiring(uint32_t display) { (void)display; }
 int bk_virtual_desktop_enable_display(uint32_t display) {
     assert(display == fixture_id); enables++; disabled_output = 0; return kCGErrorSuccess;
 }

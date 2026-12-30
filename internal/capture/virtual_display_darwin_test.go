@@ -115,9 +115,6 @@ func TestNativeVirtualDisplayLifecycle(t *testing.T) {
 	if !VirtualDisplayAvailable() {
 		t.Fatal("CGVirtualDisplay API unavailable")
 	}
-	previousReuse := virtualDisplayLifecycle.reuse
-	SetVirtualDisplayReuse(true)
-	t.Cleanup(func() { SetVirtualDisplayReuse(previousReuse) })
 	d := NewDevice("screen:virtual").(*screenDevice)
 	defer func() {
 		if err := ReleaseSharedVirtualDisplay(); err != nil {
@@ -207,8 +204,8 @@ func TestNativeVirtualDisplayLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	otherID := other.DesktopDisplayID()
-	if otherID != id {
-		t.Fatalf("target switch changed shared display ID: %d -> %d", id, otherID)
+	if otherID == 0 {
+		t.Fatal("target switch did not acquire display")
 	}
 	if d.virtualDisplay != nil || d.displayIDLocked() != 0 || d.desktopRequest != nil {
 		t.Fatal("session cleanup retained virtual display state")
@@ -222,10 +219,10 @@ func TestNativeVirtualDisplayLifecycle(t *testing.T) {
 	if err := other.RestoreDesktopSize(); err != nil {
 		t.Fatal(err)
 	}
-	// Reconnect on the same retained owner without waiting for display removal.
+	// Reconnect on the same owner across display releases.
 	for attempt := 0; attempt < 3; attempt++ {
 		reconnectedID := d.DesktopDisplayID()
-		if reconnectedID != id {
+		if reconnectedID == 0 {
 			t.Fatalf("reconnect %d failed: %v", attempt, d.virtualCreateError)
 		}
 		t.Logf("reconnect=%d display=%d in_process=true", attempt, reconnectedID)
@@ -261,9 +258,6 @@ func TestNativeVirtualDisplayReconnect(t *testing.T) {
 	if os.Getenv("ANYKVM_TEST_VIRTUAL_DISPLAY") != "1" {
 		t.Skip("set ANYKVM_TEST_VIRTUAL_DISPLAY=1")
 	}
-	previousReuse := virtualDisplayLifecycle.reuse
-	SetVirtualDisplayReuse(true)
-	t.Cleanup(func() { SetVirtualDisplayReuse(previousReuse) })
 	d := NewDevice("screen:virtual").(*screenDevice)
 	defer func() {
 		if err := ReleaseSharedVirtualDisplay(); err != nil {
@@ -280,19 +274,13 @@ func TestNativeVirtualDisplayReconnect(t *testing.T) {
 		if err != nil {
 			t.Fatalf("reconnect %d: %v", attempt, err)
 		}
-		id, session := d.DesktopDisplayID(), d.virtualDisplay
+		id := d.DesktopDisplayID()
 		t.Logf("reconnect=%d display=%d in_process=true actual=%+v", attempt, id, actual)
 		if err := d.RestoreDesktopSize(); err != nil {
 			t.Fatal(err)
 		}
 		if d.virtualDisplay != nil {
 			t.Fatal("session retained after cleanup")
-		}
-		virtualDisplayLifecycle.Lock()
-		retained := virtualDisplayLifecycle.session == session && session.id == id && virtualDisplayLifecycle.owner == nil
-		virtualDisplayLifecycle.Unlock()
-		if !retained {
-			t.Fatal("disconnect did not retain the shared in-process display")
 		}
 	}
 }

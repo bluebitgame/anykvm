@@ -2,5 +2,5 @@
 
 package capture
 
-// SetVirtualDisplayReuse controls macOS display retention only.
-func SetVirtualDisplayReuse(bool) {}
+// SetVirtualDisplayMirror controls macOS virtual display mirroring only.
+func SetVirtualDisplayMirror(bool) {}

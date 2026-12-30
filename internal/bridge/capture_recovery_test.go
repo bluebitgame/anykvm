@@ -258,6 +258,43 @@ func TestCaptureStopDuringRecoveryOpen(t *testing.T) {
 	}
 }
 
+type cancellableRecoveringCapture struct {
+	recoveringCapture
+}
+
+func (d *cancellableRecoveringCapture) CancelOpen() {
+	select {
+	case <-d.openRelease:
+	default:
+		close(d.openRelease)
+	}
+}
+
+func TestCaptureDisconnectCancelsBlockedRecoveryOpen(t *testing.T) {
+	dev := &cancellableRecoveringCapture{
+		recoveringCapture: recoveringCapture{
+			openStarted: make(chan struct{}),
+			openRelease: make(chan struct{}),
+		},
+	}
+	b := NewBridge([]*MachineSession{{Capture: dev, CapW: 800, CapH: 600}}, "alt", 30, 0, 0)
+	if err := b.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer b.Stop()
+	b.StartRDPWithCodec("planar")
+	select {
+	case <-dev.openStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("recovery reopen did not start")
+	}
+	start := time.Now()
+	b.OnClientDisconnected()
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("disconnect blocked on recovery open for %s", elapsed)
+	}
+}
+
 func TestCaptureRecoveryIdleChecks(t *testing.T) {
 	now := time.Now()
 	m := captureIdleMonitor{lastFrame: now}

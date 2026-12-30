@@ -102,17 +102,20 @@ Supported dimensions are 2..8192 pixels and refresh rates up to 240 Hz, subject
 to OS support. macOS selects 1x or 2x density from client DPI; 2x requires even
 pixel dimensions. Requests below 1080 rows use 1x. Output uses backing pixels.
 
-Physical screens go dark during the remote session. Disconnect and target
-switch restore their saved layout, then release the virtual display by default.
-On macOS, enable **Preferences → Reuse virtual display** or top-level
-`reuse_virtual_display: true` to retain it for reconnect or another screen-sharing
-viewer. The default is `false`. Save and apply without restarting; disabling the
-setting releases an idle virtual display immediately, or releases it when the
-active session ends. Retained displays are released on program exit or when the
-last virtual target is removed. Only one target can use the display at a time.
-If a laptop lid is closed, restoring the built-in display may wait until
-the lid opens. Check restoration errors in the log if physical outputs do not
-return. Forced termination may rely on OS display recovery.
+Physical screens go dark during the remote session by default. Enable
+**Preferences → Mirror virtual display** or top-level
+`mirror_virtual_display: true` to keep physical screens on and mirror the
+primary virtual display onto them instead (applies to new connections after
+saving and applying). Disconnect and target switch restore available physical
+displays and release the virtual display automatically. When no physical
+display is available (headless hosts, unplugged monitors, or a closed laptop
+lid with no external display), AnyKVM retains the virtual display across
+disconnect for reconnect and automatically restores and releases it once a
+physical display connects. Retained displays are also released on program exit
+or when the last virtual target is removed. Only one target can use the display
+at a time. If a laptop lid is closed, restoring the built-in display may wait
+until the lid opens. Check restoration errors in the log if physical outputs do
+not return. Forced termination may rely on OS display recovery.
 
 ## Windows screens and audio
 

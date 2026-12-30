@@ -10,7 +10,7 @@ package capture
 #include "../videoenc/session_darwin.h"
 #include "../h26x/nal.h"
 void bk_screen_list_displays(char *out, int outlen);
-void *bk_screen_open(int index, unsigned int display_id, int width, int height, int fps, int codec, int bitrate, int hide, int preserve_aspect, int disable_low_latency, int h264_profile, int encoder_buffer_frames, int rdp_full_range, int capture_audio, int downscale_only, int native_pixels, int gpu_surface, int max_w, int max_h, bk_vt_creation_info *creation, bk_screen_startup_info *startup, void *preparation, void *enumeration, char *error, int error_size);
+void *bk_screen_open_cancellable(int index, unsigned int display_id, int width, int height, int fps, int codec, int bitrate, int hide, int preserve_aspect, int disable_low_latency, int h264_profile, int encoder_buffer_frames, int rdp_full_range, int capture_audio, int downscale_only, int native_pixels, int gpu_surface, int max_w, int max_h, bk_vt_creation_info *creation, bk_screen_startup_info *startup, void *preparation, void *enumeration, void *cancel, char *error, int error_size);
 int bk_screen_audio_read(void *screen, void *out, int capacity, uint64_t *epoch, uint64_t *age, int64_t *pts, char *error, int error_size);
 int bk_screen_take_geometry_info(void *screen, void **lease, void **data, void **pixel, int *size, int *w, int *h, int *sw, int *sh, int *content_rect, long long *age_ns, long long *pts_us, const bk_h26x_nal **nals, size_t *nal_count, char *error, int error_size);
 void bk_screen_release(void *lease);
@@ -47,6 +47,9 @@ import (
 // cross into Go when H.264/HEVC output is requested.
 type screenDevice struct {
 	mu                      sync.Mutex // protects the native handle against Capture/Close races
+	cancelMu                sync.Mutex // allows CancelOpen to interrupt an in-flight Open without waiting on mu
+	openCancel              unsafe.Pointer
+	openCancelled           bool
 	index                   int
 	session                 unsafe.Pointer
 	audioGeneration         uint64
@@ -301,6 +304,22 @@ func (d *screenDevice) OpenWithFormat(w, h, fps int) error {
 	return d.OpenWithDesktopSize(nil, w, h, fps)
 }
 
+func (d *screenDevice) CancelOpen() {
+	d.cancelMu.Lock()
+	d.openCancelled = true
+	if d.openCancel != nil {
+		C.bk_screen_cancel_trigger(d.openCancel)
+	}
+	d.cancelMu.Unlock()
+}
+
+func (d *screenDevice) openWasCancelled() bool {
+	d.cancelMu.Lock()
+	cancelled := d.openCancelled
+	d.cancelMu.Unlock()
+	return cancelled
+}
+
 func (d *screenDevice) OpenWithDesktopSize(requested *DesktopSize, w, h, fps int) error {
 	started := time.Now()
 	d.mu.Lock()
@@ -308,6 +327,17 @@ func (d *screenDevice) OpenWithDesktopSize(requested *DesktopSize, w, h, fps int
 	if d.session != nil {
 		return fmt.Errorf("ScreenCaptureKit: device already open")
 	}
+	openCancel := C.bk_screen_cancel_new()
+	d.cancelMu.Lock()
+	d.openCancel = openCancel
+	d.openCancelled = false
+	d.cancelMu.Unlock()
+	defer func() {
+		d.cancelMu.Lock()
+		d.openCancel = nil
+		d.cancelMu.Unlock()
+		C.bk_screen_cancel_free(openCancel)
+	}()
 	if requested != nil {
 		if !d.virtual {
 			return fmt.Errorf("physical screen mode changes are disabled; use screen:virtual")
@@ -416,6 +446,7 @@ func (d *screenDevice) OpenWithDesktopSize(requested *DesktopSize, w, h, fps int
 	}
 	var preparation unsafe.Pointer
 	defer func() { C.bk_screen_cancel_preparation(preparation) }()
+	hadVirtualDisplay := d.virtualDisplay != nil
 	if d.virtual {
 		if d.virtualDisplay == nil && d.virtualCreateError != nil {
 			return d.virtualCreateError
@@ -468,7 +499,7 @@ func (d *screenDevice) OpenWithDesktopSize(requested *DesktopSize, w, h, fps int
 			nativePixels = 1
 		}
 		var startup C.bk_screen_startup_info
-		session := C.bk_screen_open(C.int(d.index), C.uint(d.displayIDLocked()), C.int(w), C.int(h), C.int(fps), C.int(codec), C.int(bitrate), C.int(hide), C.int(preserveAspect), disableLowLatency, profileIndex, C.int(encoderFrames), full, audio, downscaleOnly, nativePixels, gpuSurface, C.int(d.outputMaxW), C.int(d.outputMaxH), &creation, &startup, preparation, enumeration, &message[0], C.int(len(message)))
+		session := C.bk_screen_open_cancellable(C.int(d.index), C.uint(d.displayIDLocked()), C.int(w), C.int(h), C.int(fps), C.int(codec), C.int(bitrate), C.int(hide), C.int(preserveAspect), disableLowLatency, profileIndex, C.int(encoderFrames), full, audio, downscaleOnly, nativePixels, gpuSurface, C.int(d.outputMaxW), C.int(d.outputMaxH), &creation, &startup, preparation, enumeration, openCancel, &message[0], C.int(len(message)))
 		preparation, enumeration = nil, nil // Consumed, including on failure.
 		logging.Infof("capture: ScreenCaptureKit %s enumerate_ms=%.1f prepare_ms=%.1f stream_start_ms=%.1f", d.screenSelector(), float64(startup.enumeration_ms), float64(startup.prepare_ms), float64(startup.stream_ms))
 		if detail := C.GoString(&creation.diagnostics[0]); detail != "" {
@@ -477,7 +508,7 @@ func (d *screenDevice) OpenWithDesktopSize(requested *DesktopSize, w, h, fps int
 		return session
 	}
 	d.session = open(fullRange)
-	if d.session == nil && fullRange != 0 {
+	if d.session == nil && fullRange != 0 && !d.openWasCancelled() {
 		logging.Infof("capture: RDP full-range startup failed: %s; falling back to existing video-range path", C.GoString(&message[0]))
 		d.session = open(0)
 		// Permission/display failures can affect both formats. Cache a format
@@ -485,8 +516,10 @@ func (d *screenDevice) OpenWithDesktopSize(requested *DesktopSize, w, h, fps int
 		d.fullRangeDisabled = d.session != nil
 	}
 	if d.session == nil {
-		if err := d.restoreVirtualDesktopLocked(); err != nil {
-			logging.Infof("capture: restore after startup failure: %v", err)
+		if !hadVirtualDisplay {
+			if _, err := d.restoreVirtualDesktopLocked(); err != nil {
+				logging.Infof("capture: restore after startup failure: %v", err)
+			}
 		}
 		return fmt.Errorf("ScreenCaptureKit: %s", C.GoString(&message[0]))
 	}

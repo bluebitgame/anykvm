@@ -64,7 +64,7 @@ func (d *screenDevice) RestoreDesktopSize() error {
 		if d.session != nil {
 			// Direct cleanup also restores physical outputs before the slower
 			// SCStream/encoder teardown. closeVirtualDisplayLocked retries on failure.
-			_ = d.restoreVirtualDesktopLocked()
+			_, _ = d.restoreVirtualDesktopLocked()
 		}
 		d.closeScreenLocked()
 		return d.closeVirtualDisplayLocked()

@@ -148,8 +148,9 @@ type Bridge struct {
 	running     bool
 	capturing   bool
 	audioOn     bool
-	consumers   int
-	run         *captureRun
+	consumers           int
+	releaseDisplayAwake func()
+	run                 *captureRun
 
 	// Global single-client arbitration + lazy-decode state.
 	sessionMu   sync.Mutex
@@ -263,6 +264,12 @@ func (b *Bridge) setConsumersLocked(n int) {
 	}
 	previous := b.consumers
 	b.consumers = n
+	if previous == 0 && n > 0 && b.releaseDisplayAwake == nil {
+		b.releaseDisplayAwake = capture.KeepDisplayAwake()
+	} else if previous > 0 && n == 0 && b.releaseDisplayAwake != nil {
+		b.releaseDisplayAwake()
+		b.releaseDisplayAwake = nil
+	}
 	if previous != n {
 		logging.Basicf("bridge: capture consumers=%d previous=%d", n, previous)
 	}
@@ -1854,6 +1861,9 @@ func (b *Bridge) stopCaptureWithDesktopRestoreLocked(restoreDesktop bool) {
 
 	if m != nil {
 		if m.Capture != nil {
+			if canceller, ok := m.Capture.(interface{ CancelOpen() }); ok {
+				canceller.CancelOpen()
+			}
 			logging.Infof("bridge: closing capture device for %q", m.Name)
 			run.reopenMu.Lock()
 			if desktop, ok := m.Capture.(capture.DesktopTopologyRestorer); restoreDesktop && ok {

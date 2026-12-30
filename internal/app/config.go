@@ -45,7 +45,7 @@ type Config struct {
 	DisableClearType                bool   `yaml:"disable_cleartype"`                   // Windows: use standard smoothing during screen capture; new connections.
 	ReduceVisualEffects             bool   `yaml:"reduce_visual_effects"`               // macOS: reduce transparency; Windows: reduce transparency, animations and shadows.
 	DebugTrustCopy                  bool   `yaml:"debug_trust_copy,omitempty" json:"-"` // Debug only: bypass complete Copy tile checks with reduced visual effects; default false.
-	ReuseVirtualDisplay             bool   `yaml:"reuse_virtual_display"`               // macOS: retain virtual displays after disconnect; default false.
+	MirrorVirtualDisplay            bool   `yaml:"mirror_virtual_display"`              // macOS: mirror virtual display onto physical displays instead of disabling them; default false.
 	LowLatencyEncoding              bool   `yaml:"low_latency_encoding"`                // Encoder latency tuning on all platforms; default true.
 	YUV444                          bool   `yaml:"yuv444"`                              // Prefer 4:4:4 where protocol, client and encoder support it; default false.
 	CPUGPUPreprocessing             bool   `yaml:"cpu_gpu_preprocessing"`               // Opt in to GPU tile preprocessing for CPU image encoders.
@@ -229,6 +229,8 @@ type TargetConfig struct {
 
 func (cfg *TargetConfig) UnmarshalYAML(node *yaml.Node) error {
 	type plain TargetConfig
+	cfg.Video.Source = "screen"
+	cfg.Video.CursorRendering = "client"
 	cfg.HID.WheelScale = 1
 	cfg.HID.Device = "auto"
 	cfg.Audio.Source = "auto"
@@ -263,6 +265,7 @@ func (cfg *VideoConfig) UnmarshalYAML(node *yaml.Node) error {
 		}
 	}
 	type plain VideoConfig
+	cfg.Source = "screen"
 	cfg.CursorRendering = "client"
 	return node.Decode((*plain)(cfg))
 }
@@ -335,7 +338,7 @@ func DefaultConfig() Config {
 		},
 		Targets: []TargetConfig{{
 			Name:  "Default",
-			Video: VideoConfig{CursorRendering: "client"},
+			Video: VideoConfig{Source: "screen", CursorRendering: "client"},
 			HID:   HIDConfig{Device: "auto", MouseMode: "absolute", WheelScale: 1},
 			Audio: AudioConfig{Source: "auto"},
 		}},

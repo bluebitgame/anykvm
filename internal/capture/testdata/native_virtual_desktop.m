@@ -12,18 +12,19 @@ typedef struct { unsigned token; int width, height; } FixtureMode;
 typedef struct {
     CGDirectDisplayID id, mirror;
     CFUUIDRef uuid;
+    uint32_t vendor;
     int connected, enabled;
     CGRect bounds;
     FixtureMode mode;
 } FixtureDisplay;
-typedef struct { FixtureDisplay displays[4]; CGDirectDisplayID main; } FixtureConfig;
+typedef struct { FixtureDisplay displays[5]; CGDirectDisplayID main; } FixtureConfig;
 static FixtureConfig state;
-static int missing_api, fail_enable, fail_commit, cancellations, commits, mode_changes;
+static int missing_api, fail_enable, fail_mirror, fail_commit, cancellations, commits, mode_changes;
 static FixtureConfig pending_state;
 static int publish_delay, pending_reads;
 static int reject_disabled_layout, reject_combined_commit;
 static int fade_busy, fade_fail, fade_reservations, fade_releases, faded;
-static int builtin_panel, lid_closed, hidden_builtin;
+static int builtin_panel, lid_closed, hidden_builtin, displays_asleep;
 static int enable_calls[4], disable_calls[4];
 
 static void *fixture_symbol(void *, const char *);
@@ -34,6 +35,8 @@ static CFUUIDRef fixture_uuid(CGDirectDisplayID);
 static CGDirectDisplayID fixture_mirror(CGDirectDisplayID);
 static bool fixture_active(CGDirectDisplayID);
 static bool fixture_builtin(CGDirectDisplayID);
+static bool fixture_asleep(CGDirectDisplayID);
+static uint32_t fixture_vendor(CGDirectDisplayID);
 static CFMutableDictionaryRef fixture_matching(const char *);
 static io_service_t fixture_service(mach_port_t, CFDictionaryRef);
 static CFTypeRef fixture_property(io_registry_entry_t, CFStringRef, CFAllocatorRef, IOOptionBits);
@@ -42,9 +45,6 @@ static CGRect fixture_bounds(CGDirectDisplayID);
 static CGDisplayModeRef fixture_mode(CGDirectDisplayID);
 static void fixture_release(CGDisplayModeRef);
 static int32_t fixture_mode_id(CGDisplayModeRef);
-static size_t fixture_mode_width(CGDisplayModeRef mode) { return ((FixtureMode *)mode)->width; }
-static size_t fixture_mode_height(CGDisplayModeRef mode) { return ((FixtureMode *)mode)->height; }
-static double fixture_mode_rate(CGDisplayModeRef mode) { (void)mode; return 60; }
 static CGError fixture_acquire_fade(CGDisplayReservationInterval, CGDisplayFadeReservationToken *);
 static CGError fixture_release_fade(CGDisplayFadeReservationToken);
 static CGError fixture_fade(CGDisplayFadeReservationToken, CGDisplayFadeInterval, CGDisplayBlendFraction,
@@ -65,6 +65,8 @@ static CGError fixture_cancel(CGDisplayConfigRef);
 #define CGDisplayMirrorsDisplay fixture_mirror
 #define CGDisplayIsActive fixture_active
 #define CGDisplayIsBuiltin fixture_builtin
+#define CGDisplayIsAsleep fixture_asleep
+#define CGDisplayVendorNumber fixture_vendor
 #define IOServiceMatching fixture_matching
 #define IOServiceGetMatchingService fixture_service
 #define IORegistryEntryCreateCFProperty fixture_property
@@ -73,11 +75,6 @@ static CGError fixture_cancel(CGDisplayConfigRef);
 #define CGDisplayCopyDisplayMode fixture_mode
 #define CGDisplayModeRelease fixture_release
 #define CGDisplayModeGetIODisplayModeID fixture_mode_id
-#define CGDisplayModeGetWidth fixture_mode_width
-#define CGDisplayModeGetHeight fixture_mode_height
-#define CGDisplayModeGetPixelWidth fixture_mode_width
-#define CGDisplayModeGetPixelHeight fixture_mode_height
-#define CGDisplayModeGetRefreshRate fixture_mode_rate
 #define CGAcquireDisplayFadeReservation fixture_acquire_fade
 #define CGReleaseDisplayFadeReservation fixture_release_fade
 #define CGDisplayFade fixture_fade
@@ -90,16 +87,17 @@ static CGError fixture_cancel(CGDisplayConfigRef);
 #include "../virtual_desktop_darwin.m"
 
 static FixtureDisplay *find_display(FixtureConfig *config, CGDirectDisplayID id) {
-    for (int i = 0; i < 4; i++) if (config->displays[i].id == id && config->displays[i].connected) return &config->displays[i];
+    for (int i = 0; i < 5; i++) if (config->displays[i].id == id && config->displays[i].connected) return &config->displays[i];
     return NULL;
 }
+int bk_mainloop_active(void) { return 0; }
 static void *fixture_symbol(void *handle, const char *name) {
     (void)handle; assert(!strcmp(name, "CGSConfigureDisplayEnabled"));
     return missing_api ? NULL : (void *)fixture_enabled;
 }
 static CGError fixture_online(uint32_t capacity, CGDirectDisplayID *ids, uint32_t *count) {
     *count = 0;
-    for (int i = 0; i < 4; i++) if (state.displays[i].connected && !(i == 0 && hidden_builtin)) {
+    for (int i = 0; i < 5; i++) if (state.displays[i].connected && !(i == 0 && hidden_builtin)) {
         if (ids && *count < capacity) ids[*count] = state.displays[i].id;
         (*count)++;
     }
@@ -113,7 +111,7 @@ static CGDirectDisplayID fixture_main(void) {
     return state.main;
 }
 static CGDirectDisplayID fixture_from_uuid(CFUUIDRef uuid) {
-    for (int i = 0; i < 4; i++) if (state.displays[i].connected && !(i == 0 && hidden_builtin) && CFEqual(uuid, state.displays[i].uuid)) return state.displays[i].id;
+    for (int i = 0; i < 5; i++) if (state.displays[i].connected && !(i == 0 && hidden_builtin) && CFEqual(uuid, state.displays[i].uuid)) return state.displays[i].id;
     return 0;
 }
 static CFUUIDRef fixture_uuid(CGDirectDisplayID id) {
@@ -127,9 +125,18 @@ static CGDirectDisplayID fixture_mirror(CGDirectDisplayID id) {
 static bool fixture_active(CGDirectDisplayID id) {
     publish_pending();
     FixtureDisplay *d = find_display(&state, id);
-    return d && d->enabled && !d->mirror && !(builtin_panel && d == &state.displays[0] && lid_closed);
+    return d && d->enabled && !d->mirror && !(builtin_panel && d == &state.displays[0] && lid_closed) &&
+        !(displays_asleep && d != &state.displays[3]);
 }
 static bool fixture_builtin(CGDirectDisplayID id) { return builtin_panel && id == state.displays[0].id; }
+static bool fixture_asleep(CGDirectDisplayID id) {
+    FixtureDisplay *d = find_display(&state, id);
+    return d && displays_asleep && d != &state.displays[3];
+}
+static uint32_t fixture_vendor(CGDirectDisplayID id) {
+    FixtureDisplay *d = find_display(&state, id);
+    return d ? d->vendor : 0;
+}
 static CFMutableDictionaryRef fixture_matching(const char *name) {
     assert(!strcmp(name, "IOPMrootDomain")); return NULL;
 }
@@ -193,6 +200,7 @@ static CGError fixture_set_mode(CGDisplayConfigRef config, CGDirectDisplayID id,
     d->mode = *(FixtureMode *)mode; mode_changes++; return kCGErrorSuccess;
 }
 static CGError fixture_set_mirror(CGDisplayConfigRef config, CGDirectDisplayID id, CGDirectDisplayID mirror) {
+    if ((int)id == fail_mirror) return kCGErrorFailure;
     FixtureDisplay *original = find_display(&state, id);
     if (reject_disabled_layout && original && !original->enabled) return kCGErrorFailure;
     FixtureConfig *transaction = (FixtureConfig *)config;
@@ -203,7 +211,9 @@ static CGError fixture_set_mirror(CGDisplayConfigRef config, CGDirectDisplayID i
 static CGError fixture_complete(CGDisplayConfigRef config, CGConfigureOption option) {
     assert(option == kCGConfigureForAppOnly); // Never persist remote settings.
     FixtureConfig *next = (FixtureConfig *)config;
-    if (reject_combined_commit && !state.displays[0].enabled && next->displays[0].enabled &&
+    if (reject_combined_commit &&
+        ((!state.displays[0].enabled && next->displays[0].enabled) ||
+         (state.displays[0].mirror == 99 && next->displays[0].mirror == 0)) &&
         next->displays[3].bounds.origin.x != state.displays[3].bounds.origin.x) {
         free(config); commits++; return kCGErrorFailure;
     }
@@ -218,20 +228,23 @@ static CGError fixture_cancel(CGDisplayConfigRef config) { free(config); cancell
 
 static void reset(void) {
     assert(desktop_owner == NULL);
-    for (int i = 0; i < 4; i++) {
+    retiring_virtual_count = 0;
+    for (int i = 0; i < 5; i++) {
         if (state.displays[i].uuid) CFRelease(state.displays[i].uuid);
         state.displays[i] = (FixtureDisplay){
-            .id = i == 3 ? 99 : (uint32_t)(10 + i), .uuid = CFUUIDCreate(NULL),
-            .connected = i != 3, .enabled = i != 2,
+            .id = i == 3 ? 99 : (i == 4 ? 100 : (uint32_t)(10 + i)),
+            .uuid = CFUUIDCreate(NULL),
+            .vendor = i == 3 ? BK_VIRTUAL_DISPLAY_VENDOR_ID : 0x0610u,
+            .connected = i < 3, .enabled = i != 2,
             .mirror = i == 1 ? 10 : 0,
             .bounds = CGRectMake(i == 2 ? -800 : 0, 0, 1600, 900),
             .mode = {(unsigned)i, 1600, 900}};
     }
     state.main = 10;
-    fail_enable = fail_commit = cancellations = commits = mode_changes = 0;
+    fail_enable = fail_mirror = fail_commit = cancellations = commits = mode_changes = 0;
     publish_delay = pending_reads = fade_busy = fade_fail = fade_reservations = fade_releases = faded = 0;
     reject_disabled_layout = reject_combined_commit = 0;
-    builtin_panel = lid_closed = hidden_builtin = 0;
+    builtin_panel = lid_closed = hidden_builtin = displays_asleep = 0;
     memset(enable_calls, 0, sizeof(enable_calls)); memset(disable_calls, 0, sizeof(disable_calls));
 }
 static void add_virtual(void) { state.displays[3].connected = 1; state.displays[3].enabled = 1; }
@@ -250,17 +263,13 @@ int main(int argc, char **argv) {
         return 0;
     }
     reset();
-    // Remember the ARD/physical main mode before adding our output. A fresh
-    // reconnect snapshot excludes that retained output and captures new modes.
+    // A fresh reconnect snapshot excludes the retained output and captures new modes.
     void *original = bk_virtual_desktop_save(error, sizeof(error)); assert(original);
-    bk_display_mode idle;
-    assert(bk_virtual_desktop_original_mode(original, &idle) && idle.pixel_width == 1600 && idle.pixel_height == 900);
     bk_virtual_desktop_free(original);
     add_virtual();
     state.displays[0].mode.width = 1920; state.displays[0].mode.height = 1080;
     original = bk_virtual_desktop_save_excluding(99, error, sizeof(error)); assert(original);
     assert(((bk_virtual_desktop *)original)->count == 3);
-    assert(bk_virtual_desktop_original_mode(original, &idle) && idle.pixel_width == 1920 && idle.pixel_height == 1080);
     bk_virtual_desktop_free(original);
     state.main = 99; // Headless ARD can remain on the retained owned display.
     original = bk_virtual_desktop_save_excluding(99, error, sizeof(error)); assert(original);
@@ -457,15 +466,185 @@ int main(int argc, char **argv) {
     assert(bk_virtual_desktop_restore(d, error, sizeof(error)) == 1);
     bk_virtual_desktop_free(d);
 
-    // A genuinely headless session has no physical displays to re-enable.
+    // A genuinely headless session defers restoration (status 3) so the virtual
+    // display stays alive until a physical display is attached or shutdown abandons it.
     reset(); for (int i = 0; i < 3; i++) state.displays[i].connected = 0;
     state.main = 0; d = bk_virtual_desktop_save(error, sizeof(error)); assert(d); add_virtual();
     bk_virtual_desktop_begin_transition(d);
     assert(fade_reservations == 0); // No physical output to fade in a headless session.
     assert(bk_virtual_desktop_activate(d, 99, error, sizeof(error)));
-    assert(bk_virtual_desktop_restore(d, error, sizeof(error)));
+    assert(bk_virtual_desktop_restore(d, error, sizeof(error)) == 3);
+    assert(desktop_owner == d && ((bk_virtual_desktop *)d)->changed);
+    // Attaching a physical display hands over primary ownership and allows disposal.
+    state.displays[4].connected = 1; state.displays[4].enabled = 1;
+    state.displays[4].bounds = CGRectMake(1920, 0, 2560, 1440);
+    assert(bk_virtual_desktop_restore(d, error, sizeof(error)) == 1);
+    assert(state.main == 100 && desktop_owner == NULL);
     bk_virtual_desktop_free(d);
-    for (int i = 0; i < 4; i++) CFRelease(state.displays[i].uuid);
-    puts("exclusive desktop takeover, transition fade, delayed publication, rollback, restart and restoration passed");
+
+    // Mirror mode makes the virtual display primary and mirrors active physical
+    // outputs onto it without software-disabling any physical display.
+    reset(); d = bk_virtual_desktop_save(error, sizeof(error)); assert(d); add_virtual();
+    fail_mirror = 11;
+    assert(!bk_virtual_desktop_activate_mode(d, 99, 1, error, sizeof(error)) && cancellations == 1);
+    assert(!((bk_virtual_desktop *)d)->displays[0].mirrored_by_us);
+    check_restored();
+    fail_mirror = 0;
+    fail_commit = 1;
+    assert(!bk_virtual_desktop_activate_mode(d, 99, 1, error, sizeof(error)));
+    check_restored();
+    publish_delay = 4;
+    takeover_commits = commits;
+    assert(bk_virtual_desktop_activate_mode(d, 99, 1, error, sizeof(error)));
+    assert(commits == takeover_commits + 1 && state.main == 99 && fixture_active(99));
+    assert(state.displays[0].enabled && state.displays[0].mirror == 99);
+    assert(state.displays[1].enabled && state.displays[1].mirror == 99);
+    assert(!state.displays[2].enabled && state.displays[2].mirror == 0);
+    for (int i = 0; i < 4; i++) assert(disable_calls[i] == 0 && enable_calls[i] == 0);
+    publish_delay = 0;
+    // Capture/resize restart reuses the active mirror topology without extra commits.
+    assert(bk_virtual_desktop_activate_mode(d, 99, 1, error, sizeof(error)));
+    assert(commits == takeover_commits + 1);
+    // Single-commit combined restore when modes are unchanged.
+    previous_commits = commits;
+    publish_delay = 4;
+    assert(bk_virtual_desktop_restore(d, error, sizeof(error)) == 1);
+    check_restored();
+    assert(commits == previous_commits + 1 && fixture_active(99) && state.displays[3].bounds.origin.x == 1600);
+    for (int i = 0; i < 4; i++) assert(disable_calls[i] == 0 && enable_calls[i] == 0);
+    bk_virtual_desktop_free(d);
+
+    // Two-phase mirror restore recovers original physical modes and rejected combined commits.
+    reset(); d = bk_virtual_desktop_save(error, sizeof(error)); assert(d); add_virtual();
+    assert(bk_virtual_desktop_activate_mode(d, 99, 1, error, sizeof(error)));
+    state.displays[0].mode = (FixtureMode){77, 1920, 1080};
+    previous_commits = commits;
+    assert(bk_virtual_desktop_restore(d, error, sizeof(error)) == 1);
+    check_restored();
+    assert(state.displays[0].mode.width == 1600 && mode_changes == 1 && commits == previous_commits + 2);
+    bk_virtual_desktop_free(d);
+
+    reset(); d = bk_virtual_desktop_save(error, sizeof(error)); assert(d); add_virtual();
+    assert(bk_virtual_desktop_activate_mode(d, 99, 1, error, sizeof(error)));
+    reject_combined_commit = 1;
+    previous_commits = commits;
+    assert(bk_virtual_desktop_restore(d, error, sizeof(error)) == 1);
+    check_restored();
+    assert(commits == previous_commits + 3 && fixture_active(99));
+    bk_virtual_desktop_free(d);
+
+    // Closing the lid during mirror mode leaves no software-disable pending.
+    reset(); builtin_panel = 1;
+    d = bk_virtual_desktop_save(error, sizeof(error)); assert(d); add_virtual();
+    assert(bk_virtual_desktop_activate_mode(d, 99, 1, error, sizeof(error)));
+    lid_closed = hidden_builtin = 1;
+    assert(bk_virtual_desktop_restore(d, error, sizeof(error)) == 1);
+    assert(desktop_owner == NULL && disable_calls[0] == 0 && enable_calls[0] == 0);
+    bk_virtual_desktop_free(d);
+
+    // Headless mirror mode defers restoration and can be abandoned at shutdown.
+    reset(); for (int i = 0; i < 3; i++) state.displays[i].connected = 0;
+    state.main = 0; d = bk_virtual_desktop_save(error, sizeof(error)); assert(d); add_virtual();
+    assert(bk_virtual_desktop_activate_mode(d, 99, 1, error, sizeof(error)));
+    assert(bk_virtual_desktop_restore(d, error, sizeof(error)) == 3);
+    bk_virtual_desktop_abandon(d);
+    assert(desktop_owner == NULL);
+    bk_virtual_desktop_free(d);
+
+    // Unplugging all original physical displays defers restoration (status 3)
+    // and retains the virtual display + snapshot until a physical display returns.
+    reset();
+    state.displays[1].connected = state.displays[2].connected = 0;
+    d = bk_virtual_desktop_save(error, sizeof(error)); assert(d); add_virtual();
+    assert(bk_virtual_desktop_activate(d, 99, error, sizeof(error)));
+    state.displays[0].connected = 0;
+    assert(!bk_virtual_desktop_has_physical_display(d, 99));
+    previous_commits = commits;
+    assert(bk_virtual_desktop_restore(d, error, sizeof(error)) == 3);
+    assert(commits == previous_commits && desktop_owner == d && ((bk_virtual_desktop *)d)->changed);
+    // Reconnecting while still without physical outputs succeeds without losing snapshot.
+    assert(bk_virtual_desktop_activate_mode(d, 99, 1, error, sizeof(error)));
+    assert(bk_virtual_desktop_restore(d, error, sizeof(error)) == 3);
+    // Original physical display returns -> restores and releases ownership.
+    state.displays[0].connected = 1;
+    assert(bk_virtual_desktop_has_physical_display(d, 99));
+    assert(bk_virtual_desktop_restore(d, error, sizeof(error)) == 1);
+    assert(state.main == 10 && state.displays[0].enabled && desktop_owner == NULL);
+    bk_virtual_desktop_free(d);
+
+    // A different physical display plugged in while the original stays unplugged
+    // becomes primary and allows virtual display disposal.
+    reset();
+    state.displays[1].connected = state.displays[2].connected = 0;
+    d = bk_virtual_desktop_save(error, sizeof(error)); assert(d); add_virtual();
+    assert(bk_virtual_desktop_activate(d, 99, error, sizeof(error)));
+    state.displays[0].connected = 0;
+    assert(bk_virtual_desktop_restore(d, error, sizeof(error)) == 3);
+    state.displays[4].connected = 1; state.displays[4].enabled = 1;
+    state.displays[4].bounds = CGRectMake(1920, 0, 2560, 1440);
+    assert(bk_virtual_desktop_has_physical_display(d, 99));
+    assert(bk_virtual_desktop_restore(d, error, sizeof(error)) == 1);
+    assert(state.main == 100 && state.displays[4].bounds.origin.x == 0 && state.displays[3].bounds.origin.x == 2560);
+    bk_virtual_desktop_free(d);
+
+    // Unplugging the original main display while an offset secondary physical
+    // display remains translates the remaining display to (0,0) as fallback main.
+    reset();
+    state.displays[1].mirror = 0;
+    state.displays[1].bounds = CGRectMake(1920, 0, 1600, 900);
+    state.displays[2].connected = 0;
+    d = bk_virtual_desktop_save(error, sizeof(error)); assert(d); add_virtual();
+    assert(bk_virtual_desktop_activate(d, 99, error, sizeof(error)));
+    state.displays[0].connected = 0;
+    assert(bk_virtual_desktop_restore(d, error, sizeof(error)) == 1);
+    assert(state.main == 11 && state.displays[1].enabled &&
+        state.displays[1].bounds.origin.x == 0 && state.displays[1].bounds.origin.y == 0 &&
+        state.displays[3].bounds.origin.x == 1600);
+    bk_virtual_desktop_free(d);
+
+    // Retiring or leftover AnyKVM virtual displays are excluded from snapshots
+    // and never targeted during takeover.
+    reset();
+    add_virtual();
+    bk_virtual_desktop_mark_retiring(99);
+    state.displays[4].connected = 1; state.displays[4].enabled = 1;
+    state.displays[4].vendor = BK_VIRTUAL_DISPLAY_VENDOR_ID;
+    d = bk_virtual_desktop_save(error, sizeof(error)); assert(d);
+    assert(((bk_virtual_desktop *)d)->count == 3);
+    bk_virtual_desktop_free(d);
+    state.displays[3].connected = 0;
+    bk_virtual_desktop_wait_retiring(50);
+    assert(retiring_virtual_count == 0);
+
+    // A stale d->changed snapshot self-heals on reconnect when restoration can now succeed.
+    reset();
+    d = bk_virtual_desktop_save(error, sizeof(error)); assert(d); add_virtual();
+    assert(bk_virtual_desktop_activate(d, 99, error, sizeof(error)));
+    state.displays[0].enabled = 1; // Break exclusive invariant while d->changed == 1.
+    assert(bk_virtual_desktop_activate(d, 99, error, sizeof(error)));
+    assert(state.main == 99 && !state.displays[0].enabled && !state.displays[1].enabled);
+    assert(bk_virtual_desktop_restore(d, error, sizeof(error)) == 1);
+    bk_virtual_desktop_free(d);
+
+    // Disconnecting while physical displays are asleep (display sleep, lid open)
+    // must commit enable/unmirror and succeed without timing out on CGDisplayIsActive.
+    reset();
+    d = bk_virtual_desktop_save(error, sizeof(error)); assert(d); add_virtual();
+    assert(bk_virtual_desktop_activate(d, 99, error, sizeof(error)));
+    displays_asleep = 1;
+    assert(bk_virtual_desktop_restore(d, error, sizeof(error)) == 1);
+    assert(desktop_owner == NULL && enable_calls[0] == 1 && state.displays[0].enabled);
+    bk_virtual_desktop_free(d);
+
+    reset();
+    d = bk_virtual_desktop_save(error, sizeof(error)); assert(d); add_virtual();
+    assert(bk_virtual_desktop_activate_mode(d, 99, 1, error, sizeof(error)));
+    displays_asleep = 1;
+    assert(bk_virtual_desktop_restore(d, error, sizeof(error)) == 1);
+    assert(desktop_owner == NULL && state.displays[0].mirror == 0 && state.displays[1].mirror == 0);
+    bk_virtual_desktop_free(d);
+
+    for (int i = 0; i < 5; i++) CFRelease(state.displays[i].uuid);
+    puts("exclusive desktop takeover, mirror mode, deferred unplug restore, retiring filter, self-healing and restoration passed");
     return 0;
 }

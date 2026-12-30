@@ -56,32 +56,105 @@ void bk_screen_list_displays(char *out, int outlen) {
 }
 @end
 
+@class BKScreenResult;
+
+@interface BKScreenCancel : NSObject {
+  @public
+    NSLock *lock;
+    BOOL cancelled;
+    BKScreenResult *activeWaiter;
+}
+- (void)cancel;
+- (BOOL)isCancelled;
+@end
+
 // Uses manual reference counting. Async completion blocks retain their
-// result holder even if the caller times out.
+// result holder even if the caller times out or is cancelled.
 @interface BKScreenResult : NSObject {
   @public
     NSCondition *condition;
     BOOL done;
+    BOOL aborted;
     id value;
     NSError *error;
 }
 - (BOOL)wait;
+- (BOOL)waitWithCancel:(BKScreenCancel *)cancel;
+- (void)abortWait;
 - (void)finish:(id)v error:(NSError *)e;
 @end
+
+@implementation BKScreenCancel
+- (id)init {
+    if ((self = [super init]))
+        lock = [NSLock new];
+    return self;
+}
+- (BOOL)isCancelled {
+    [lock lock];
+    BOOL v = cancelled;
+    [lock unlock];
+    return v;
+}
+- (void)cancel {
+    [lock lock];
+    cancelled = YES;
+    BKScreenResult *waiter = [activeWaiter retain];
+    [lock unlock];
+    if (waiter) {
+        [waiter abortWait];
+        [waiter release];
+    }
+}
+- (void)dealloc {
+    [activeWaiter release];
+    [lock release];
+    [super dealloc];
+}
+@end
+
 @implementation BKScreenResult
 - (id)init {
     if ((self = [super init]))
         condition = [NSCondition new];
     return self;
 }
-- (BOOL)wait {
+- (void)abortWait {
+    [condition lock];
+    aborted = YES;
+    [condition broadcast];
+    [condition unlock];
+}
+- (BOOL)waitWithCancel:(BKScreenCancel *)cancel {
+    if (cancel) {
+        [cancel->lock lock];
+        if (cancel->cancelled) {
+            [cancel->lock unlock];
+            [self abortWait];
+            return NO;
+        }
+        [cancel->activeWaiter release];
+        cancel->activeWaiter = [self retain];
+        [cancel->lock unlock];
+    }
     [condition lock];
     NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:15];
-    while (!done && [condition waitUntilDate:deadline]) {
+    while (!done && !aborted && [condition waitUntilDate:deadline]) {
     }
-    BOOL result = done;
+    BOOL result = done && !aborted;
     [condition unlock];
+    if (cancel) {
+        [cancel->lock lock];
+        if (cancel->activeWaiter == self) {
+            [cancel->activeWaiter release];
+            cancel->activeWaiter = nil;
+        }
+        [cancel->lock unlock];
+    }
     return result;
+}
+- (BOOL)wait {
+    return [self waitWithCancel:nil];
 }
 - (void)finish:(id)v error:(NSError *)e {
     [condition lock];
@@ -99,6 +172,16 @@ void bk_screen_list_displays(char *out, int outlen) {
 }
 @end
 
+void *bk_screen_cancel_new(void) {
+    return [BKScreenCancel new];
+}
+void bk_screen_cancel_trigger(void *cancel) {
+    if (cancel) [(BKScreenCancel *)cancel cancel];
+}
+void bk_screen_cancel_free(void *cancel) {
+    if (cancel) [(BKScreenCancel *)cancel release];
+}
+
 // Each completion owns its result independently, including after a timeout.
 // Keep retries bounded so an unresponsive system service cannot prevent exit.
 static NSString *bk_screen_stop_stream(SCStream *stream, NSTimeInterval timeout) {
@@ -111,16 +194,26 @@ static NSString *bk_screen_stop_stream(SCStream *stream, NSTimeInterval timeout)
         [result->condition lock];
         NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeout];
         while (!result->done && [result->condition waitUntilDate:deadline]) {}
+        BOOL alreadyStopped = NO;
         if (!result->done)
             message = [NSString stringWithFormat:@"stopCapture timed out after %.1fs", timeout];
-        else if (result->error)
-            message = [NSString stringWithFormat:@"stopCapture failed: %@ (%@:%ld)",
-                result->error.localizedDescription, result->error.domain, (long)result->error.code];
-        else
+        else if (result->error) {
+            // If macOS already terminated the stream (e.g. display sleep or
+            // screen lock), attempting to stop it again returns
+            // SCStreamErrorAttemptToStopStreamState (-3807). Treat it as stopped.
+            if ([result->error.domain isEqualToString:SCStreamErrorDomain] &&
+                result->error.code == SCStreamErrorAttemptToStopStreamState) {
+                alreadyStopped = YES;
+                message = nil;
+            } else {
+                message = [NSString stringWithFormat:@"stopCapture failed: %@ (%@:%ld)",
+                    result->error.localizedDescription, result->error.domain, (long)result->error.code];
+            }
+        } else
             message = nil;
         [result->condition unlock];
-        if (!message) {
-            if (attempt > 1) NSLog(@"AnyKVM: ScreenCaptureKit stopCapture recovered on attempt %d", attempt);
+        if (!message || alreadyStopped) {
+            if (attempt > 1 && !alreadyStopped) NSLog(@"AnyKVM: ScreenCaptureKit stopCapture recovered on attempt %d", attempt);
             return nil;
         }
         NSLog(@"AnyKVM: ScreenCaptureKit stop attempt %d/2: %@", attempt, message);
@@ -201,7 +294,7 @@ static bk_screen_frame_context bk_screen_sample_timing(CMSampleBufferRef sample,
     BOOL audioClockStarted;
     NSString *audioFailure;
     BOOL audioEnabled;
-    BOOL closed, forceIDR, awaitingIDR, disableLowLatency, nativeCadence;
+    BOOL closed, streamStopped, forceIDR, awaitingIDR, disableLowLatency, nativeCadence;
     bk_vt_creation_info encoderCreation;
     BOOL rdpFullRange, rangeRejected, rangeVerified;
     BOOL timingEnabled;
@@ -748,6 +841,11 @@ int bk_screen_audio_read(void *handle, void *out, int capacity, uint64_t *epoch,
         [[[NSWorkspace sharedWorkspace] notificationCenter]
             addObserver:self
                selector:@selector(desktopResumed:)
+                   name:NSWorkspaceScreensDidWakeNotification
+                 object:nil];
+        [[[NSWorkspace sharedWorkspace] notificationCenter]
+            addObserver:self
+               selector:@selector(desktopResumed:)
                    name:NSWorkspaceSessionDidBecomeActiveNotification
                  object:nil];
     }
@@ -763,6 +861,7 @@ int bk_screen_audio_read(void *handle, void *out, int capacity, uint64_t *epoch,
 }
 - (void)stream:(SCStream *)unused didStopWithError:(NSError *)error {
     [lock lock];
+    streamStopped = YES;
     if (!closed && !failure)
         failure =
             [[NSString stringWithFormat:@"%@ (domain=%@ code=%ld)", error.localizedDescription,
@@ -1103,6 +1202,7 @@ int bk_screen_audio_read(void *handle, void *out, int capacity, uint64_t *epoch,
     NSString *stopError = nil;
     [lock lock];
     closed = YES;
+    BOOL alreadyStopped = streamStopped;
     frameReady = NULL;
     CMSampleBufferRef stale = pendingSample;
     pendingSample = NULL;
@@ -1112,7 +1212,8 @@ int bk_screen_audio_read(void *handle, void *out, int capacity, uint64_t *epoch,
     [[NSDistributedNotificationCenter defaultCenter] removeObserver:self];
     [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:self];
     if (stream) {
-        stopError = bk_screen_stop_stream(stream, 5);
+        if (!alreadyStopped)
+            stopError = bk_screen_stop_stream(stream, 5);
         [stream removeStreamOutput:self type:SCStreamOutputTypeScreen error:NULL];
         if (@available(macOS 13.0, *))
             if (audioEnabled)
@@ -1370,12 +1471,12 @@ void bk_screen_cancel_preparation(void *preparation) {
     });
 }
 
-static BKScreen *bk_screen_take_preparation(void *preparation, bk_vt_creation_info *creation,
-    bk_screen_startup_info *startup, NSString **message) {
+static BKScreen *bk_screen_take_preparation(void *preparation, BKScreenCancel *cancel,
+    bk_vt_creation_info *creation, bk_screen_startup_info *startup, NSString **message) {
     BKScreenPreparation *result = preparation;
     BKScreen *screen = nil;
-    if (![result wait]) {
-        *message = @"virtual encoder preparation timed out";
+    if (![result waitWithCancel:cancel]) {
+        *message = [cancel isCancelled] ? @"screen capture startup cancelled" : @"virtual encoder preparation timed out";
         bk_screen_cancel_preparation(result);
         return nil;
     } else {
@@ -1421,23 +1522,27 @@ void bk_screen_cancel_enumeration(void *enumeration) {
     @autoreleasepool { [(BKScreenEnumeration *)enumeration release]; }
 }
 
-void *bk_screen_open(int index, unsigned int display_id, int w, int h, int fps, int codec,
+void *bk_screen_open_cancellable(int index, unsigned int display_id, int w, int h, int fps, int codec,
                      int bitrate, int hide, int preserve_aspect, int disable_low_latency,
                      int h264_profile, int encoder_buffer_frames, int rdp_full_range,
                      int capture_audio, int downscale_only, int native_pixels, int gpu_surface, int max_w, int max_h,
-                     bk_vt_creation_info *creation, bk_screen_startup_info *startup, void *preparation, void *enumeration, char *error, int error_size) {
+                     bk_vt_creation_info *creation, bk_screen_startup_info *startup, void *preparation, void *enumeration, void *cancel_ptr, char *error, int error_size) {
     @autoreleasepool {
         if (creation)
             *creation = (bk_vt_creation_info){0};
         if (startup) *startup = (bk_screen_startup_info){0};
+        BKScreenCancel *cancel = (BKScreenCancel *)cancel_ptr;
         NSString *message = nil;
         BKScreen *s = nil;
         if (@available(macOS 12.3, *)) {
+            if ([cancel isCancelled]) {
+                message = @"screen capture startup cancelled";
+            } else {
             BKScreenEnumeration *result = [(BKScreenEnumeration *)(enumeration
                 ?: bk_screen_begin_enumeration()) autorelease];
             enumeration = NULL; // Transfer the caller's reference to this pool.
             if (preparation) {
-                s = bk_screen_take_preparation(preparation, creation, startup, &message);
+                s = bk_screen_take_preparation(preparation, cancel, creation, startup, &message);
                 preparation = NULL;
             } else if (native_pixels && display_id) {
                 long long prepareBegin = bk_screen_host_ns();
@@ -1446,11 +1551,11 @@ void *bk_screen_open(int index, unsigned int display_id, int w, int h, int fps, 
                     downscale_only, native_pixels, max_w, max_h, creation, &message);
                 if (startup) startup->prepare_ms = (bk_screen_host_ns() - prepareBegin) / 1e6;
             }
-            BOOL enumerated = [result wait];
+            BOOL enumerated = [result waitWithCancel:cancel];
             if (startup && result) startup->enumeration_ms =
                 (enumerated ? result->elapsedNS : bk_screen_host_ns() - result->startedNS) / 1e6;
             if (!enumerated)
-                message = @"display enumeration timed out; check Screen Recording permission";
+                message = [cancel isCancelled] ? @"screen capture startup cancelled" : @"display enumeration timed out; check Screen Recording permission";
             else if (result->error)
                 message = [result->error localizedDescription];
             else if (!message) {
@@ -1555,8 +1660,8 @@ void *bk_screen_open(int index, unsigned int display_id, int w, int h, int fps, 
                             [s->stream startCaptureWithCompletionHandler:^(NSError *err) {
                               [started finish:nil error:err];
                             }];
-                            if (![started wait])
-                                message = @"starting screen capture timed out";
+                            if (![started waitWithCancel:cancel])
+                                message = [cancel isCancelled] ? @"screen capture startup cancelled" : @"starting screen capture timed out";
                             else if (started->error)
                                 message = [started->error localizedDescription];
                             if (startup) startup->stream_ms = (bk_screen_host_ns() - streamBegin) / 1e6;
@@ -1570,6 +1675,7 @@ void *bk_screen_open(int index, unsigned int display_id, int w, int h, int fps, 
                     }
                 }
             }
+            }
         } else
             message = @"macOS 12.3 or later is required";
         bk_screen_cancel_enumeration(enumeration);
@@ -1582,6 +1688,17 @@ void *bk_screen_open(int index, unsigned int display_id, int w, int h, int fps, 
         snprintf(error, error_size, "%s", [message UTF8String] ?: "cannot start screen capture");
         return NULL;
     }
+}
+
+void *bk_screen_open(int index, unsigned int display_id, int w, int h, int fps, int codec,
+                     int bitrate, int hide, int preserve_aspect, int disable_low_latency,
+                     int h264_profile, int encoder_buffer_frames, int rdp_full_range,
+                     int capture_audio, int downscale_only, int native_pixels, int gpu_surface, int max_w, int max_h,
+                     bk_vt_creation_info *creation, bk_screen_startup_info *startup, void *preparation, void *enumeration, char *error, int error_size) {
+    return bk_screen_open_cancellable(index, display_id, w, h, fps, codec, bitrate, hide, preserve_aspect,
+        disable_low_latency, h264_profile, encoder_buffer_frames, rdp_full_range, capture_audio,
+        downscale_only, native_pixels, gpu_surface, max_w, max_h, creation, startup, preparation,
+        enumeration, NULL, error, error_size);
 }
 
 int bk_screen_take_geometry_info(void *handle, void **lease, void **data, void **pixel, int *size,

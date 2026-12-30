@@ -2,7 +2,7 @@ package wsmedia
 
 import "strings"
 
-const virtualDisplayReuseSetting = `<label class="check"><input data-path="ReuseVirtualDisplay" type="checkbox"> Reuse virtual display</label>`
+const virtualDisplayMirrorSetting = `<label class="check" title="Make the virtual display primary and mirror it onto physical displays instead of turning physical displays off. Reconnect to apply."><input data-path="MirrorVirtualDisplay" type="checkbox"> Mirror virtual display</label>`
 const reduceVisualEffectsSetting = `<label class="check" title="Reduce macOS transparency or Windows transparency, system animations and supported shadows during screen capture. Restore previous system settings when capture closes. On Windows, reconnect to apply."><input data-path="ReduceVisualEffects" type="checkbox"> Reduce visual effects</label>`
 const reduceExtrapolateRemoteFXSetting = `<label class="check" title="Requires GPU RemoteFX Progressive. Applies to both GPU compute encoders. Reconnect to apply."><input data-path="GPUProgressiveReduceExtrapolate" type="checkbox"> RemoteFX Reduce-Extrapolate</label>`
 const lowLatencySetting = `<label class="check"><input data-path="LowLatencyEncoding" type="checkbox"> Low latency</label>`
@@ -17,7 +17,7 @@ func SettingsPageForPlatform(platform string) string {
 	if platform == "darwin" {
 		return page
 	}
-	page = strings.Replace(page, virtualDisplayReuseSetting, "", 1)
+	page = strings.Replace(page, virtualDisplayMirrorSetting, "", 1)
 	if platform != "windows" {
 		page = strings.Replace(page, reduceVisualEffectsSetting, "", 1)
 	}
@@ -424,7 +424,7 @@ textarea{
 <section data-panel="general"><div class="grid">
  <section class="card"><h2>Security</h2><div class="fields"><label>Admin password<input data-path="AdminPassword" data-secret type="password" autocomplete="new-password" placeholder="Unchanged"></label><label class="check"><input data-path="ForceTLS13" type="checkbox"> Require TLS 1.3</label></div><p class="hint">Network connections only. Enabled by default. When disabled, TLS 1.2 or later is required. Restart to apply.</p></section>
  <section class="card"><h2>TLS Certificate</h2><p class="hint">Used by HTTPS, VNC TLS, and RDP when those services are enabled.</p><div class="fields"><label>Certificate path<input data-path="TLSCert"></label><label>Private-key path<input data-path="TLSKey"></label></div></section>
- <section class="card"><h2>Preferences</h2><div class="fields"><label title="Shared by services that advertise a display name. Restart after applying.">Display name<input data-path="Name" placeholder="AnyKVM"></label><label>Modifier keys<select data-path="HotkeyMod"><option value="ctrl+alt">Ctrl + Alt</option><option value="alt+shift">Alt + Shift</option><option value="ctrl+shift">Ctrl + Shift</option><option value="ctrl+alt+shift">Ctrl + Alt + Shift</option></select></label><label class="check" title="Enable each service's automatic shortcut mapping for the client and host platforms."><input data-path="AutoShortcutMapping" type="checkbox"> Auto shortcut mapping</label>` + reduceVisualEffectsSetting + virtualDisplayReuseSetting + windowsDesktopEffectsSetting + `</div></section>
+ <section class="card"><h2>Preferences</h2><div class="fields"><label title="Shared by services that advertise a display name. Restart after applying.">Display name<input data-path="Name" placeholder="AnyKVM"></label><label>Modifier keys<select data-path="HotkeyMod"><option value="ctrl+alt">Ctrl + Alt</option><option value="alt+shift">Alt + Shift</option><option value="ctrl+shift">Ctrl + Shift</option><option value="ctrl+alt+shift">Ctrl + Alt + Shift</option></select></label><label class="check" title="Enable each service's automatic shortcut mapping for the client and host platforms."><input data-path="AutoShortcutMapping" type="checkbox"> Auto shortcut mapping</label>` + reduceVisualEffectsSetting + virtualDisplayMirrorSetting + windowsDesktopEffectsSetting + `</div></section>
  <section class="card"><h2>Encoder</h2><p class="hint">Select GPU encoding or GPU preprocessing. Reconnect to apply encoder changes.</p><div class="fields">` + lowLatencySetting + `<label class="check"><input data-path="YUV444" type="checkbox"> YUV444</label><label class="check"><input data-path="CPUGPUPreprocessing" type="checkbox"> GPU preprocessing</label><label class="check"><input data-path="GPUJPEGEncoding" type="checkbox"> GPU JPEG</label><label class="check"><input data-path="GPUProgressiveEncoding" type="checkbox"> GPU RemoteFX Progressive</label>` + reduceExtrapolateRemoteFXSetting + `</div></section>
 </div></section>
 

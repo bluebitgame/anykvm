@@ -138,22 +138,44 @@ func (d *screenDevice) displayIDLocked() uint32 {
 func (d *screenDevice) closeVirtualDisplayLocked() error {
 	if d.virtualDisplay != nil {
 		id := d.displayIDLocked()
+		virtualDisplayLifecycle.Lock()
+		stale := virtualDisplayLifecycle.owner != d || virtualDisplayLifecycle.session != d.virtualDisplay
+		virtualDisplayLifecycle.Unlock()
+		if stale {
+			d.virtualDisplay = nil
+			d.virtualCreateError = nil
+			return nil
+		}
 		// Keep restoration separate from object disposal in timing and stall
 		// reports, including a retry at shutdown after an earlier restore failed.
-		if err := d.restoreVirtualDesktopLocked(); err != nil {
+		deferred, err := d.restoreVirtualDesktopLocked()
+		if err != nil {
+			virtualDisplayLifecycle.Lock()
+			if virtualDisplayLifecycle.owner == d {
+				virtualDisplayLifecycle.restoreFailed = true
+			}
+			virtualDisplayLifecycle.Unlock()
 			return fmt.Errorf("%w (retained virtual display %d for retry)", err, id)
 		}
 		virtualDisplayLifecycle.Lock()
 		if virtualDisplayLifecycle.owner == d {
 			virtualDisplayLifecycle.owner = nil
 		}
+		virtualDisplayLifecycle.restoreFailed = false
 		d.virtualDisplay = nil
-		retained := virtualDisplayLifecycle.reuse
-		if !retained {
-			releaseSharedVirtualDisplayLocked()
+		if deferred {
+			virtualDisplayLifecycle.awaitingPhysical = true
+			startPhysicalDisplayWatcherLocked()
+			virtualDisplayLifecycle.Unlock()
+			logging.Basicf("capture: CGVirtualDisplay id=%d shared=true deferred_restore=true waiting_for_physical_display=true in_process=true", id)
+			d.virtualCreateError = nil
+			return nil
 		}
+		virtualDisplayLifecycle.awaitingPhysical = false
+		stopPhysicalDisplayWatcherLocked()
+		releaseSharedVirtualDisplayLocked()
 		virtualDisplayLifecycle.Unlock()
-		logging.Infof("capture: CGVirtualDisplay id=%d shared=true retained_for_reconnect=%t in_process=true", id, retained)
+		logging.Infof("capture: CGVirtualDisplay id=%d shared=true released=true in_process=true", id)
 	}
 	d.virtualCreateError = nil
 	return nil
@@ -186,34 +208,35 @@ func (d *screenDevice) activateVirtualDesktopLocked() error {
 	if err := d.virtualDisplay.backend.activate(); err != nil {
 		return fmt.Errorf("%w: CGVirtualDisplay takeover: %w", ErrDesktopUnavailable, err)
 	}
-	logging.Infof("capture: CGVirtualDisplay id=%d takeover_ms=%.1f", d.displayIDLocked(), float64(time.Since(started))/float64(time.Millisecond))
+	logging.Infof("capture: CGVirtualDisplay id=%d mirror=%t takeover_ms=%.1f", d.displayIDLocked(), d.virtualDisplay.mirror, float64(time.Since(started))/float64(time.Millisecond))
 	return nil
 }
 
 func (d *screenDevice) RestoreDesktopTopology() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.restoreVirtualDesktopLocked()
+	_, err := d.restoreVirtualDesktopLocked()
+	return err
 }
 
-func (d *screenDevice) restoreVirtualDesktopLocked() error {
+func (d *screenDevice) restoreVirtualDesktopLocked() (bool, error) {
 	if !d.virtual || d.virtualDisplay == nil {
-		return nil
+		return false, nil
 	}
 	started := time.Now()
 	virtualDisplayLifecycle.Lock()
 	defer virtualDisplayLifecycle.Unlock()
 	if err := d.validateVirtualDisplayLeaseLocked(); err != nil {
-		return err
+		return false, err
 	}
 	session := d.virtualDisplay
 	logging.Basicf("capture: CGVirtualDisplay id=%d restoring physical desktop", d.displayIDLocked())
-	idleRestored, idleError, err := session.backend.restore()
-	logging.Basicf("capture: CGVirtualDisplay id=%d restore_ms=%.1f in_process=true idle_mode_restored=%t idle_mode_error=%q error=%v", d.displayIDLocked(), float64(time.Since(started))/float64(time.Millisecond), idleRestored, idleError, err)
+	deferred, err := session.backend.restore()
+	logging.Basicf("capture: CGVirtualDisplay id=%d restore_ms=%.1f in_process=true deferred=%t error=%v", d.displayIDLocked(), float64(time.Since(started))/float64(time.Millisecond), deferred, err)
 	if err != nil {
-		return fmt.Errorf("CGVirtualDisplay restore: %w", err)
+		return false, fmt.Errorf("CGVirtualDisplay restore: %w", err)
 	}
-	return nil
+	return deferred, nil
 }
 
 // CoreGraphics exposes native 1x and Retina 2x virtual modes. Choose the

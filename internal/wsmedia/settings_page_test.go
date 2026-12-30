@@ -66,21 +66,24 @@ func TestReduceVisualEffectsPlatformAndPreferences(t *testing.T) {
 	}
 }
 
-func TestVirtualDisplayReuseSettingIsMacOnly(t *testing.T) {
+func TestVirtualDisplayMirrorSettingIsMacOnly(t *testing.T) {
 	for _, platform := range []string{"darwin", "windows", "linux"} {
 		page := SettingsPageForPlatform(platform)
-		field := `data-path="ReuseVirtualDisplay"`
+		if strings.Contains(page, `data-path="ReuseVirtualDisplay"`) {
+			t.Fatalf("%s exposes removed ReuseVirtualDisplay setting", platform)
+		}
+		needle := `data-path="MirrorVirtualDisplay"`
 		if platform != "darwin" {
-			if strings.Contains(page, field) {
-				t.Fatalf("%s exposes unsupported visual effects", platform)
+			if strings.Contains(page, needle) {
+				t.Fatalf("%s exposes unsupported macOS setting MirrorVirtualDisplay", platform)
 			}
 			continue
 		}
 		start := strings.Index(page, "<h2>Preferences</h2>")
 		end := start + strings.Index(page[start:], "</section>")
-		position := strings.Index(page, field)
-		if position < start || position > end || strings.Count(page, field) != 1 {
-			t.Fatal("virtual display reuse must appear once inside Preferences")
+		position := strings.Index(page, needle)
+		if position < start || position > end || strings.Count(page, needle) != 1 {
+			t.Fatal("MirrorVirtualDisplay must appear once inside Preferences")
 		}
 	}
 }

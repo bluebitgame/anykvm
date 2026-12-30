@@ -9,6 +9,7 @@ import (
 func TestCaptureSourceWritePolicy(t *testing.T) {
 	for _, tc := range []struct{ name, wire, video, audio string }{
 		{"current", "video: {source: screen}\naudio: {source: auto}", "screen", "auto"},
+		{"omitted_source", "video: {}\naudio: {}", "screen", "auto"},
 		{"empty_source", "video: {source: ''}\naudio: {source: ''}", "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

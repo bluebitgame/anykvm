@@ -338,7 +338,7 @@ void *bk_virtual_display_open(int width, int height, int fps, int hidpi, char *e
             descriptor.queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
             // Nonzero vendor/product and a unique serial are required by newer
             // macOS releases and keep simultaneously configured targets distinct.
-            descriptor.vendorID = 0x414b;
+            descriptor.vendorID = BK_VIRTUAL_DISPLAY_VENDOR_ID;
             descriptor.productID = arc4random_uniform(65534) + 1;
             descriptor.serialNum = arc4random_uniform(UINT32_MAX - 1) + 1;
             descriptor.maxPixelsWide = 8192;
@@ -394,6 +394,8 @@ int bk_virtual_display_current(void *handle, bk_display_mode *out) {
 void bk_virtual_display_release(void *handle) {
     bk_virtual_display *d = handle;
     if (!d) return;
+    uint32_t display_id = d->display ? d->display.displayID : 0;
+    if (display_id) bk_virtual_desktop_mark_retiring(display_id);
     // Transfer the existing +1 references, without keeping the Go/native
     // handle alive. Under MRC, __block avoids an additional block retain.
     __block id settings = (id)d->settings, display = (id)d->display;

@@ -22,7 +22,7 @@ var booleanPreferences = []struct {
 }{
 	{"LowLatencyEncoding", "low_latency_encoding", true},
 	{"ReduceVisualEffects", "reduce_visual_effects", false},
-	{"ReuseVirtualDisplay", "reuse_virtual_display", false},
+	{"MirrorVirtualDisplay", "mirror_virtual_display", false},
 	{"DisableClearType", "disable_cleartype", false},
 }
 
@@ -124,5 +124,31 @@ func TestReduceVisualEffectsRejectsRemovedKey(t *testing.T) {
 	cfg := DefaultConfig()
 	if err := yaml.Unmarshal([]byte("reduce_transparency: true\n"), &cfg); err == nil {
 		t.Fatal("removed key accepted")
+	}
+}
+
+func TestLegacyReuseVirtualDisplayIgnoredAndClearedOnSave(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("reuse_virtual_display: true\nmirror_virtual_display: true\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatalf("legacy reuse_virtual_display should be ignored on load: %v", err)
+	}
+	if !cfg.MirrorVirtualDisplay {
+		t.Fatal("sibling preference lost")
+	}
+	for _, save := range []func(string, Config) error{SaveConfig, SaveWebConfig} {
+		if err := save(path, cfg); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(data, []byte("reuse_virtual_display")) {
+			t.Fatalf("saved config retained legacy reuse_virtual_display:\n%s", data)
+		}
 	}
 }
