@@ -141,11 +141,6 @@ func (h *webConfigHandler) handleJSONConfig(w http.ResponseWriter, r *http.Reque
 			http.Error(w, "invalid configuration: "+err.Error(), http.StatusBadRequest)
 			return
 		}
-		// JSON form submissions bypass TargetConfig.UnmarshalYAML.
-		for i := range candidate.Targets {
-			video := &candidate.Targets[i].Video
-			video.Source = videoSourceOrDefault(video.Source)
-		}
 		h.saveWebConfig(w, candidate, r.URL.Query().Get("apply") == "1")
 	default:
 		w.Header().Set("Allow", http.MethodGet+", "+http.MethodPut)

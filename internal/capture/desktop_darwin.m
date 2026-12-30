@@ -2,6 +2,7 @@
 #import <IOKit/graphics/IOGraphicsTypes.h>
 #include <dlfcn.h>
 #include "desktop_darwin.h"
+#include "virtual_desktop_darwin.h"
 
 static bool display_flag(CFDictionaryRef info, CFStringRef key) {
     CFTypeRef value = CFDictionaryGetValue(info, key);
@@ -18,8 +19,10 @@ static bool physical_display(CGDirectDisplayID id) {
     if (CGDisplayIsBuiltin(id)) return true;
     // WindowServer can publish a generic output when the last monitor is
     // unplugged. An active display ID alone does not prove a panel exists.
+    // Also exclude AnyKVM's own virtual displays (including retiring ones)
+    // even if the optional CoreDisplay SPI is unavailable.
     uint32_t vendor = CGDisplayVendorNumber(id);
-    if (!vendor || vendor == kDisplayVendorIDUnknown) return false;
+    if (!vendor || vendor == kDisplayVendorIDUnknown || vendor == BK_VIRTUAL_DISPLAY_VENDOR_ID) return false;
 
     // CoreDisplay can also distinguish third-party virtual screens and AirPlay.
     // Resolve this optional SPI at runtime, as with virtual desktop takeover.

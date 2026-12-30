@@ -163,12 +163,13 @@ static int prepare(int fd) {
     struct drm_set_client_cap cap = {.capability = DRM_CLIENT_CAP_UNIVERSAL_PLANES, .value = 1};
     return call(fd, DRM_IOCTL_SET_CLIENT_CAP, &cap);
 }
-int bk_kms_list(bk_kms_output *outputs, int capacity, char *error, size_t size) {
+int bk_kms_list_status(bk_kms_output *outputs, int capacity, int *denied_out, char *error, size_t size) {
     glob_t cards = {0};
     int total = 0, denied = 0;
+    if (denied_out) *denied_out = 0;
     if (glob("/dev/dri/card[0-9]*", 0, NULL, &cards) != 0) {
         snprintf(error, size, "KMS: no DRM card devices found");
-        return -1;
+        return 0;
     }
     for (size_t i = 0; i < cards.gl_pathc; i++) {
         int fd = open(cards.gl_pathv[i], O_RDWR | O_CLOEXEC);
@@ -182,10 +183,18 @@ int bk_kms_list(bk_kms_output *outputs, int capacity, char *error, size_t size) 
         close(fd);
     }
     globfree(&cards);
+    if (denied_out) *denied_out = denied;
     if (!total) {
         snprintf(error, size, "KMS: no active primary display planes%s", denied ? "; DRM device access denied" : "");
-        return -1;
+        return denied ? -1 : 0;
     }
+    return total;
+}
+
+int bk_kms_list(bk_kms_output *outputs, int capacity, char *error, size_t size) {
+    int denied = 0;
+    int total = bk_kms_list_status(outputs, capacity, &denied, error, size);
+    if (total <= 0) return -1;
     return total;
 }
 bk_kms *bk_kms_open(int index, bk_kms_output *output, char *error, size_t capacity) {

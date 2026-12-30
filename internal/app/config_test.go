@@ -24,12 +24,8 @@ func TestLoadConfigMissingFile(t *testing.T) {
 }
 
 func TestDefaultVideoSource(t *testing.T) {
-	want := ""
-	if runtime.GOOS == "darwin" {
-		want = "screen:auto"
-	}
-	if got := DefaultConfig().Targets[0].Video.Source; got != want {
-		t.Fatalf("initial video source = %q, want %q", got, want)
+	if got := DefaultConfig().Targets[0].Video.Source; got != "screen" {
+		t.Fatalf("initial video source = %q, want %q", got, "screen")
 	}
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	for _, key := range []string{"targets", "machines"} {
@@ -58,7 +54,7 @@ func TestDefaultVideoSource(t *testing.T) {
 			for _, target := range cfg.Targets {
 				sources = append(sources, target.Video.Source)
 			}
-			expected := []string{want, want, "screen", "screen:1", "screen:virtual", "0"}
+			expected := []string{"screen", "", "screen", "screen:1", "screen:virtual", "0"}
 			if !reflect.DeepEqual(sources, expected) {
 				t.Fatalf("%s %s: sources = %q, want %q", key, stage, sources, expected)
 			}

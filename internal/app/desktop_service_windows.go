@@ -3,12 +3,14 @@ package app
 import (
 	"anykvm/internal/capture"
 	"anykvm/internal/desktopipc"
+	"anykvm/internal/discovery"
 	"anykvm/internal/logging"
 	"anykvm/internal/service"
 	"anykvm/internal/videoenc"
 	"anykvm/internal/videotiming"
 	"encoding/json"
 	"os"
+	"time"
 )
 
 var desktopBroker *desktopipc.Broker
@@ -42,6 +44,20 @@ func windowsProtocolHost(opts *serverOptions) func(<-chan struct{}, *service.Con
 			return nil, err
 		}
 		desktopBroker = b
+		discovery.SetScreenProvider(func() discovery.ScreenInfo {
+			reply, err := b.ListScreens(time.Second)
+			if err == nil {
+				return discovery.ScreenInfo{
+					Screens:          reply.Screens,
+					PhysicalKnown:    reply.Known,
+					HasPhysical:      reply.HasPhysical,
+					VirtualAvailable: reply.VirtualAvailable,
+				}
+			}
+			return discovery.ScreenInfo{
+				VirtualAvailable: capture.VirtualDisplayAvailable(),
+			}
+		})
 		config, _, err := loadServerConfig(cfg.Config, false)
 		if err != nil {
 			b.Close()
@@ -98,6 +114,7 @@ func windowsProtocolHost(opts *serverOptions) func(<-chan struct{}, *service.Con
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
+			defer discovery.SetScreenProvider(nil)
 			defer b.Close()
 			if wgcBroker != nil {
 				defer wgcBroker.Close()

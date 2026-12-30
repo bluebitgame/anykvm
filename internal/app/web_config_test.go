@@ -17,7 +17,6 @@ import (
 
 func TestWebConfigApplyEmptyVideoSource(t *testing.T) {
 	cfg := DefaultConfig()
-	want := cfg.Targets[0].Video.Source
 	cfg.Targets[0].Video.Source = "screen:1"
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	var applied Config
@@ -37,7 +36,7 @@ func TestWebConfigApplyEmptyVideoSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, got := range []Config{applied, reloaded} {
-		if len(got.Targets) != 2 || got.Targets[0].Video.Source != want || got.Targets[1].Video.Source != "screen:0" {
+		if len(got.Targets) != 2 || got.Targets[0].Video.Source != "" || got.Targets[1].Video.Source != "screen:0" {
 			t.Fatalf("inconsistent target sources: %+v", got.Targets)
 		}
 	}

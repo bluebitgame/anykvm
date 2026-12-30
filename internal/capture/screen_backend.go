@@ -1,9 +1,6 @@
 package capture
 
-import (
-	"fmt"
-	"runtime"
-)
+import "fmt"
 
 type ScreenBackendConfigurer interface{ SetScreenBackend(string) error }
 
@@ -20,9 +17,6 @@ func PreferWGC(source, backend, _ string) bool {
 }
 
 func ValidateScreenBackend(source, backend string) error {
-	if IsAutoScreenDevice(source) && (runtime.GOOS != "darwin" || backend != "") {
-		return fmt.Errorf("screen:auto requires macOS and the default screen backend")
-	}
 	if backend == "" {
 		return nil
 	}

@@ -101,10 +101,11 @@ targets:
       mouse_mode: absolute
 ```
 
-On macOS, **Targets → Video → Source** defaults to [`screen:auto`](capture.md#automatic-display-selection-on-macos).
-This also applies to existing targets with an omitted or empty `video.source`.
-AnyKVM prefers a physical display and uses a virtual desktop when no physical
-screen is active. To capture a camera or capture card, select it explicitly.
+By default, **Targets → Video → Source** uses [`screen`](capture.md#automatic-display-selection-screen).
+AnyKVM prefers an active physical display and automatically falls back to a
+virtual desktop when no physical display is active and the host supports virtual
+displays. Select `screen:0`, `screen:virtual`, or a camera/capture card
+explicitly to pin a specific source.
 
 Listener options live under `web`, `vnc`, `rdp` and `gamestream`; an empty address
 disables that listener. `targets` defines controlled endpoints. Use

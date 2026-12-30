@@ -30,16 +30,63 @@ func TestDirectShowDeviceListing(t *testing.T) {
 
 func TestScreenOptions(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		screens []capture.Screen
-		want    []DeviceOption
+		name string
+		info ScreenInfo
+		want []DeviceOption
 	}{
-		{"unknown", nil, []DeviceOption{{Value: "screen", Label: "Local screen"}}},
-		{"one", []capture.Screen{{Index: 0, Width: 1920, Height: 1080}}, []DeviceOption{{Value: "screen", Label: "Local screen (1920×1080)"}}},
-		{"two", []capture.Screen{{Index: 0, Width: 1920, Height: 1080}, {Index: 1, Width: 2560, Height: 1440}}, []DeviceOption{{Value: "screen:0", Label: "Display 1 (1920×1080)"}, {Value: "screen:1", Label: "Display 2 (2560×1440)"}}},
+		{
+			name: "unknown_no_virtual",
+			info: ScreenInfo{},
+			want: []DeviceOption{{Value: "screen", Label: "Local screen"}},
+		},
+		{
+			name: "unknown_with_virtual",
+			info: ScreenInfo{VirtualAvailable: true},
+			want: []DeviceOption{{Value: "screen", Label: "Local screen (auto)"}},
+		},
+		{
+			name: "headless_no_virtual_hides_screen",
+			info: ScreenInfo{PhysicalKnown: true, HasPhysical: false, VirtualAvailable: false},
+			want: nil,
+		},
+		{
+			name: "headless_with_virtual_keeps_screen",
+			info: ScreenInfo{Screens: []capture.Screen{{Index: 0, Width: 1920, Height: 1080}}, PhysicalKnown: true, HasPhysical: false, VirtualAvailable: true},
+			want: []DeviceOption{{Value: "screen", Label: "Local screen (auto)"}},
+		},
+		{
+			name: "one_physical_no_virtual",
+			info: ScreenInfo{Screens: []capture.Screen{{Index: 0, Width: 1920, Height: 1080}}, PhysicalKnown: true, HasPhysical: true},
+			want: []DeviceOption{
+				{Value: "screen", Label: "Local screen (1920×1080)"},
+				{Value: "screen:0", Label: "Display 1 (1920×1080)"},
+			},
+		},
+		{
+			name: "one_physical_with_virtual",
+			info: ScreenInfo{Screens: []capture.Screen{{Index: 0, Width: 1920, Height: 1080}}, PhysicalKnown: true, HasPhysical: true, VirtualAvailable: true},
+			want: []DeviceOption{
+				{Value: "screen", Label: "Local screen (auto) (1920×1080)"},
+				{Value: "screen:0", Label: "Display 1 (1920×1080)"},
+			},
+		},
+		{
+			name: "two_physical_with_virtual",
+			info: ScreenInfo{
+				Screens:          []capture.Screen{{Index: 0, Width: 1920, Height: 1080}, {Index: 1, Width: 2560, Height: 1440}},
+				PhysicalKnown:    true,
+				HasPhysical:      true,
+				VirtualAvailable: true,
+			},
+			want: []DeviceOption{
+				{Value: "screen", Label: "Local screen (auto)"},
+				{Value: "screen:0", Label: "Display 1 (1920×1080)"},
+				{Value: "screen:1", Label: "Display 2 (2560×1440)"},
+			},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := screenOptions(tc.screens); !reflect.DeepEqual(got, tc.want) {
+			if got := screenOptions(tc.info); !reflect.DeepEqual(got, tc.want) {
 				t.Fatalf("screen options = %#v, want %#v", got, tc.want)
 			}
 		})

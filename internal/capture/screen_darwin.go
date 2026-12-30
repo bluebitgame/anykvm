@@ -51,7 +51,8 @@ type screenDevice struct {
 	openCancel              unsafe.Pointer
 	openCancelled           bool
 	index                   int
-	autoDisplay             func(excluded uint32) (int, uint32, error) // non-nil for screen:auto
+	autoDisplay             func(excluded uint32) (int, uint32, error) // non-nil for "screen"
+	virtualAvailable        func() bool                                // nil defaults to VirtualDisplayAvailable
 	physicalID              uint32                                     // pinned for one automatic session, including codec restarts
 	session                 unsafe.Pointer
 	audioGeneration         uint64
@@ -140,7 +141,7 @@ func (d *screenDevice) IsVirtualDesktop() bool {
 }
 
 func (d *screenDevice) CanUseVirtualDesktop() bool {
-	return d.autoDisplay != nil || d.IsVirtualDesktop()
+	return (d.autoDisplay != nil && d.canCreateVirtual()) || d.IsVirtualDesktop()
 }
 
 // SetJPEGRegions defers VNC JPEG encoding until after candidate tile comparison.
@@ -204,8 +205,8 @@ func (d *screenDevice) SetOutputSize(w, h int) {
 func (d *screenDevice) SetOutputScale(scale float64) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if (d.virtual || d.autoDisplay != nil) && scale != 0 && scale != 1 {
-		return fmt.Errorf("virtual desktops do not scale output; select a desktop resolution with video.mode")
+	if d.virtual && d.autoDisplay == nil && scale != 0 && scale != 1 {
+		return fmt.Errorf("screen:virtual does not scale output; select a desktop resolution with video.mode")
 	}
 	d.outputScale = scale
 	return nil
@@ -383,6 +384,9 @@ func (d *screenDevice) OpenWithDesktopSize(requested *DesktopSize, w, h, fps int
 	}
 	if !d.SupportsVideoCodec(d.codec) {
 		return fmt.Errorf("unsupported screen codec %q", d.codec)
+	}
+	if d.virtual && d.outputScale > 0 && d.outputScale != 1 {
+		logging.Infof("capture: screen virtual fallback ignores proportional output scale %g", d.outputScale)
 	}
 	if !d.virtual && d.outputScale > 0 && d.outputScale != 1 {
 		physical, err := d.currentDisplayModeLocked()

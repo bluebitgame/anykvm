@@ -102,6 +102,117 @@ int bk_win_virtual_available(void) {
     return status == ERROR_SUCCESS;
 }
 
+// Numeric values match DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY on Windows 10+.
+// Avoid relying on newer MinGW enum constants for cross-compilation.
+static int is_physical_path(const DISPLAYCONFIG_PATH_INFO *path) {
+    if (!path || !(path->flags & DISPLAYCONFIG_PATH_ACTIVE) || !path->targetInfo.targetAvailable) {
+        return 0;
+    }
+    UINT32 tech = (UINT32)path->targetInfo.outputTechnology;
+    if (tech == 15 || tech == 16 || tech == 17) { // Miracast, Indirect Wired, Indirect Virtual
+        return 0;
+    }
+    return 1;
+}
+
+static int source_info_for_path(const display_snapshot *snap, const DISPLAYCONFIG_PATH_INFO *path,
+        char *name, size_t capacity, int *width, int *height, int *primary) {
+    if (name && capacity) name[0] = 0;
+    if (width) *width = 0;
+    if (height) *height = 0;
+    if (primary) *primary = 0;
+    UINT32 idx = path->sourceInfo.modeInfoIdx;
+    if (idx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID && idx < snap->mode_count &&
+            snap->modes[idx].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
+        const DISPLAYCONFIG_SOURCE_MODE *mode = &snap->modes[idx].sourceMode;
+        if (width) *width = (int)mode->width;
+        if (height) *height = (int)mode->height;
+        if (primary) *primary = (mode->position.x == 0 && mode->position.y == 0) ? 1 : 0;
+    }
+    if (name && capacity) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME dev = {0};
+        dev.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        dev.header.size = sizeof(dev);
+        dev.header.adapterId = path->sourceInfo.adapterId;
+        dev.header.id = path->sourceInfo.id;
+        if (DisplayConfigGetDeviceInfo(&dev.header) != ERROR_SUCCESS) return 0;
+        if (!WideCharToMultiByte(CP_UTF8, 0, dev.viewGdiDeviceName, -1, name, (int)capacity, NULL, NULL)) return 0;
+    }
+    return 1;
+}
+
+int bk_win_list_screens(bk_win_screen *out, int capacity, int *physical_count, int *known) {
+    if (physical_count) *physical_count = 0;
+    if (known) *known = 0;
+    DWORD session = 0;
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &session) || session == 0) {
+        // Session 0 services cannot reliably see interactive desktop outputs directly.
+        return 0;
+    }
+    display_snapshot active = {0};
+    LONG status = snapshot_query(QDC_ONLY_ACTIVE_PATHS, &active);
+    if (status != ERROR_SUCCESS) {
+        snapshot_free(&active);
+        return -1;
+    }
+    if (known) *known = 1;
+    int count = 0;
+    int phys = 0;
+    for (UINT32 i = 0; i < active.path_count; i++) {
+        const DISPLAYCONFIG_PATH_INFO *path = &active.paths[i];
+        if (!(path->flags & DISPLAYCONFIG_PATH_ACTIVE)) continue;
+        int physical = is_physical_path(path);
+        if (physical) phys++;
+        if (out && count < capacity) {
+            bk_win_screen s = {0};
+            s.index = count;
+            s.physical = physical;
+            source_info_for_path(&active, path, s.name, sizeof(s.name), &s.width, &s.height, &s.primary);
+            if (s.width > 0 && s.height > 0) {
+                out[count++] = s;
+            }
+        }
+    }
+    if (physical_count) *physical_count = phys;
+    snapshot_free(&active);
+    return count;
+}
+
+int bk_win_find_physical_display(char *name, size_t capacity) {
+    if (name && capacity) name[0] = 0;
+    display_snapshot active = {0};
+    LONG status = snapshot_query(QDC_ONLY_ACTIVE_PATHS, &active);
+    if (status != ERROR_SUCCESS) {
+        snapshot_free(&active);
+        return -1;
+    }
+    int found = 0;
+    char fallback[128] = {0};
+    for (UINT32 i = 0; i < active.path_count; i++) {
+        const DISPLAYCONFIG_PATH_INFO *path = &active.paths[i];
+        if (!is_physical_path(path)) continue;
+        char candidate[128] = {0};
+        int primary = 0;
+        if (!source_info_for_path(&active, path, candidate, sizeof(candidate), NULL, NULL, &primary) || !candidate[0]) {
+            continue;
+        }
+        if (primary) {
+            snprintf(name, capacity, "%s", candidate);
+            found = 1;
+            break;
+        }
+        if (!fallback[0]) {
+            snprintf(fallback, sizeof(fallback), "%s", candidate);
+        }
+    }
+    if (!found && fallback[0]) {
+        snprintf(name, capacity, "%s", fallback);
+        found = 1;
+    }
+    snapshot_free(&active);
+    return found;
+}
+
 int bk_win_virtual_stats(bk_win_virtual *d, char *message, size_t capacity) {
     ANYKVM_DISPLAY_STATS s = {0};
     DWORD bytes = 0;

@@ -63,7 +63,7 @@ jobs:
             runner: macos-15-intel
             artifact: darwin-amd64
           - target: darwin/arm64
-            runner: macos-15
+            runner: macos-15-intel
             artifact: darwin-arm64
     steps:
       - uses: actions/checkout@v7
@@ -128,7 +128,7 @@ jobs:
   macos-app:
     name: Package universal macOS app
     needs: build
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v7
         with:

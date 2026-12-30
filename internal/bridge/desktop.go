@@ -6,7 +6,7 @@ import (
 	"fmt"
 )
 
-// screen:auto starts with physical screen policy. Its virtual fallback follows
+// "screen" starts with physical screen policy. Its virtual fallback follows
 // client geometry unless the target specifies a fixed desktop size.
 func (m *MachineSession) followsClientDesktop(virtual bool) bool {
 	return m.AutoResolution || (virtual && m.CapW == 0 && m.CapH == 0)

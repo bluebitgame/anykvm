@@ -6,7 +6,6 @@ import (
 	"gopkg.in/yaml.v3"
 	"net/http"
 	"net/http/httptest"
-	"runtime"
 	"strings"
 	"testing"
 )
@@ -40,25 +39,21 @@ func TestVideoModeConfig(t *testing.T) {
 
 func TestAutoScreenConfig(t *testing.T) {
 	cfg := DefaultConfig()
-	cfg.Targets[0].Video = VideoConfig{Source: "screen:auto", Mode: "auto"}
-	err := validateConfig(cfg)
-	if runtime.GOOS != "darwin" {
-		if err == nil || !strings.Contains(err.Error(), "requires macOS") {
-			t.Fatalf("unsupported automatic display accepted: %v", err)
-		}
-		return
-	}
-	if err != nil {
+	cfg.Targets[0].Video = VideoConfig{Source: "screen", Mode: "auto"}
+	if err := validateConfig(cfg); err != nil {
 		t.Fatal(err)
 	}
 	cfg.Targets[0].HID.Device = ""
 	m := buildMachines(cfg)[0]
-	if m.AutoResolution || !capture.CanUseVirtualDesktop(m.Capture) || capture.IsVirtualDesktop(m.Capture) {
-		t.Fatal("automatic target must defer desktop sizing and selection until capture starts")
+	if m.AutoResolution || capture.IsVirtualDesktop(m.Capture) {
+		t.Fatal("automatic screen target must defer desktop sizing and selection until capture starts")
+	}
+	if capture.VirtualDisplayAvailable() && !capture.CanUseVirtualDesktop(m.Capture) {
+		t.Fatal("screen target should report virtual desktop fallback capability when supported")
 	}
 	cfg.Targets[0].Video.Mode = "0.5"
-	if err := validateConfig(cfg); err == nil {
-		t.Fatal("accepted proportional scaling for automatic virtual fallback")
+	if err := validateConfig(cfg); err != nil {
+		t.Fatalf("proportional scaling on screen should remain valid for physical displays: %v", err)
 	}
 }
 

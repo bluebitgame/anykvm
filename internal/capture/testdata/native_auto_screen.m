@@ -24,7 +24,7 @@ static CFDictionaryRef display_info(CGDirectDisplayID id) {
 #define CGGetActiveDisplayList active
 #define CGDisplayModelNumber(id) ((id) == 8 ? 0x76697274 : 1)
 #define CGDisplayIsBuiltin(id) ((id) == 7)
-#define CGDisplayVendorNumber(id) ((id) == 1 ? kDisplayVendorIDUnknown : (id) == 7 ? 0 : 0x1234)
+#define CGDisplayVendorNumber(id) ((id) == 1 ? kDisplayVendorIDUnknown : (id) == 7 ? 0 : (id) == 9 ? BK_VIRTUAL_DISPLAY_VENDOR_ID : 0x1234)
 #define dlsym(handle, name) display_info
 #include "../desktop_darwin.m"
 
@@ -41,6 +41,8 @@ int main(void) {
     ids[0] = 1; ids[1] = 2; ids[2] = 3; ids[3] = 4; count = 4;
     check(0, 0);
     ids[0] = 8; // Headless placeholder with a nonzero vendor.
+    check(0, 0);
+    ids[0] = 9; // Retiring/leftover AnyKVM virtual display (0x414b).
     check(0, 0);
     ids[4] = 5; ids[5] = 6; count = 6;
     check(4, 5);

@@ -65,33 +65,41 @@ If H.264 initialization fails with `-12902`, AnyKVM retries without low-latency
 rate control. You can disable **General → Encoder → Low latency** and reconnect.
 Hardware encoding remains required for the native screen video path.
 
-### Automatic display selection on macOS
+### Automatic display selection (`screen`)
 
-`screen:auto` is the macOS default for new targets and for an omitted or
-empty `video.source`. An explicit source such as `screen:0` or `screen:virtual`
-keeps its original behavior.
+`screen` is the default `video.source` for new targets and omitted sources on
+all platforms. Explicit physical selectors (`screen:0`, `screen:1`, ...) capture
+only that physical display, and `screen:virtual` always uses a virtual desktop.
 
 ```yaml
 targets:
   - name: Default
     video:
-      source: screen:auto
+      source: screen
     hid:
       device: auto
 ```
 
-When capture starts for a new session, AnyKVM selects the active physical
-main display, or the first active physical display if the main display is
-virtual. If none is active, it uses the [virtual desktop](#macos-virtual-desktop)
-and its normal reuse and cleanup settings. An enumeration error stops startup.
-The selection stays fixed across codec and size changes. After attaching or
-removing a monitor, reconnect to select again. The log records the choice as
-`capture: screen:auto selected screen:0` or `capture: screen:auto selected screen:virtual`.
+When capture starts for a new session with `video.source: screen`, AnyKVM
+selects the active physical main display, or the first active physical display
+if the main display is virtual. If no physical display is active:
 
-Leave `video.mode` empty or use `auto` to let RDP set the virtual resolution
-and DPI. On a physical screen RDP scales the video and leaves the desktop
-unchanged. A fixed mode limits physical output and sets the virtual desktop
-resolution. Proportional modes such as `0.5` are unsupported with `screen:auto`.
+- On macOS (with `CGVirtualDisplay`) and Windows (with the installed AnyKVM
+  display driver), AnyKVM falls back to a virtual desktop for that session.
+- If the host cannot create a virtual display (for example Linux, Windows
+  without the AnyKVM driver, or an unsupported macOS version) or display
+  enumeration fails, startup fails with an error instead of falling back.
+
+The selection stays fixed across codec and size changes and resets after
+disconnect. On hosts confirmed to have neither an active physical display nor
+virtual display support, `screen` is hidden from the discovered video device
+list.
+
+Leave `video.mode` empty or use `auto` to let RDP set the virtual fallback
+resolution and DPI; on a physical screen RDP scales the video and leaves the
+desktop unchanged. Proportional scaling (such as `0.5`) and explicit Windows
+`video.backend: dxgi` apply when a physical display is selected and are ignored
+during virtual fallback.
 
 ## Windows virtual desktop
 

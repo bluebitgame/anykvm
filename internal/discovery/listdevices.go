@@ -28,12 +28,40 @@ func ConfigDevices() map[string][]DeviceOption {
 	return cachedDevices(false)
 }
 
-func discoverDevices(includeIOS bool) map[string][]DeviceOption {
-	video := screenOptions(capture.ListScreens())
-	if runtime.GOOS == "darwin" {
-		video = appendOption(video, "screen:auto", "Auto (physical display first, virtual if none)")
+// ScreenInfo describes locally discovered screens and display capabilities.
+type ScreenInfo struct {
+	Screens          []capture.Screen
+	PhysicalKnown    bool
+	HasPhysical      bool
+	VirtualAvailable bool
+}
+
+var screenProvider = defaultScreenInfo
+
+// SetScreenProvider overrides local screen discovery (for example, so a
+// Windows Session 0 service can query the interactive desktop worker).
+func SetScreenProvider(fn func() ScreenInfo) {
+	if fn == nil {
+		screenProvider = defaultScreenInfo
+		return
 	}
-	if capture.VirtualDisplayAvailable() {
+	screenProvider = fn
+}
+
+func defaultScreenInfo() ScreenInfo {
+	known, hasPhysical := capture.LocalScreenAvailability()
+	return ScreenInfo{
+		Screens:          capture.ListScreens(),
+		PhysicalKnown:    known,
+		HasPhysical:      hasPhysical,
+		VirtualAvailable: capture.VirtualDisplayAvailable(),
+	}
+}
+
+func discoverDevices(includeIOS bool) map[string][]DeviceOption {
+	info := screenProvider()
+	video := screenOptions(info)
+	if info.VirtualAvailable {
 		label := "Virtual display (CGVirtualDisplay)"
 		if runtime.GOOS == "windows" {
 			label = "Virtual display (AnyKVM IDD)"
@@ -116,18 +144,27 @@ func discoverDevices(includeIOS bool) map[string][]DeviceOption {
 	}
 }
 
-func screenOptions(screens []capture.Screen) []DeviceOption {
-	if len(screens) == 1 {
-		return []DeviceOption{{Value: "screen", Label: screenLabel("Local screen", screens[0])}}
+func screenOptions(info ScreenInfo) []DeviceOption {
+	if info.PhysicalKnown && !info.HasPhysical && !info.VirtualAvailable {
+		return nil
 	}
-	if len(screens) > 1 {
-		options := make([]DeviceOption, 0, len(screens))
-		for _, screen := range screens {
-			options = append(options, DeviceOption{Value: fmt.Sprintf("screen:%d", screen.Index), Label: screenLabel(fmt.Sprintf("Display %d", screen.Index+1), screen)})
+	autoLabel := "Local screen"
+	if info.VirtualAvailable {
+		autoLabel = "Local screen (auto)"
+	}
+	if len(info.Screens) == 1 && (!info.PhysicalKnown || info.HasPhysical) {
+		autoLabel = screenLabel(autoLabel, info.Screens[0])
+	}
+	options := []DeviceOption{{Value: "screen", Label: autoLabel}}
+	if !info.PhysicalKnown || info.HasPhysical {
+		for _, screen := range info.Screens {
+			options = append(options, DeviceOption{
+				Value: fmt.Sprintf("screen:%d", screen.Index),
+				Label: screenLabel(fmt.Sprintf("Display %d", screen.Index+1), screen),
+			})
 		}
-		return options
 	}
-	return []DeviceOption{{Value: "screen", Label: "Local screen"}}
+	return options
 }
 
 func screenLabel(name string, screen capture.Screen) string {

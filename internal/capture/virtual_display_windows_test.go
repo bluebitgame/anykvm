@@ -3,10 +3,64 @@
 package capture
 
 import (
+	"errors"
 	"os"
 	"testing"
 	"time"
 )
+
+func TestWindowsAutoScreenSelection(t *testing.T) {
+	d := NewDevice("screen").(*windowsDevice)
+	physical := `\\.\DISPLAY2`
+	virtualOK := true
+	var probeErr error
+	d.autoDisplay = func() (string, error) { return physical, probeErr }
+	d.virtualAvailable = func() bool { return virtualOK }
+
+	if !CanUseVirtualDesktop(d) || IsVirtualDesktop(d) {
+		t.Fatal("screen should defer selection and advertise virtual capability when available")
+	}
+	if err := d.SetCaptureMode("0.5"); err != nil {
+		t.Fatalf("screen should preserve proportional scaling for physical displays: %v", err)
+	}
+	if err := d.SetScreenBackend("dxgi"); err != nil {
+		t.Fatalf("screen should preserve explicit dxgi for physical displays: %v", err)
+	}
+	if err := d.SelectDesktop(); err != nil || d.IsVirtualDesktop() || d.SelectedDisplayName() != `\\.\DISPLAY2` {
+		t.Fatalf("physical selection failed: err=%v virtual=%t display=%q", err, d.IsVirtualDesktop(), d.SelectedDisplayName())
+	}
+	if _, err := d.SetDesktopSize(DesktopSize{Width: 1920, Height: 1080}); err == nil {
+		t.Fatal("physical selection accepted desktop mode change")
+	}
+	if err := d.RestoreDesktopSize(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Headless with IDD available falls back to virtual desktop.
+	physical = ""
+	if err := d.SelectDesktop(); err != nil || !d.IsVirtualDesktop() || d.SelectedDisplayName() != "" {
+		t.Fatalf("headless virtual fallback failed: err=%v virtual=%t display=%q", err, d.IsVirtualDesktop(), d.SelectedDisplayName())
+	}
+	if err := d.RestoreDesktopSize(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Headless without IDD driver fails with ErrDesktopUnavailable.
+	virtualOK = false
+	if CanUseVirtualDesktop(d) {
+		t.Fatal("screen should not advertise virtual capability without IDD")
+	}
+	if err := d.SelectDesktop(); !errors.Is(err, ErrDesktopUnavailable) || d.IsVirtualDesktop() {
+		t.Fatalf("expected ErrDesktopUnavailable without physical or virtual display: %v", err)
+	}
+
+	// Enumeration error fails instead of triggering virtual fallback.
+	virtualOK = true
+	probeErr = errors.New("QueryDisplayConfig failed")
+	if err := d.SelectDesktop(); !errors.Is(err, ErrDesktopUnavailable) || d.IsVirtualDesktop() {
+		t.Fatalf("expected ErrDesktopUnavailable on enumeration error: %v", err)
+	}
+}
 
 func TestWindowsVirtualDisplayConfiguration(t *testing.T) {
 	d := NewDevice("screen:virtual").(*windowsDevice)

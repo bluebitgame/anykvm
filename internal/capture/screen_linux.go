@@ -174,6 +174,23 @@ func (d *kmsDevice) Close() error {
 	return err
 }
 
+func (d *kmsDevice) SelectDesktop() error {
+	if !IsAutoScreenDevice(d.id) {
+		return nil
+	}
+	var outputs [64]C.bk_kms_output
+	var denied C.int
+	var msg [512]C.char
+	count := int(C.bk_kms_list_status(&outputs[0], 64, &denied, &msg[0], 512))
+	if count < 0 {
+		return fmt.Errorf("%w: screen: %s", ErrDesktopUnavailable, C.GoString(&msg[0]))
+	}
+	if count == 0 {
+		return fmt.Errorf("%w: screen: no active physical display and virtual display is unavailable", ErrDesktopUnavailable)
+	}
+	return nil
+}
+
 func ListScreens() []Screen {
 	var outputs [64]C.bk_kms_output
 	var msg [512]C.char
@@ -189,4 +206,15 @@ func ListScreens() []Screen {
 		result[i] = Screen{Index: i, Width: int(outputs[i].width), Height: int(outputs[i].height)}
 	}
 	return result
+}
+
+func LocalScreenAvailability() (known, hasPhysical bool) {
+	var outputs [64]C.bk_kms_output
+	var denied C.int
+	var msg [512]C.char
+	count := int(C.bk_kms_list_status(&outputs[0], 64, &denied, &msg[0], 512))
+	if count < 0 || denied != 0 {
+		return false, false
+	}
+	return true, count > 0
 }

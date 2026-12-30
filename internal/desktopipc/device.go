@@ -64,6 +64,10 @@ type Device struct {
 	damageDevice, damageSource, damageStream uint64
 	surfaceImporter                          gpuconv.SharedSurfaceImporter // Protected by routeMu.
 	surfaceLogged                            bool
+	autoSelected                             bool
+	autoVirtual                              bool
+	physicalDisplay                          string
+	virtualAvailable                         func() bool
 	virtualCaptureDisplay                    string
 	virtualOwnerClient                       *rpc.Client
 	wgcReadyClient                           *rpc.Client
@@ -175,9 +179,15 @@ func (d *Device) Capture() (*capture.Frame, error) {
 		if d.virtualOwnerClient != ownerClient {
 			d.virtualCaptureDisplay = ""
 		}
+		virtual := d.isVirtualDesktopLocked()
+		physicalDisplay := d.physicalDisplay
 		virtualDisplay := d.virtualCaptureDisplay
 		d.mu.Unlock()
-		if capture.PreferWGC(opt.Source, opt.Backend, opt.Codec) && (!capture.IsVirtualScreenDevice(opt.Source) || virtualDisplay != "") && d.preferred != nil && d.preferred.available() && !time.Now().Before(d.retryPreferred) {
+		backend := opt.Backend
+		if virtual && backend == "dxgi" {
+			backend = ""
+		}
+		if capture.PreferWGC(opt.Source, backend, opt.Codec) && (!virtual || virtualDisplay != "") && d.preferred != nil && d.preferred.available() && !time.Now().Before(d.retryPreferred) {
 			broker = d.preferred
 		}
 		d.mu.Lock()
@@ -207,14 +217,18 @@ func (d *Device) Capture() (*capture.Frame, error) {
 		d.mu.Unlock()
 		request := opt
 		request.Backend = ""
-		if !capture.IsVirtualScreenDevice(opt.Source) {
+		if !virtual {
 			request.Backend = "dxgi"
 		}
 		if broker == d.preferred {
 			request.Backend = "wgc"
-			if capture.IsVirtualScreenDevice(opt.Source) {
+			if virtual {
 				request.Source = "screen:0"
 				request.CaptureDisplay = virtualDisplay
+				request.Desktop = nil
+			} else if physicalDisplay != "" {
+				request.Source = "screen:0"
+				request.CaptureDisplay = physicalDisplay
 				request.Desktop = nil
 			}
 		}
@@ -269,7 +283,7 @@ func (d *Device) Capture() (*capture.Frame, error) {
 					d.wgcReadyClient = c
 					d.mu.Unlock()
 				}
-				if broker == d.broker && capture.IsVirtualScreenDevice(opt.Source) && reply.DesktopDisplayID != 0 {
+				if broker == d.broker && virtual && reply.DesktopDisplayID != 0 {
 					d.mu.Lock()
 					d.virtualCaptureDisplay = fmt.Sprintf(`\\.\DISPLAY%d`, reply.DesktopDisplayID)
 					d.virtualOwnerClient = c

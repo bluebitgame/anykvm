@@ -18,6 +18,7 @@ typedef struct {
     uint32_t device_major, device_minor;
 } bk_kms_output;
 int bk_kms_list(bk_kms_output *, int, char *, size_t);
+int bk_kms_list_status(bk_kms_output *, int, int *, char *, size_t);
 bk_kms *bk_kms_open(int, bk_kms_output *, char *, size_t);
 int bk_kms_next(bk_kms *, bk_kms_frame *, char *, size_t);
 void bk_kms_close(bk_kms *);

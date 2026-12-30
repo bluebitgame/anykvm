@@ -63,9 +63,6 @@ func NewDevice(deviceID string) Device {
 	// This captures the machine running AnyKVM (local-machine-as-target),
 	// uses ScreenCaptureKit on macOS and DXGI on Windows.
 	if isScreenDevice(deviceID) {
-		if IsAutoScreenDevice(deviceID) && runtime.GOOS != "darwin" {
-			return Failed(fmt.Errorf("screen:auto requires macOS"))
-		}
 		if IsVirtualScreenDevice(deviceID) && runtime.GOOS != "darwin" && runtime.GOOS != "windows" {
 			return Failed(fmt.Errorf("screen:virtual requires macOS with CGVirtualDisplay or Windows with the AnyKVM display driver"))
 		}

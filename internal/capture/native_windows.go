@@ -38,6 +38,11 @@ type windowsDevice struct {
 	paceWake                      *time.Timer
 	mu                            sync.Mutex
 	id                            string
+	autoDisplay                   func() (string, error) // non-nil for "screen"
+	virtualAvailable              func() bool            // nil defaults to VirtualDisplayAvailable
+	autoSelected                  bool
+	autoVirtual                   bool
+	physicalDisplay               string // pinned GDI display name for one automatic "screen" session
 	backend                       string
 	captureDisplay                string // Existing named output; lifecycle remains with its SYSTEM owner.
 	activeBackend                 string
@@ -68,7 +73,13 @@ type windowsDevice struct {
 	timingCPU, accumulatedUpdates uint64
 }
 
-func newWindowsDevice(id string) Device { return &windowsDevice{id: id} }
+func newWindowsDevice(id string) Device {
+	d := &windowsDevice{id: id}
+	if IsAutoScreenDevice(id) {
+		d.autoDisplay = findWindowsPhysicalDisplay
+	}
+	return d
+}
 
 func (d *windowsDevice) SetDesktopEffects(options DesktopEffectsOptions) {
 	d.mu.Lock()
@@ -98,7 +109,7 @@ func (d *windowsDevice) SetCaptureDisplay(name string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	var id uint32
-	if d.ptr != nil || d.IsVirtualDesktop() || !strings.HasPrefix(name, `\\.\DISPLAY`) {
+	if d.ptr != nil || d.isVirtualDesktopLocked() || !strings.HasPrefix(name, `\\.\DISPLAY`) {
 		return fmt.Errorf("invalid external capture display")
 	}
 	if n, err := fmt.Sscanf(name, `\\.\DISPLAY%d`, &id); err != nil || n != 1 || id == 0 || name != fmt.Sprintf(`\\.\DISPLAY%d`, id) {
@@ -129,7 +140,7 @@ func (d *windowsDevice) SetCaptureMode(value string) error {
 	if isScreenDevice(d.id) && mode.PixelFormat != "" {
 		return fmt.Errorf("screen capture does not support an input pixel format")
 	}
-	if d.IsVirtualDesktop() {
+	if IsVirtualScreenDevice(d.id) {
 		if mode.Scale != 1 {
 			return fmt.Errorf("screen:virtual does not scale output; select a desktop resolution with video.mode")
 		}
@@ -175,7 +186,7 @@ func (d *windowsDevice) SetOutputDownscaleOnly(v bool)               { d.enc.out
 func (d *windowsDevice) SetOutputSize(w, h int)                      { d.enc.targetW, d.enc.targetH = w, h }
 func (d *windowsDevice) SetOutputSizeLimit(w, h int)                 { d.enc.SetOutputSizeLimit(w, h) }
 func (d *windowsDevice) SetOutputScale(scale float64) error {
-	if d.IsVirtualDesktop() && scale != 0 && scale != 1 {
+	if IsVirtualScreenDevice(d.id) && scale != 0 && scale != 1 {
 		return fmt.Errorf("screen:virtual does not scale output; select a desktop resolution with video.mode")
 	}
 	if scale != 0 && scale != 1 && !isScreenDevice(d.id) {
@@ -250,10 +261,14 @@ func (d *windowsDevice) OpenWithDesktopSize(size *DesktopSize, w, h, fps int) (o
 	if d.ptr != nil {
 		return fmt.Errorf("Windows capture already open")
 	}
-	if size != nil && !d.IsVirtualDesktop() {
+	if err := d.selectDesktopLocked(); err != nil {
+		return err
+	}
+	virtual := d.isVirtualDesktopLocked()
+	if size != nil && !virtual {
 		return fmt.Errorf("physical screen mode changes are disabled; use screen:virtual")
 	}
-	if d.IsVirtualDesktop() {
+	if virtual {
 		defer func() {
 			if openErr != nil {
 				// A driver/duplication/encoder startup failure must restore the
@@ -320,10 +335,17 @@ func (d *windowsDevice) OpenWithDesktopSize(size *DesktopSize, w, h, fps int) (o
 	}
 	d.activeBackend = "dxgi"
 	display := d.captureDisplay
-	if d.IsVirtualDesktop() {
+	requestedBackend := d.backend
+	if virtual {
 		display = d.virtual.name
+		if requestedBackend == "dxgi" {
+			logging.Infof("capture: screen virtual fallback ignores video.backend=dxgi")
+			requestedBackend = ""
+		}
+	} else if display == "" && d.physicalDisplay != "" {
+		display = d.physicalDisplay
 	}
-	preferWGC := PreferWGC(d.id, d.backend, codec)
+	preferWGC := PreferWGC(d.id, requestedBackend, codec)
 	eligible := preferWGC && C.bk_win_wgc_eligible() != 0
 	if d.wgcRequired && !eligible {
 		return fmt.Errorf("WGC requires a supported OS and login-user Default desktop")
@@ -345,7 +367,7 @@ func (d *windowsDevice) OpenWithDesktopSize(size *DesktopSize, w, h, fps int) (o
 	}
 	if d.ptr == nil && !d.wgcRequired {
 		msg[0] = 0
-		if d.IsVirtualDesktop() {
+		if display != "" {
 			name := C.CString(display)
 			d.ptr = C.bk_win_open_display(name, C.double(requestedFPS), C.int(hide), &msg[0], C.size_t(len(msg)))
 			C.free(unsafe.Pointer(name))
@@ -405,9 +427,12 @@ func (d *windowsDevice) OpenWithDesktopSize(size *DesktopSize, w, h, fps int) (o
 		}
 	}
 	d.enc.scalableInput = isScreenDevice(d.id)
-	if d.IsVirtualDesktop() {
+	if virtual {
 		// A virtual desktop transmits its real pixels. Encoder requests must
 		// not turn a fixed desktop mode into a scaled client-sized image.
+		if d.enc.outputScale > 0 && d.enc.outputScale != 1 {
+			logging.Infof("capture: screen virtual fallback ignores proportional output scale %g", d.enc.outputScale)
+		}
 		d.enc.scalableInput = false
 		d.enc.variableInputRate = true
 		d.enc.targetW, d.enc.targetH = d.virtual.size.Width, d.virtual.size.Height
@@ -470,7 +495,11 @@ func (d *windowsDevice) Capture() (*Frame, error) {
 	if d.activeBackend == "wgc" && C.bk_win_default_desktop() == 0 {
 		return nil, fmt.Errorf("%w: secure or unavailable input desktop requires DXGI", ErrStreamStopped)
 	}
-	if d.activeBackend == "dxgi" && PreferWGC(d.id, d.backend, d.outputCodec()) && !d.wgcRequired {
+	effectiveBackend := d.backend
+	if d.isVirtualDesktopLocked() && effectiveBackend == "dxgi" {
+		effectiveBackend = ""
+	}
+	if d.activeBackend == "dxgi" && PreferWGC(d.id, effectiveBackend, d.outputCodec()) && !d.wgcRequired {
 		now := time.Now()
 		if !now.Before(d.backendProbe) && !now.Before(d.wgcRetry) {
 			d.backendProbe = now.Add(time.Second)
@@ -629,12 +658,12 @@ func (d *windowsDevice) Capture() (*Frame, error) {
 		d.textureFrames++
 		if out != nil && isScreenDevice(d.id) {
 			out.ContentRect = screenContentRect(out.Width, out.Height, f.Width, f.Height, true)
-			if d.IsVirtualDesktop() && out.Width == f.Width && out.Height == f.Height {
+			if d.isVirtualDesktopLocked() && out.Width == f.Width && out.Height == f.Height {
 				out.ContentRect = image.Rect(0, 0, out.Width, out.Height)
 			}
 		}
 	}
-	if videotiming.Enabled && d.IsVirtualDesktop() && time.Since(d.iddStatsAt) >= logging.StatsInterval {
+	if videotiming.Enabled && d.isVirtualDesktopLocked() && time.Since(d.iddStatsAt) >= logging.StatsInterval {
 		if native, ok := d.virtual.backend.(*nativeIDDDesktop); ok {
 			logging.Debugf("capture: IDD timing %s", native.stats())
 		}

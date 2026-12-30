@@ -22,7 +22,7 @@ func (d *streamWorkerDevice) OpenWithDesktopSize(_ *capture.DesktopSize, _, _, _
 
 func TestWorkerAppliesAndClearsStreamBeforeRetainedDesktopOpen(t *testing.T) {
 	d := &streamWorkerDevice{t: t}
-	w := &Worker{videos: make(map[uint64]*workerVideo), desktops: map[uint64]capture.Device{9: d}}
+	w := &Worker{videos: make(map[uint64]*workerVideo), desktops: map[uint64]*workerDesktop{9: {device: d, modeConfigured: true}}}
 	profile := capture.VideoStreamOptions{Codec: "h264", Width: 1680, Height: 1050, FPS: 30, Bitrate: 4000,
 		H264Profile: "baseline", DisableLowLatencyRateControl: true}
 	for i, stream := range []*capture.VideoStreamOptions{&profile, nil} {

@@ -1,23 +1,16 @@
 package app
 
 import (
-	"runtime"
 	"testing"
 
 	"gopkg.in/yaml.v3"
 )
 
 func TestCaptureSourceWritePolicy(t *testing.T) {
-	emptyVideo := ""
-	omittedVideo := "screen"
-	if runtime.GOOS == "darwin" {
-		emptyVideo = "screen:auto"
-		omittedVideo = "screen:auto"
-	}
 	for _, tc := range []struct{ name, wire, video, audio string }{
 		{"current", "video: {source: screen}\naudio: {source: auto}", "screen", "auto"},
-		{"omitted_source", "video: {}\naudio: {}", omittedVideo, "auto"},
-		{"empty_source", "video: {source: ''}\naudio: {source: ''}", emptyVideo, ""},
+		{"omitted_source", "video: {}\naudio: {}", "screen", "auto"},
+		{"empty_source", "video: {source: ''}\naudio: {source: ''}", "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var target TargetConfig

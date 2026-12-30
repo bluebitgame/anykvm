@@ -29,7 +29,7 @@ func (d *screenDevice) SetCaptureMode(value string) error {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if (d.virtual || d.autoDisplay != nil) && (mode.Width > 8192 || mode.Height > 8192 || mode.Width == 1 || mode.Height == 1 || mode.FPS > 240) {
+	if d.virtual && d.autoDisplay == nil && (mode.Width > 8192 || mode.Height > 8192 || mode.Width == 1 || mode.Height == 1 || mode.FPS > 240) {
 		return fmt.Errorf("CGVirtualDisplay: dimensions must be 2..8192 and frame rate at most 240 Hz")
 	}
 	if d.virtualDisplay != nil {
@@ -80,6 +80,9 @@ func (d *screenDevice) setVirtualDesktopSizeLocked(size DesktopSize) (DesktopSiz
 		size.ScalePercent = current.ScalePercent
 	}
 	size = size.WithScaleProtection()
+	if err := validateVirtualDesktopSize(size); err != nil {
+		return DesktopSize{}, fmt.Errorf("%w: %w", ErrDesktopUnavailable, err)
+	}
 	hidpi := virtualDesktopDensity(size) - 1
 	if d.virtualDisplay == nil {
 		var err error

@@ -3,6 +3,7 @@ package desktopipc
 import (
 	"anykvm/internal/capture"
 	"fmt"
+	"time"
 )
 
 type DesktopRequest struct {
@@ -10,8 +11,75 @@ type DesktopRequest struct {
 	Release bool
 }
 
+type SelectDesktopRequest struct {
+	ID     uint64
+	Source string
+}
+
+type SelectDesktopReply struct {
+	Virtual bool
+	Display string
+}
+
+type ListScreensReply struct {
+	Screens          []capture.Screen
+	Known            bool
+	HasPhysical      bool
+	VirtualAvailable bool
+}
+
+func (b *Broker) ListScreens(timeout time.Duration) (ListScreensReply, error) {
+	var reply ListScreensReply
+	if b == nil {
+		return reply, fmt.Errorf("desktop broker unavailable")
+	}
+	err := b.callTimeout("ListScreens", false, &reply, timeout)
+	return reply, err
+}
+
+func (d *Device) isVirtualDesktopLocked() bool {
+	return capture.IsVirtualScreenDevice(d.options.Source) || d.autoVirtual
+}
+
 func (d *Device) IsVirtualDesktop() bool {
-	return capture.IsVirtualScreenDevice(d.options.Source)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.isVirtualDesktopLocked()
+}
+
+func (d *Device) CanUseVirtualDesktop() bool {
+	if capture.IsVirtualScreenDevice(d.options.Source) {
+		return true
+	}
+	if !capture.IsAutoScreenDevice(d.options.Source) {
+		return false
+	}
+	if d.virtualAvailable != nil {
+		return d.virtualAvailable()
+	}
+	return capture.VirtualDisplayAvailable()
+}
+
+func (d *Device) SelectDesktop() error {
+	d.mu.Lock()
+	if !capture.IsAutoScreenDevice(d.options.Source) || d.autoSelected {
+		d.mu.Unlock()
+		return nil
+	}
+	id := d.options.DesktopID
+	source := d.options.Source
+	d.mu.Unlock()
+
+	var reply SelectDesktopReply
+	if err := d.broker.callTimeout("SelectDesktop", SelectDesktopRequest{ID: id, Source: source}, &reply, 5*time.Second); err != nil {
+		return err
+	}
+	d.mu.Lock()
+	d.autoSelected = true
+	d.autoVirtual = reply.Virtual
+	d.physicalDisplay = reply.Display
+	d.mu.Unlock()
+	return nil
 }
 
 func (d *Device) SetDesktopSize(size capture.DesktopSize) (capture.DesktopSize, error) {
@@ -47,12 +115,24 @@ func (d *Device) RestoreDesktopTopology() error { return d.restoreDesktop(false)
 func (d *Device) RestoreDesktopSize() error     { return d.restoreDesktop(true) }
 func (d *Device) ReleaseDesktop() error         { return d.RestoreDesktopSize() }
 func (d *Device) restoreDesktop(release bool) error {
-	if !d.IsVirtualDesktop() {
-		return nil
-	}
 	d.mu.Lock()
+	virtual := d.isVirtualDesktopLocked()
+	selected := d.autoSelected
 	id := d.options.DesktopID
 	d.mu.Unlock()
+	if !virtual && !(release && selected) {
+		return nil
+	}
 	var reply bool
-	return d.broker.call("RestoreDesktop", DesktopRequest{ID: id, Release: release}, &reply)
+	if err := d.broker.call("RestoreDesktop", DesktopRequest{ID: id, Release: release}, &reply); err != nil {
+		return err
+	}
+	if release {
+		d.mu.Lock()
+		d.autoSelected = false
+		d.autoVirtual = false
+		d.physicalDisplay = ""
+		d.mu.Unlock()
+	}
+	return nil
 }

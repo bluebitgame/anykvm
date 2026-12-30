@@ -6,10 +6,10 @@ import (
 )
 
 func TestNewTargetVideoSource(t *testing.T) {
-	for platform, want := range map[string]string{"darwin": "screen:auto", "windows": "screen", "linux": "screen"} {
+	for _, platform := range []string{"darwin", "windows", "linux"} {
 		page := SettingsPageForPlatform(platform)
-		if !strings.Contains(page, "Video: {Source: '"+want+"',") {
-			t.Fatalf("%s new target missing video source %q", platform, want)
+		if !strings.Contains(page, "Video: {Source: 'screen',") {
+			t.Fatalf("%s new target missing video source %q", platform, "screen")
 		}
 	}
 }

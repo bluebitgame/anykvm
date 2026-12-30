@@ -19,9 +19,14 @@ type workerVideo struct {
 	surfaceSequence uint64
 	surfaces        map[uint64]*framebuf.Buffer
 }
+type workerDesktop struct {
+	device         capture.Device
+	modeConfigured bool
+}
+
 type Worker struct {
 	desktopMu sync.Mutex
-	desktops  map[uint64]capture.Device
+	desktops  map[uint64]*workerDesktop
 	audios    map[uint64]*workerAudio
 	mu        sync.Mutex
 	videos    map[uint64]*workerVideo
@@ -125,33 +130,44 @@ func (w *Worker) Video(o VideoOptions, r *VideoReply) error {
 	if v.closed {
 		return errors.New("video capture closed")
 	}
-	virtual := capture.IsVirtualScreenDevice(o.Source)
+	managed := capture.IsVirtualScreenDevice(o.Source) || capture.IsAutoScreenDevice(o.Source)
 	defer func() {
-		if virtual && v.device != nil {
+		if v.device != nil && capture.IsVirtualDesktop(v.device) {
 			if desktop, ok := v.device.(capture.DesktopConfigurer); ok {
 				r.DesktopDisplayID = desktop.DesktopDisplayID()
 			}
 		}
 	}()
-	if virtual {
+	if managed {
 		w.desktopMu.Lock()
 		defer w.desktopMu.Unlock()
 	}
 	if v.device == nil {
 		d := capture.NewDevice(o.Source)
-		retained := false
-		if virtual {
+		var entry *workerDesktop
+		if managed && o.DesktopID != 0 {
 			if w.desktops == nil {
-				w.desktops = make(map[uint64]capture.Device)
+				w.desktops = make(map[uint64]*workerDesktop)
 			}
 			if previous := w.desktops[o.DesktopID]; previous != nil {
-				d = previous
-				retained = true
+				entry = previous
+				d = previous.device
 			} else {
-				w.desktops[o.DesktopID] = d
+				entry = &workerDesktop{device: d}
+				w.desktops[o.DesktopID] = entry
 			}
 		}
-		if err := capture.ConfigureScreenBackend(d, o.Backend); err != nil {
+		if selector, ok := d.(capture.DesktopSelector); ok {
+			if err := selector.SelectDesktop(); err != nil {
+				return err
+			}
+		}
+		virtual := capture.IsVirtualDesktop(d)
+		backend := o.Backend
+		if virtual && backend == "dxgi" {
+			backend = ""
+		}
+		if err := capture.ConfigureScreenBackend(d, backend); err != nil {
 			return err
 		}
 		if o.CaptureDisplay != "" {
@@ -171,9 +187,12 @@ func (w *Worker) Video(o VideoOptions, r *VideoReply) error {
 				strict.RequireWGC(true)
 			}
 		}
-		if !retained {
+		if entry == nil || !entry.modeConfigured {
 			if err := capture.ConfigureMode(d, o.Mode); err != nil {
 				return err
+			}
+			if entry != nil {
+				entry.modeConfigured = true
 			}
 		}
 		d.SetDecodeImage(o.Decode)

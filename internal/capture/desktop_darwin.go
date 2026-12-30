@@ -23,7 +23,23 @@ func findPhysicalDisplay(excluded uint32) (int, uint32, error) {
 	return int(index), uint32(id), nil
 }
 
-// SelectDesktop resolves screen:auto before the bridge chooses output scaling
+// LocalScreenAvailability reports whether physical display enumeration succeeded
+// and whether at least one physical display is currently active.
+func LocalScreenAvailability() (known, hasPhysical bool) {
+	var excluded uint32
+	virtualDisplayLifecycle.Lock()
+	if session := virtualDisplayLifecycle.session; session != nil {
+		excluded = session.id
+	}
+	virtualDisplayLifecycle.Unlock()
+	_, id, err := findPhysicalDisplay(excluded)
+	if err != nil {
+		return false, false
+	}
+	return true, id != 0
+}
+
+// SelectDesktop resolves "screen" before the bridge chooses output scaling
 // and desktop sizing. Close alone does not end the desktop lease.
 func (d *screenDevice) SelectDesktop() error {
 	d.mu.Lock()
@@ -31,22 +47,45 @@ func (d *screenDevice) SelectDesktop() error {
 	return d.selectDesktopLocked()
 }
 
+func (d *screenDevice) canCreateVirtual() bool {
+	if d.virtualAvailable != nil {
+		return d.virtualAvailable()
+	}
+	return VirtualDisplayAvailable()
+}
+
 func (d *screenDevice) selectDesktopLocked() error {
 	if d.autoDisplay == nil || d.virtual || d.physicalID != 0 {
 		return nil
 	}
 	var excluded uint32
+	var awaitingPhysical bool
 	virtualDisplayLifecycle.Lock()
 	if session := virtualDisplayLifecycle.session; session != nil {
 		excluded = session.id
 	}
+	awaitingPhysical = virtualDisplayLifecycle.awaitingPhysical
 	virtualDisplayLifecycle.Unlock()
 	index, id, err := d.autoDisplay(excluded)
 	if err != nil {
-		return fmt.Errorf("%w: screen:auto: %w", ErrDesktopUnavailable, err)
+		return fmt.Errorf("%w: screen: %w", ErrDesktopUnavailable, err)
 	}
-	d.index, d.physicalID, d.virtual = index, id, id == 0
-	logging.Basicf("capture: screen:auto selected %s", d.screenSelector())
+	if id == 0 {
+		if !d.canCreateVirtual() {
+			return fmt.Errorf("%w: screen: no active physical display and virtual display is unavailable", ErrDesktopUnavailable)
+		}
+		d.index, d.physicalID, d.virtual = 0, 0, true
+		logging.Basicf("capture: screen selected screen:virtual")
+		return nil
+	}
+	if awaitingPhysical {
+		// If a physical display returned before the background watcher's
+		// debounce elapsed, finish restoring and releasing the retained virtual
+		// display before attaching to the physical screen.
+		_, _ = tryCompleteDeferredVirtualDisplayRestore()
+	}
+	d.index, d.physicalID, d.virtual = index, id, false
+	logging.Basicf("capture: screen selected %s", d.screenSelector())
 	return nil
 }
 
